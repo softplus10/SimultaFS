@@ -230,12 +230,14 @@ impl Volume {
         };
         if kind == inode::DIRECTORY {
             let mut held = self.lock_directories([self.root, parent]).await?;
-            let result = async {
-                let l = guard(&mut held, parent)?;
-                self.edit_leased_directory(l, &[(name, None, Some(e))])
-                    .await
-            }
-            .await;
+            let index = held
+                .iter()
+                .position(|l| l.inode().body.id == parent)
+                .ok_or(Error::Invalid)?;
+            let parent_lease = held.remove(index);
+            let result = self
+                .finish_directory_edit(parent_lease, &[(name, None, Some(e))])
+                .await;
             self.unlock_directories(held, result).await?;
         } else {
             self.edit_entry(parent, name, None, Some(e)).await?;

@@ -184,3 +184,32 @@ async fn create_racing_rmdir_never_publishes_an_unreachable_child() {
     ));
     assert_eq!(v.load(f.body.id).await.unwrap().body.nlink, 1);
 }
+
+#[tokio::test]
+async fn mkdir_folds_parent_release_into_final_cas_without_dropping_topology_lock() {
+    let server = Server::new();
+    let (v, _) = server.file_with_single_record_packs(128 * 1024).await;
+    v.create_inode(v.root, inode::DIRECTORY, Default::default())
+        .await
+        .unwrap();
+    let before = server.state.completed.load(Ordering::SeqCst);
+    let child = v.create(v.root, "parent", inode::DIRECTORY).await.unwrap();
+    // New inode, root/parent acquisition, final parent edit + release.
+    assert_eq!(server.state.completed.load(Ordering::SeqCst) - before, 3);
+    assert!(v.load(v.root).await.unwrap().body.lease.is_none());
+    let before = server.state.completed.load(Ordering::SeqCst);
+    v.create(child.body.id, "nested", inode::DIRECTORY)
+        .await
+        .unwrap();
+    // New inode, two acquisitions, final parent edit + release, root release.
+    assert_eq!(server.state.completed.load(Ordering::SeqCst) - before, 5);
+    assert!(v.load(v.root).await.unwrap().body.lease.is_none());
+    assert!(v.load(child.body.id).await.unwrap().body.lease.is_none());
+    let (a, b) = tokio::join!(
+        v.create(child.body.id, "same", inode::DIRECTORY),
+        v.create(child.body.id, "same", inode::DIRECTORY)
+    );
+    assert_eq!(usize::from(a.is_ok()) + usize::from(b.is_ok()), 1);
+    assert_eq!(v.list(child.body.id).await.unwrap().len(), 2);
+    assert!(v.load(child.body.id).await.unwrap().body.lease.is_none());
+}

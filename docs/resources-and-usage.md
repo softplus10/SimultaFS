@@ -28,6 +28,15 @@ cache and application memory are outside it. OS/container memory limits remain
 separate. Password unlocking uses the separate bounded Argon2 policy before
 these runtime budgets apply. A maximum-sized chunk needs enough memory for its transient buffers.
 
+The shared S3 client also retains a bounded ciphertext metadata cache outside
+the managed plaintext working-memory budget: at most 128 objects, 8 MiB of
+payload, and 256 KiB per object, plus bounded entry/key overhead. Clones of the
+same connection share it. Each reuse sends a conditional GET with the cached
+ETag; only a server `304 Not Modified` permits reuse. Updates, deletions, access
+errors and caller read limits remain observable. Data-pack and range reads,
+and ambiguous-PUT exact-byte readback, bypass this cache. No cache entry has a
+freshness TTL or serves as an offline/error fallback.
+
 Spool ranges are charged in 4 KiB units, merging overlaps. Logical sparse size is
 not charged as resident bytes. Reserve space before accepting new data; exhaustion
 returns ENOSPC when no queued work can free space, without discarding previously

@@ -131,6 +131,10 @@ compatibility and shares an SDK HTTP connection pool across clones.
 
 ## Validation
 
+The [directory/Drive request profile](docs/benchmarks/directory-drive-2026-12-06.md)
+records actual S3 and Drive request counts and timings, conditional metadata
+revalidation, and final-directory-CAS lease release.
+
 ```sh
 cargo fmt --all -- --check
 cargo clippy --locked --all-targets -- -D warnings

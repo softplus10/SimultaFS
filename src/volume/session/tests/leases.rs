@@ -122,3 +122,93 @@ async fn ordinary_edit_retires_expired_lease_and_acquisition_race_has_one_winner
         Err(Error::Invalid)
     ));
 }
+
+#[tokio::test]
+async fn final_directory_edit_releases_atomically_and_fences_old_holders() {
+    let server = Server::new();
+    let (v, _) = server.file_with_single_record_packs(128 * 1024).await;
+    v.create_inode(v.root, inode::DIRECTORY, Default::default())
+        .await
+        .unwrap();
+    let old = v.acquire_directory_lease(v.root).await.unwrap();
+    let mut expired = old.inode().body.clone();
+    expired.lease.as_mut().unwrap().expires_at = Timestamp::default();
+    v.publish_raw(old.inode(), &expired, Some(&old.inode().etag))
+        .await
+        .unwrap();
+    let successor = v.acquire_directory_lease(v.root).await.unwrap();
+    let entry = crate::format::directory::Entry {
+        name: "successor".into(),
+        id: [44; 16],
+        kind: inode::FILE,
+    };
+    assert!(matches!(
+        v.finish_directory_edit(old, &[("stale", None, Some(entry.clone()))])
+            .await,
+        Err(Error::Conflict)
+    ));
+    assert!(v.list(v.root).await.unwrap().is_empty());
+    v.finish_directory_edit(successor, &[("successor", None, Some(entry.clone()))])
+        .await
+        .unwrap();
+    assert!(v.load(v.root).await.unwrap().body.lease.is_none());
+    assert_eq!(v.list(v.root).await.unwrap(), vec![entry]);
+    // The released inode can immediately be acquired by a different holder.
+    let next = v.acquire_directory_lease(v.root).await.unwrap();
+    v.release_directory_lease(next).await.unwrap();
+}
+
+#[tokio::test]
+async fn final_directory_edit_failure_releases_original_lease_without_partial_edit() {
+    let server = Server::new();
+    let (v, _) = server.file_with_single_record_packs(128 * 1024).await;
+    v.create_inode(v.root, inode::DIRECTORY, Default::default())
+        .await
+        .unwrap();
+    let holder = v.acquire_directory_lease(v.root).await.unwrap();
+    let entry = crate::format::directory::Entry {
+        name: "missing".into(),
+        id: [44; 16],
+        kind: inode::FILE,
+    };
+    assert!(matches!(
+        v.finish_directory_edit(holder, &[("missing", Some(entry), None)])
+            .await,
+        Err(Error::Conflict)
+    ));
+    assert!(v.load(v.root).await.unwrap().body.lease.is_none());
+    assert!(v.list(v.root).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn late_final_directory_reply_reports_conflict_without_undoing_applied_cas() {
+    let server = Server::new();
+    let (v, _) = server.file_with_single_record_packs(128 * 1024).await;
+    v.create_inode(v.root, inode::DIRECTORY, Default::default())
+        .await
+        .unwrap();
+    let holder = v
+        .acquire_directory_lease_for(v.root, Duration::from_secs(5))
+        .await
+        .unwrap();
+    *server.state.inode.lock().unwrap() = v.inode_name(&v.root).unwrap();
+    *server.state.block_inode.lock().unwrap() = true;
+    let started = server.state.inode_started.load(Ordering::SeqCst);
+    let writer = v.clone();
+    let task = tokio::spawn(async move {
+        let entry = crate::format::directory::Entry {
+            name: "applied".into(),
+            id: [44; 16],
+            kind: inode::FILE,
+        };
+        writer
+            .finish_directory_edit(holder, &[("applied", None, Some(entry))])
+            .await
+    });
+    wait_for(|| server.state.inode_started.load(Ordering::SeqCst) > started).await;
+    tokio::time::sleep(Duration::from_millis(3100)).await;
+    server.release();
+    assert!(matches!(task.await.unwrap(), Err(Error::Conflict)));
+    assert!(v.load(v.root).await.unwrap().body.lease.is_none());
+    assert_eq!(v.list(v.root).await.unwrap()[0].name, "applied");
+}

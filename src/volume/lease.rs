@@ -159,6 +159,15 @@ impl Volume {
         lease: &mut Lease,
         edits: &[DirectoryEdit<'_>],
     ) -> Result<()> {
+        let (body, retired) = self.stage_directory_edits(lease, edits).await?;
+        self.publish_leased_directory(lease, body, retired).await
+    }
+
+    async fn stage_directory_edits(
+        &self,
+        lease: &Lease,
+        edits: &[DirectoryEdit<'_>],
+    ) -> Result<(InodeBody, Vec<String>)> {
         lease.check_owner_time()?;
         let mut staged = lease.loaded.clone();
         let mut retired = Vec::new();
@@ -183,8 +192,41 @@ impl Volume {
                 .ok_or(Error::TooLarge)?;
             retired.extend(excluded);
         }
-        self.publish_leased_directory(lease, staged.body, retired)
-            .await
+        Ok((staged.body, retired))
+    }
+
+    /// Publish the final edit and release this consumed holder in the same CAS.
+    /// The exact acquisition ETag and owner deadline are still checked; failures
+    /// never rebase onto another holder. A failed publication only attempts an
+    /// ordinary, fenced release of the original lease.
+    pub(super) async fn finish_directory_edit(
+        &self,
+        lease: Lease,
+        edits: &[DirectoryEdit<'_>],
+    ) -> Result<()> {
+        let result = async {
+            let (mut body, retired) = self.stage_directory_edits(&lease, edits).await?;
+            lease.check_owner_time()?;
+            if lease.loaded.body.deleted {
+                return Err(Error::Missing);
+            }
+            body.lease = None;
+            body.generation = body.generation.checked_add(1).ok_or(Error::TooLarge)?;
+            body.metadata.mtime = Timestamp::now();
+            body.metadata.ctime = body.metadata.mtime;
+            self.publish_raw(&lease.loaded, &body, Some(&lease.loaded.etag))
+                .await?;
+            // A response after expiry is ambiguous even when the CAS applied.
+            // Check the original holder, whose body still contains its lease.
+            lease.check_owner_time()?;
+            self.delete_objects(retired).await;
+            Ok(())
+        }
+        .await;
+        if result.is_err() {
+            let _ = self.release_directory_lease(lease).await;
+        }
+        result
     }
     async fn publish_leased_directory(
         &self,

@@ -28,6 +28,13 @@ This invalidates a previous holder without inspecting its interrupted operation.
 Reads continue while leased. Lease-only writes increment generation but do not
 change POSIX timestamps; directory content changes update mtime and ctime.
 
+For mkdir, the final parent-directory edit also clears that parent's lease in
+the same conditional PUT. This consumes the holder; it cannot publish again.
+The acquisition ETag and owner deadline still fence the final write, and an
+expired response is reported as a conflict even if it applied. Other acquired
+leases, including a distinct root topology lease, are released afterwards.
+A failed edit only attempts a fenced release against its original ETag.
+
 Leases needed by one operation are acquired in inode-ID order. Partial acquisition
 is released before retry; retries are bounded to 16. Directory topology changes
 (mkdir, directory rename, rmdir) additionally acquire the root inode lease. This

@@ -1,4 +1,5 @@
 //! Object storage backends and provider-neutral `ObjectStore` abstraction.
+mod metadata_cache;
 pub mod s3;
 
 use s3::{Connection, ConnectionError, ObjectPage, PutResult, StoredObject};

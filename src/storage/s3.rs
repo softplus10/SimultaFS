@@ -1,7 +1,8 @@
 //! Pooled S3 client, bounded object reads and conditional object publication.
 
+use super::metadata_cache::MetadataCache;
 use std::error::Error;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
@@ -33,6 +34,7 @@ pub struct Connection {
     timeout: Duration,
     data_requests: Arc<Semaphore>,
     control_requests: Arc<Semaphore>,
+    metadata_cache: Arc<Mutex<MetadataCache>>,
 }
 
 pub type ConnectionError = Box<dyn Error + Send + Sync>;
@@ -110,6 +112,7 @@ impl Connection {
             timeout: config.timeout,
             data_requests: Arc::new(Semaphore::new(60)),
             control_requests: Arc::new(Semaphore::new(4)),
+            metadata_cache: Arc::default(),
         })
     }
 
@@ -161,6 +164,7 @@ pub enum PutResult {
     Applied(String),
     Conflict,
 }
+#[derive(Clone)]
 pub struct StoredObject {
     pub bytes: Vec<u8>,
     pub etag: String,
@@ -237,6 +241,7 @@ impl Connection {
     }
     /// Idempotent cleanup of an immutable object after its reference is retired.
     pub async fn delete(&self, key: &str) -> Result<(), ConnectionError> {
+        self.metadata_cache.lock().unwrap().remove(key);
         let _permit = self.request(false).await?;
         self.client
             .delete_object()
@@ -275,14 +280,21 @@ impl Connection {
         key: &str,
         limit: usize,
     ) -> Result<Option<StoredObject>, ConnectionError> {
-        self.get_class(key, limit, false, None).await
+        let cached = self.metadata_cache.lock().unwrap().get(key, limit);
+        let result = self.get_class(key, limit, false, None, cached).await?;
+        let mut cache = self.metadata_cache.lock().unwrap();
+        match &result {
+            Some(object) => cache.insert(key, &object.bytes, &object.etag),
+            None => cache.remove(key),
+        }
+        Ok(result)
     }
     pub async fn get_data(
         &self,
         key: &str,
         limit: usize,
     ) -> Result<Option<StoredObject>, ConnectionError> {
-        self.get_class(key, limit, true, None).await
+        self.get_class(key, limit, true, None, None).await
     }
     pub async fn get_data_range(
         &self,
@@ -294,7 +306,8 @@ impl Connection {
             return Err("empty range".into());
         }
         let end = offset.checked_add(len as u64).ok_or("range overflow")?;
-        self.get_class(key, len, true, Some((offset, end))).await
+        self.get_class(key, len, true, Some((offset, end)), None)
+            .await
     }
     async fn get_class(
         &self,
@@ -302,16 +315,25 @@ impl Connection {
         limit: usize,
         data: bool,
         range: Option<(u64, u64)>,
+        cached: Option<Arc<StoredObject>>,
     ) -> Result<Option<StoredObject>, ConnectionError> {
         let _permit = self.request(data).await?;
         let deadline = tokio::time::Instant::now() + self.timeout;
         let chunk_timeout = attempt_timeout(self.timeout);
         let mut request = self.client.get_object().bucket(&self.bucket).key(key);
+        if let Some(object) = &cached {
+            request = request.if_none_match(&object.etag);
+        }
         if let Some((start, end)) = range {
             request = request.range(format!("bytes={start}-{}", end - 1));
         }
         let mut response = match request.send().await {
             Ok(r) => r,
+            Err(e) if e.raw_response().is_some_and(|r| r.status().as_u16() == 304) => {
+                return cached
+                    .map(|object| Some((*object).clone()))
+                    .ok_or_else(|| "unexpected S3 304 without cached ciphertext".into());
+            }
             Err(e) if e.as_service_error().is_some_and(|s| s.is_no_such_key()) => return Ok(None),
             Err(e) => return Err(e.into()),
         };
@@ -413,9 +435,16 @@ impl Connection {
             .await;
         drop(permit);
         match result {
-            Ok(r) => Ok(PutResult::Applied(
-                r.e_tag().ok_or("S3 PUT response lacks ETag")?.to_owned(),
-            )),
+            Ok(r) => {
+                let etag = r.e_tag().ok_or("S3 PUT response lacks ETag")?.to_owned();
+                if !data {
+                    self.metadata_cache
+                        .lock()
+                        .unwrap()
+                        .insert(key, &bytes, &etag);
+                }
+                Ok(PutResult::Applied(etag))
+            }
             Err(e) => {
                 let status = e.raw_response().map(|r| r.status().as_u16());
                 let conflict = matches!(status, Some(409 | 412));
@@ -432,7 +461,7 @@ impl Connection {
                 // lost 200 whose retry returned 409/412), while skipping deterministic
                 // client/auth rejections such as 400/401/403/404.
                 if should_readback(status) {
-                    match self.get_class(key, bytes.len(), data, None).await {
+                    match self.get_class(key, bytes.len(), data, None, None).await {
                         Ok(Some(current)) if current.bytes.as_slice() == bytes.as_ref() => {
                             log::info!(
                                 "S3 PUT confirmed by exact-byte readback after failed response"
@@ -489,6 +518,7 @@ impl Connection {
             timeout,
             data_requests: Arc::new(Semaphore::new(60)),
             control_requests: Arc::new(Semaphore::new(4)),
+            metadata_cache: Arc::default(),
         }
     }
 }
@@ -554,6 +584,156 @@ mod tests {
         }
         body.truncate(content_len);
         (headers, body)
+    }
+
+    #[tokio::test]
+    async fn metadata_cache_revalidates_updates_deletion_errors_and_read_limits() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let cases = [
+                ("PUT", Some("*"), 200, "\"v1\"", ""),
+                ("GET", Some("\"v1\""), 304, "\"v1\"", ""),
+                // Another client publishes v2: an old cache must accept its body.
+                ("GET", Some("\"v1\""), 200, "\"v2\"", "new"),
+                ("GET", Some("\"v2\""), 304, "\"v2\"", ""),
+                // Data reads bypass the metadata cache, including conditional headers.
+                ("GET", None, 200, "\"v2\"", "new"),
+                // A smaller caller limit cannot reuse a larger cached value.
+                ("GET", None, 200, "\"v2\"", "new"),
+                // Access errors must not fall back to cached data.
+                (
+                    "GET",
+                    Some("\"v2\""),
+                    403,
+                    "",
+                    "<Error><Code>AccessDenied</Code></Error>",
+                ),
+                (
+                    "GET",
+                    Some("\"v2\""),
+                    404,
+                    "",
+                    "<Error><Code>NoSuchKey</Code></Error>",
+                ),
+                // A deleted object clears the cache; absence is not cached.
+                (
+                    "GET",
+                    None,
+                    404,
+                    "",
+                    "<Error><Code>NoSuchKey</Code></Error>",
+                ),
+                ("GET", None, 304, "", ""),
+            ];
+            for (method, condition, status, etag, body) in cases {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let (headers, _) = read_http_request(&mut stream).await;
+                assert!(headers.starts_with(&format!("{method} /test/meta")));
+                let actual = headers.lines().find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("if-none-match")
+                        .then(|| value.trim())
+                });
+                assert_eq!(actual, condition);
+                let tag = if etag.is_empty() {
+                    String::new()
+                } else {
+                    format!("ETag: {etag}\r\n")
+                };
+                let reply = format!(
+                    "HTTP/1.1 {status} Test\r\n{tag}Content-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+        let connection = Connection::test_client(&endpoint);
+        connection.put("meta", b"old".to_vec(), None).await.unwrap();
+        assert_eq!(
+            connection.get("meta", 3).await.unwrap().unwrap().bytes,
+            b"old"
+        );
+        assert_eq!(
+            connection
+                .clone()
+                .get("meta", 3)
+                .await
+                .unwrap()
+                .unwrap()
+                .bytes,
+            b"new"
+        );
+        assert_eq!(
+            connection.get("meta", 3).await.unwrap().unwrap().bytes,
+            b"new"
+        );
+        assert_eq!(
+            connection.get_data("meta", 3).await.unwrap().unwrap().bytes,
+            b"new"
+        );
+        assert!(connection.get("meta", 2).await.is_err());
+        assert!(connection.get("meta", 3).await.is_err());
+        assert!(connection.get("meta", 3).await.unwrap().is_none());
+        assert!(connection.get("meta", 3).await.unwrap().is_none());
+        assert!(connection.get("meta", 3).await.is_err());
+        tokio::time::timeout(Duration::from_secs(10), server)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn late_not_modified_response_cannot_hide_a_newer_remote_version() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let (seen, waiting) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let reply = |tag: &str, body: &str| {
+                format!(
+                    "HTTP/1.1 200 OK\r\nETag: {tag}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+            };
+            let (mut seed, _) = listener.accept().await.unwrap();
+            let _ = read_http_request(&mut seed).await;
+            seed.write_all(reply("\"v1\"", "old").as_bytes())
+                .await
+                .unwrap();
+            let (mut slow, _) = listener.accept().await.unwrap();
+            let (headers, _) = read_http_request(&mut slow).await;
+            assert!(headers.to_lowercase().contains("if-none-match: \"v1\""));
+            seen.send(()).unwrap();
+            // The slow request validated v1 before another client published v2.
+            let (mut fast, _) = listener.accept().await.unwrap();
+            let _ = read_http_request(&mut fast).await;
+            fast.write_all(reply("\"v2\"", "new").as_bytes())
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            slow.write_all(
+                b"HTTP/1.1 304 Not Modified\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            // Even if the late response restored v1 to the local cache, the next
+            // read still contacts the server and receives v2, rather than a TTL hit.
+            let (mut final_read, _) = listener.accept().await.unwrap();
+            let _ = read_http_request(&mut final_read).await;
+            final_read
+                .write_all(reply("\"v2\"", "new").as_bytes())
+                .await
+                .unwrap();
+        });
+        let c = Connection::test_client(&endpoint);
+        assert_eq!(c.get("meta", 3).await.unwrap().unwrap().bytes, b"old");
+        let first = c.clone();
+        let slow = tokio::spawn(async move { first.get("meta", 3).await.unwrap().unwrap() });
+        waiting.await.unwrap();
+        assert_eq!(c.get("meta", 3).await.unwrap().unwrap().bytes, b"new");
+        assert_eq!(slow.await.unwrap().bytes, b"old");
+        assert_eq!(c.get("meta", 3).await.unwrap().unwrap().bytes, b"new");
+        server.await.unwrap();
     }
 
     #[tokio::test]
