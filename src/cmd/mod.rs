@@ -15,6 +15,8 @@ mod mount_test;
 mod password_input;
 mod remove_key;
 mod s3;
+#[cfg(feature = "sharing")]
+mod share;
 mod snapshot;
 
 use clap::{Parser, Subcommand};
@@ -32,6 +34,12 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Serve, create, receive or revoke UUID-based encrypted shares.
+    #[cfg(feature = "sharing")]
+    Share(share::Args),
+    /// Run the optional axum/SQLite sharing server with S3 access.
+    #[cfg(feature = "sharing")]
+    ShareServer(share::ServerArgs),
     /// Manage online, read-only snapshots of committed metadata.
     Snapshot(snapshot::Args),
     /// COW-clone a committed regular file into a new path in the same volume.
@@ -68,6 +76,10 @@ enum Command {
 
 pub(crate) fn run() -> Result<(), ConnectionError> {
     match Cli::parse().command {
+        #[cfg(feature = "sharing")]
+        Command::Share(args) => share::run(args),
+        #[cfg(feature = "sharing")]
+        Command::ShareServer(args) => share::serve(args),
         Command::Snapshot(args) => snapshot::run(args),
         Command::Clone(args) => clone::run(args),
         Command::MountTest(args) => mount_test::run(args),
@@ -89,6 +101,57 @@ pub(crate) fn run() -> Result<(), ConnectionError> {
 mod tests {
     use super::*;
     use clap::{CommandFactory, error::ErrorKind};
+
+    #[cfg(feature = "sharing")]
+    #[test]
+    fn sharing_server_publisher_and_recipient_are_separate_commands() {
+        assert!(
+            Cli::try_parse_from([
+                "simultafs",
+                "share-server",
+                "--bucket",
+                "b",
+                "--database",
+                "shares.sqlite",
+                "--admin-token-file",
+                "token",
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "simultafs",
+                "share",
+                "create",
+                "dir/file",
+                "--bucket",
+                "b",
+                "--server",
+                "https://share.example",
+                "--admin-token-file",
+                "token",
+                "--ticket",
+                "recipient.json",
+                "--cache-dir",
+                "/cache",
+            ])
+            .is_ok()
+        );
+        // Receiving requires no S3 configuration, administrator token or password.
+        assert!(
+            Cli::try_parse_from([
+                "simultafs",
+                "share",
+                "get",
+                "--ticket",
+                "recipient.json",
+                "--output",
+                "file",
+            ])
+            .is_ok()
+        );
+        assert!(Cli::try_parse_from(["simultafs", "share", "serve"]).is_err());
+    }
 
     #[test]
     fn command_definitions_are_consistent() {

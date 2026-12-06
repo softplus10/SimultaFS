@@ -81,6 +81,28 @@ impl SnapshotView {
     }
 }
 
+/// Read-only view of the metadata committed when it was pinned. Later
+/// commits stay invisible, so readers see one consistent tree.
+pub struct CommittedView {
+    volume: Arc<Volume>,
+}
+impl CommittedView {
+    pub fn root(&self) -> [u8; 16] {
+        self.volume.root
+    }
+    pub async fn load(&self, id: [u8; 16]) -> Result<Loaded> {
+        self.volume.load(id).await
+    }
+    pub async fn lookup(&self, parent: [u8; 16], name: &str) -> Result<Option<Entry>> {
+        self.volume.lookup(parent, name).await
+    }
+    pub fn file(&self, loaded: Loaded, cache: &Path) -> Result<SnapshotFile> {
+        Ok(SnapshotFile {
+            session: self.volume.file(loaded, cache)?,
+        })
+    }
+}
+
 pub(super) struct LoadedCatalog {
     pub catalog: Catalog,
     pub extensions: Vec<Extension>,
@@ -203,6 +225,14 @@ impl Volume {
             Ok(v.read_snapshot_catalog().await?.catalog.snapshots)
         })
         .await
+    }
+    /// Pin the currently committed namespace tree without publishing a snapshot.
+    pub async fn pin_committed(&self) -> Result<CommittedView> {
+        let namespace = self.store.namespace_store().ok_or(Error::Invalid)?;
+        let tree = namespace.committed_tree().await?.ok_or(Error::Missing)?;
+        let volume = Arc::new(self.view(namespace.frozen(tree)));
+        volume.load(volume.root).await?;
+        Ok(CommittedView { volume })
     }
     pub async fn open_snapshot(&self, id: [u8; 16]) -> Result<SnapshotView> {
         let info = self

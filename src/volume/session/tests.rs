@@ -12,6 +12,8 @@ mod offline_snapshots;
 mod packs;
 mod record_keys;
 mod scaling;
+#[cfg(feature = "sharing")]
+mod sharing;
 mod slices;
 mod uploads;
 mod writeback;
