@@ -48,14 +48,14 @@ fn golden(text: &str) -> Vec<u8> {
 
 #[test]
 fn header_matches_independently_encoded_wire_fixture() {
-    let bytes = golden(include_str!("fixtures/header-v5.hex"));
+    let bytes = golden(include_str!("fixtures/header-v6.hex"));
     assert_eq!(header().encode().unwrap(), bytes);
     assert_eq!(Header::decode(&bytes).unwrap(), header());
 }
 
 #[test]
 fn protected_config_matches_wire_fixture_without_a_root_key_field() {
-    let bytes = golden(include_str!("fixtures/header-config-v5.hex"));
+    let bytes = golden(include_str!("fixtures/header-config-v6.hex"));
     assert_eq!(config().encode().unwrap(), bytes);
     assert_eq!(ProtectedConfig::decode(&bytes).unwrap(), config());
 }
@@ -414,4 +414,16 @@ fn debug_output_redacts_the_naming_secret_including_in_parent_config() {
         assert!(debug.contains("[REDACTED]"));
         assert!(!debug.contains(&secret));
     }
+}
+
+#[test]
+fn rejects_header_v5_before_opening_an_old_snapshot_catalog() {
+    assert_eq!(
+        Header::decode(&golden(include_str!("fixtures/header-v5.hex"))),
+        Err(FormatError::UnsupportedVersion(5))
+    );
+    assert_eq!(
+        ProtectedConfig::decode(&golden(include_str!("fixtures/header-config-v5.hex"))),
+        Err(FormatError::UnsupportedVersion(5))
+    );
 }

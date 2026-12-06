@@ -662,3 +662,67 @@ async fn atomic_namespace_independent_clients_keep_all_creates_and_prevent_move_
     assert_eq!(usize::from(x.is_ok()) + usize::from(y.is_ok()), 1);
     assert_eq!(a.list(a.root).await.unwrap(), b.list(b.root).await.unwrap());
 }
+
+#[tokio::test]
+#[ignore = "requires a disposable real S3/MinIO bucket"]
+async fn online_snapshots_keep_old_and_shared_versions_through_offline_gc() {
+    use simultafs::volume::{GcOptions, SnapshotOptions};
+    let c = connection();
+    let volume = Volume::format(c, prefix(), b"online snapshots", WriterPolicy::default())
+        .await
+        .unwrap();
+    let loaded = volume
+        .create(volume.root, "file", inode::FILE)
+        .await
+        .unwrap();
+    let id = loaded.body.id;
+    let cache = std::env::temp_dir().join(format!(
+        "simultafs-online-snapshots-{}",
+        uuid::Uuid::from_bytes(crypto::random_uuid().unwrap())
+    ));
+    std::fs::create_dir_all(&cache).unwrap();
+    let mut file = volume.file(loaded, &cache).unwrap();
+    file.write(0, &vec![3; 150_000]).await.unwrap();
+    file.commit().await.unwrap();
+    drop(file);
+    let old = volume
+        .create_snapshot("old", SnapshotOptions::default())
+        .await
+        .unwrap();
+    let mut file = volume.file(volume.load(id).await.unwrap(), &cache).unwrap();
+    file.write(0, &vec![7; 150_000]).await.unwrap();
+    file.commit().await.unwrap();
+    drop(file);
+    let new = volume
+        .create_snapshot("new", SnapshotOptions::default())
+        .await
+        .unwrap();
+    volume.unlink(volume.root, "file").await.unwrap();
+    let gc = GcOptions {
+        delete: true,
+        ..Default::default()
+    };
+    volume.collect_garbage(gc).await.unwrap();
+    for (info, byte) in [(&old, 3), (&new, 7)] {
+        let view = volume.open_snapshot(info.id).await.unwrap();
+        let mut file = view.file(view.load(id).await.unwrap(), &cache).unwrap();
+        assert_eq!(file.read(0, 150_000).await.unwrap(), vec![byte; 150_000]);
+    }
+    volume
+        .delete_snapshot(old.id, SnapshotOptions::default())
+        .await
+        .unwrap();
+    volume.collect_garbage(gc).await.unwrap();
+    let view = volume.open_snapshot(new.id).await.unwrap();
+    let mut file = view.file(view.load(id).await.unwrap(), &cache).unwrap();
+    assert_eq!(file.read(0, 4).await.unwrap(), vec![7; 4]);
+    drop(file);
+    drop(view);
+    volume
+        .delete_snapshot(new.id, SnapshotOptions::default())
+        .await
+        .unwrap();
+    volume.collect_garbage(gc).await.unwrap();
+    assert!(volume.list_snapshots().await.unwrap().is_empty());
+    std::fs::remove_dir_all(&cache).unwrap();
+}

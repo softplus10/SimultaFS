@@ -215,7 +215,7 @@ async fn failed_root_publish_leaves_no_partial_metadata_and_offline_sweep_reclai
     assert!(n.commit(&t).await.is_err());
     assert!(bytes(&n, "unit/parent").await.is_none());
     assert!(bytes(&n, "unit/child").await.is_none());
-    assert!(n.sweep_versions().await.unwrap() >= 3);
+    assert!(n.sweep_versions(&[], None).await.unwrap() >= 3);
     assert_eq!(m.objects.lock().unwrap().len(), 1);
 }
 #[tokio::test]
@@ -277,7 +277,7 @@ async fn radix_splits_path_copies_and_deletes_preserve_all_other_values() {
         );
         assert!(bytes(old.as_ref(), &k).await.is_some());
     }
-    assert!(n.sweep_versions().await.unwrap() > 90);
+    assert!(n.sweep_versions(&[], None).await.unwrap() > 90);
     for i in 90..180 {
         assert!(bytes(&n, &format!("unit/k{i:04}")).await.is_some());
     }
@@ -614,8 +614,40 @@ async fn sweep_rejects_a_shared_page_before_listing_or_deleting_candidates() {
         .await
         .unwrap();
     let before = m.objects.lock().unwrap().len();
-    let error = n.sweep_versions().await.unwrap_err();
+    let error = n.sweep_versions(&[], None).await.unwrap_err();
     assert!(error.to_string().contains("repeated page"));
     assert_eq!(m.lists.load(Ordering::SeqCst), 0);
     assert_eq!(m.objects.lock().unwrap().len(), before);
+}
+
+#[tokio::test]
+async fn sweep_validates_shared_root_references_and_catalog_root_guard_before_deletion() {
+    let (memory, namespace) = setup().await;
+    namespace.put("unit/key", vec![1], None).await.unwrap();
+    let transaction = namespace.begin().await.unwrap();
+    let mut reference = transaction.capture_tree().unwrap();
+    reference.len += 1;
+    let before = memory.objects.lock().unwrap().len();
+    let error = namespace
+        .sweep_versions(&[reference], None)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("reference mismatch"));
+    assert_eq!(memory.objects.lock().unwrap().len(), before);
+    let etag = transaction.root_etag().unwrap();
+    namespace
+        .put(
+            "unit/key",
+            vec![2],
+            Some(&namespace.head_etag("unit/key").await.unwrap()),
+        )
+        .await
+        .unwrap();
+    let before = memory.objects.lock().unwrap().len();
+    let error = namespace
+        .sweep_versions(&[], Some(&etag))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("changed before offline sweep"));
+    assert_eq!(memory.objects.lock().unwrap().len(), before);
 }

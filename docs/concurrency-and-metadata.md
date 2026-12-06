@@ -144,7 +144,7 @@ specified in [atomic namespace transactions](atomic-namespace.md).
 
 ## Compatibility and namespace transactions
 
-Header v5 and inode v12 reject previous volumes. There is no compatibility path or
+Header v6 and inode v12 reject previous volumes. There is no compatibility path or
 automatic migration. Export with an old client and import into a new, separate volume.
 All metadata publication now uses [one namespace-root CAS](atomic-namespace.md).
 Rename, rmdir, create, link/unlink and private index-page changes commit together;

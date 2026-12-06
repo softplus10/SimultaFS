@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
 pub const MAX_SNAPSHOTS: usize = 1024;
-pub const VERSION: u16 = 2;
+pub const VERSION: u16 = 3;
 type Result<T> = std::result::Result<T, FormatError>;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -18,8 +18,7 @@ pub struct SnapshotInfo {
     pub name: String,
     pub created: Timestamp,
     pub root: [u8; 16],
-    pub inodes: u64,
-    pub logical_bytes: u64,
+    pub tree: super::namespace::Reference,
     #[serde(deserialize_with = "bounded::<_, _, MAX_EXTENSIONS>")]
     pub extensions: Vec<Extension>,
 }
@@ -54,12 +53,12 @@ impl Catalog {
             s.created.to_system_time()?;
             if s.id == [0; 16]
                 || s.root == [0; 16]
-                || s.inodes == 0
                 || !ids.insert(s.id)
                 || previous.is_some_and(|p: &str| p >= s.name.as_str())
             {
                 return Err(FormatError::Invalid("snapshot catalog entry"));
             }
+            s.tree.validate(super::namespace::MAX_PAGE)?;
             validate_extensions(&s.extensions)?;
             previous = Some(s.name.as_str());
         }

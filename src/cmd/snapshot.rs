@@ -41,19 +41,11 @@ impl Offline {
 #[derive(Subcommand)]
 enum Command {
     /// Capture committed metadata and reuse immutable data packs.
-    Create {
-        name: String,
-        #[command(flatten)]
-        offline: Offline,
-    },
+    Create { name: String },
     /// List published snapshots.
     List,
     /// Remove a snapshot from the catalog; offline GC reclaims its objects later.
-    Delete {
-        snapshot: String,
-        #[command(flatten)]
-        offline: Offline,
-    },
+    Delete { snapshot: String },
     /// Restore a complete snapshot under a NEW directory in the live volume.
     Restore {
         snapshot: String,
@@ -126,8 +118,10 @@ pub(super) fn run(args: Args) -> Result<(), ConnectionError> {
         )
         .await?;
         match args.command {
-            Command::Create { name, offline } => {
-                let info = volume.create_snapshot(&name, offline.options()?).await?;
+            Command::Create { name } => {
+                let info = volume
+                    .create_snapshot(&name, SnapshotOptions::default())
+                    .await?;
                 println!(
                     "Created snapshot {} ({})",
                     info.name,
@@ -137,17 +131,18 @@ pub(super) fn run(args: Args) -> Result<(), ConnectionError> {
             Command::List => {
                 for info in volume.list_snapshots().await? {
                     println!(
-                        "{}\t{}\t{}\t{}",
+                        "{}\t{}\t{}",
                         uuid::Uuid::from_bytes(info.id),
                         info.created.seconds,
-                        info.inodes,
                         info.name
                     );
                 }
             }
-            Command::Delete { snapshot, offline } => {
+            Command::Delete { snapshot } => {
                 let id = select(&volume, &snapshot).await?;
-                volume.delete_snapshot(id, offline.options()?).await?;
+                volume
+                    .delete_snapshot(id, SnapshotOptions::default())
+                    .await?;
                 println!("Deleted snapshot {snapshot}; run offline GC to reclaim unused objects");
             }
             Command::Restore {

@@ -1,7 +1,7 @@
 # File extent and last-writer indexes
 
 Inode v12 uses `Indexed(FileRoot)` (enum tag 2), Inline (tag 0) and flat
-slice extents (tag 1). Header v5 introduces [atomic namespace storage](atomic-namespace.md); directory payloads and metadata chunk v2 keep their encodings.
+slice extents (tag 1). Header v6 introduces [atomic namespace storage](atomic-namespace.md); directory payloads and metadata chunk v2 keep their encodings.
 Pre-freeze inode v1–v11 and file-index page v1–v3 are rejected.
 
 Small files retain the flat representation. Publication promotes a file when it

@@ -13,6 +13,13 @@ pub trait ObjectStore: Send + Sync {
     fn namespace_store(&self) -> Option<namespace::NamespaceStore> {
         None
     }
+    /// Pin the transaction's original tree; invalidate capture if another root wins.
+    fn capture_tree(&self) -> Option<crate::format::namespace::Reference> {
+        None
+    }
+    fn root_etag(&self) -> Option<String> {
+        None
+    }
     fn is_transaction_view(&self) -> bool {
         false
     }

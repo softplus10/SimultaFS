@@ -49,7 +49,7 @@ can temporarily copy the staged ciphertext. These protocol buffers are outside
 the managed file-working-memory budget; concurrent transactions multiply them.
 Offline inventories are bounded independently. Logical namespace inventory
 collection receives the caller object budget, and filtered physical listings
-have a separate 100,000-object scan bound. Large copy-based snapshots/restores
+have a separate 100,000-object scan bound. Copy-based subtree restores
 remain subject to the transaction staging/read limits. Use an OS/container limit
 when a hard process-wide memory ceiling is required.
 

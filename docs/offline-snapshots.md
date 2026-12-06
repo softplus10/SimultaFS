@@ -1,167 +1,109 @@
-# Offline snapshots
+# Online snapshots
 
-Snapshots retain a read-only copy of the entire volume's committed namespace and
-metadata. Immutable data records are shared with live files. Ordinary inode CAS,
-byte-range conflict checks and background writeback are unchanged; no inode
-revision log or writer-wide root CAS is introduced.
+A snapshot retains an immutable namespace tree reference. Creation and deletion
+are online catalog edits, published through the same root CAS as mkdir and fsync.
+They do not scan or copy inodes, file indexes or directory pages. Capturing a
+large volume therefore does not consume one staged write per metadata object.
 
 ## Commands
 
-Use the normal S3 connection environment. Connection, prefix, slot and password
-options belong before the snapshot subcommand:
+Use the normal S3 environment; connection/prefix/password options precede the
+snapshot subcommand:
 
 ```sh
-# First fsync and cleanly unmount ALL clients, including mappings/upload workers.
-simultafs snapshot --prefix test/ --password-file /private/password create before-update --offline
+simultafs snapshot --prefix test/ --password-file /private/password create before-update
 simultafs snapshot --prefix test/ --password-file /private/password list
-
-# Read saved metadata/data through the CLI, without making a writable mount.
 simultafs snapshot --prefix test/ --password-file /private/password ls before-update /
 simultafs snapshot --prefix test/ --password-file /private/password cat before-update documents/file.bin \
   --cache-dir /private/snapshot-cache > recovered.bin
+simultafs snapshot --prefix test/ --password-file /private/password delete before-update
 
-# With ALL clients stopped, recover the saved tree into a NEW directory.
+# Stop ALL mounts, snapshot readers, mappings, uploaders and administrators first.
 simultafs snapshot --prefix test/ --password-file /private/password restore before-update recovered --offline
-
-# Remove the catalog entry; actual reclamation happens in a later offline GC.
-simultafs snapshot --prefix test/ --password-file /private/password delete before-update --offline
 simultafs gc --prefix test/ --password-file /private/password --offline --delete
 ```
 
-Omitting `--password-file` prompts privately. `--slot UUID` selects one of multiple
-keyslots. Snapshot selectors accept a name or UUID; an exact name wins. Names are
-unique, nonempty, at most 255 UTF-8 bytes, without `/` or NUL, and not `.` or `..`.
-Paths are volume-relative with an optional leading slash; `ls /` lists the saved
-root. Dot/parent/empty path components are rejected and symlinks are not followed.
-`cat` requires a regular file and an explicit private directory for anonymous
-plaintext staging files. These commands use the volume's master key/S3 credentials,
-as volume administration operations rather than a mounted user's numeric DAC.
+Names/UUIDs select snapshots; exact names win. Names are unique, 1–255 UTF-8 bytes,
+without slash/NUL, and cannot be `.` or `..`. Listing prints UUID, creation seconds
+and name. Inode/byte summaries are intentionally absent: computing them would
+require a full scan. Capture does not validate every descendant for preexisting
+corruption; fsck/GC remain separate checks.
 
-Create, delete and restore require `--offline`. This is an operator assertion,
-not a distributed lock or client detector. Stop every mount, snapshot reader,
-mapping, uploader, collector and other administrator for the whole operation.
-Creation includes only successfully committed contents. It does not flush another
-process's buffers. Reads/listing need no offline assertion, but do not authorize
-GC or protect an open snapshot against concurrent delete/collection.
+`ls` and `cat` use a read-only store pinned to the saved tree, including negative
+lookups. They never fall back to live metadata. File and pack writes/deletes are
+rejected by that store. The CLI exposes no writable snapshot mount. All commands
+use volume administration credentials; they do not apply a mounted user's DAC.
 
-Restore requires existing parent directories and an unused destination name.
-It copies the entire saved root beneath that new directory, preserving numeric
-uid/gid/mode, timestamps, hard-link aliases, inline data, sparse holes and raw
-symlink targets. IDs and metadata keys are fresh; restored immutable-record keys and
-references are shared. Absolute symlink targets stay absolute. Restored
-files can be edited independently like COW clones. In-place rollback and read-only
-FUSE snapshot mounts are outside this implementation.
+Capture includes committed contents only, and does not flush dirty buffers in
+other clients. Its successful root CAS is the capture point: any intervening root
+commit invalidates the preparation and capture retries from a fresh tree. The
+saved reference precedes the catalog edit in that CAS, so no tree points to itself.
+There is one publication CAS, plus catalog revision and COW path writes. Work is
+independent of volume inode count, but depends on bounded catalog size/tree depth
+and contention; this is not a claim of one HTTP request or constant latency.
 
-## Object layout and encryption
+Deleting an entry is also online. An already open view retains its saved reference
+until a later exclusive GC; readers do not hold distributed pins. Stop snapshot
+readers as well as writers before physical collection. There is no age-based or
+root-ETag substitute for stopping unpublished uploads.
 
-```text
-<prefix>header
-<prefix><64-hex live inode/index names>
-<prefix>packs/<32-hex UUID>                 shared immutable data
-<prefix>snapshots/catalog                  encrypted, exact-CAS publication
-<prefix>snapshots/<32-hex snapshot UUID>/
-    <64-hex inode/index names>             private immutable metadata tree
-```
+## Format and retention
 
-`format` always creates an empty snapshot catalog before publishing the header.
-The catalog is required even when there are no snapshots. Missing, malformed or
-unauthenticated catalogs fail opening and GC; they are never treated as empty.
-No upgrade path is supplied for volumes lacking this required object.
+Header v6 requires snapshot catalog v3; earlier headers/catalogs are rejected.
+There is no in-place migration. Export using the old client and import to a fresh
+volume. Never point old and new clients at the same volume.
 
-Catalog plaintext uses a canonical `SMTFSSCT` v2 frame containing a name-sorted
-vector of up to 1,024 entries and forward-compatible extensions (pre-freeze v1
-catalogs are rejected):
+The encrypted logical `snapshots/catalog` lives in the namespace map. `format`
+creates it even when empty. Missing/malformed/unauthenticated catalogs fail closed.
+Its `SMTFSSCT` plaintext and `SMTFSSCO` envelope use schema 3. Catalog entries are
+name-sorted, with unique nonzero IDs, valid timestamps and authenticated references:
 
 ```text
-Catalog {
-  snapshots: Vec<SnapshotInfo>,
-  extensions: Vec<Extension>,
-}
 SnapshotInfo {
-  id:[u8;16], name:String, created:Timestamp, root:[u8;16],
-  inodes:u64, logical_bytes:u64,
+  id: [u8;16], name: String, created: Timestamp, root: [u8;16],
+  tree: Reference { id: [u8;16], len: u32 },
   extensions: Vec<Extension>,
 }
 ```
 
-The `SMTFSSCO` v2 envelope stores the AEAD descriptor, fresh nonce, ciphertext,
-and `extensions: Vec<Extension>`.
-Its key derives from the master key with filesystem-ID salt and HKDF info
-`SimultaFS/v1/snapshot-catalog`. AAD uses domain `SimultaFS/snapshot-catalog\0`,
-schema 2, the filesystem ID, full actual catalog key, algorithm, nonce, and
-envelope extensions. Extensions follow the object extension rules (at most 64
-entries, ascending kinds >= 0x8000, at most 4,096 bytes each; unknown optional
-extensions on `CatalogObject`, `Catalog`, and `SnapshotInfo` are preserved
-across catalog updates, and unknown required extensions are rejected).
-Names and summaries are encrypted; ciphertext is bounded to the existing metadata
-limit. Duplicate names/IDs, invalid timestamps, nil IDs and zero inode counts fail
-validation before a catalog can be published.
+The catalog has at most 1,024 entries and the metadata ciphertext size bound.
+Unknown optional extensions on catalog/envelope/entries survive edits; unknown
+required extensions are rejected. AEAD binds schema 3, filesystem ID, actual
+logical catalog key, algorithm, nonce and extensions. The HKDF key domain remains
+`SimultaFS/v1/snapshot-catalog`; the separate namespace revision envelope also
+binds the physical revision key.
 
-Saved trees retain inode v12, file-index page v4, directory payload v1/v2 and
-metadata chunk v2. Each saved inode receives a fresh metadata key. Existing body
-IDs are retained within the snapshot namespace, so hard links keep their identity.
-File mutation history and POSIX metadata
-are preserved. Private index pages are rebuilt rather than retaining live pages
-that normal writers can delete. Inode/page AEAD binds the actual snapshot object
-key; encrypted objects are resealed, never byte-copied to another S3 key.
+Snapshots share the original immutable radix pages, logical metadata revisions,
+inode keys, index pages and data packs. Live writes use COW paths and revisions;
+logical retirement does not delete physical objects. GC marks metadata from the
+live tree and every **currently registered** snapshot tree. A shared page is reused
+only with identical authenticated reference length and radix path. Traversal and
+physical listing limits are enforced before namespace deletion.
 
-Each referenced record's `data_id`/key, cipher suite and extents stay unchanged.
-Future live/restored writes use fresh record keys, outside the saved capabilities. Data GETs use
-the live pack prefix and original record AAD, even while metadata is read from
-the snapshot prefix. Creating or restoring a snapshot performs no data-record
-GET/PUT and needs no plaintext file spool. Small inline contents are part of the
-copied metadata. Catalog sealing uses the existing AEAD implementations; no new
-cryptographic primitive is introduced.
+Data GC traverses each saved root using its own logical inventory and marks all
+referenced packs. The physical pack listing is reused across roots; additional
+snapshots do not each trigger a full backing-store LIST. It never checks a saved inode against the live inode's ETag.
+Only the current catalog registers retained snapshots. Historical catalog bytes
+inside saved trees are ordinary immutable values, not recursive retention roots:
+a newer snapshot cannot accidentally pin a snapshot already deleted from the
+current registry. Whole packs survive while any retained file references a record;
+dead records in a live pack are not compacted.
 
-## Capture and publication
+## Restore and durability boundary
 
-1. Authenticate the current header and catalog, reject duplicate names and enforce
-   the inventory bound (`--max-objects`, default 100,000).
-2. Walk the current root, authenticating inode/index objects, deduplicating hard
-   links and checking referenced pack sizes/record bounds against inventory.
-   Directory cycles/hard links, dangling inode references and deleted directories
-   fail the capture. Symlink target paths are not traversed.
-3. Copy each inode and rebuild private indexes under a fresh snapshot prefix.
-   Recheck every original inode ETag against the scanned version.
-4. Authenticate the completed saved tree and validate its references/summaries;
-   recheck original ETags, then publish the catalog entry with one exact CAS.
+Subtree restore remains an exclusive, single-attempt metadata copy beneath a new
+directory, preserving hard links, sparse files, symlinks and POSIX metadata with
+fresh inode IDs/keys. It uses the saved tree as source and shares data-record
+capabilities. It remains O(N), subject to 1,024 staged writes / 32 MiB ciphertext /
+4,096 read keys and the inventory budget. Concurrent metadata changes abort it.
+Large batched restores and whole-volume rollback are not implemented.
 
-The catalog and copied tree commit together through the [namespace root
-CAS](atomic-namespace.md). Concurrent metadata changes abort an offline scan;
-large scans can hit the transaction's bounded read/write sets. Failed preparations
-are reclaimed by offline namespace GC. All clients must remain stopped.
+Whole-volume rollback must preserve current catalog semantics, monotonic generation
+and commit receipts, and fence stale writers before resurrecting old revision IDs.
+Simply publishing an old root blob is unsafe. Physical GC also remains offline:
+there is no distributed writer epoch or maintenance fence in this implementation.
 
-Restore scans/authenticates the saved tree, copies it under fresh live inode IDs,
-remaps directory entries once per original inode and checks source ETags. The copied metadata and destination attachment publish together with one namespace-root CAS.
-Failures can leave unreachable objects for GC. Existing destination names are
-never overwritten, and no live volume-root switch is performed.
-
-Work is proportional to saved metadata, not file bytes. Inventory and graph maps
-are bounded by `--max-objects`; file indexes use the existing managed memory
-budget. Directory listing/materialization retains its existing format limits.
-The capture's second inventory includes newly staged objects, so the bound must
-also accommodate the metadata copies.
-
-## Collection
-
-Offline GC marks both the live root and every catalog-listed snapshot root.
-Each tree's private inodes, file/directory index pages and shared data packs are
-retained. Catalog summaries are checked against the authenticated tree. A missing
-or corrupt saved dependency aborts the complete scan before any deletion.
-
-Deleting a snapshot only removes its catalog entry by exact CAS. A later exclusive
-GC collects unreferenced metadata and packs; a pack is kept if any live file,
-snapshot or restored file still references any record in it. Dead records inside
-a live pack are not compacted. Reserved snapshot keys are `snapshots/catalog` and
-`snapshots/<32 lowercase hex>/<64 lowercase hex>`; unrelated nested keys remain
-ignored. GC reports live inode counts separately from retained snapshot inodes.
-
-## Validation
-
-Loopback tests exercise both AEAD suites, zero data GET/PUT during capture/restore,
-live overwrite/unlink followed by GC/reopen, snapshot deletion and last-reference
-collection, preserved hard links/symlinks/sparse files/attributes, private large
-file and directory indexes after live-page retirement, required offline assertions,
-inventory bounds, conflicting catalogs, failed publication/restore, cross-volume
-catalog authentication and fail-closed missing/corrupt metadata. Codec tests cover
-canonical framing, entry limits, duplicate names/IDs and authenticated context.
+Snapshots provide committed/crash-consistent state, not application quiescence.
+With asynchronous rclone writeback, root acknowledgement may precede Drive flush;
+snapshot capture does not add a remote durability barrier. Retain gateway cache
+state across restart, and independently drain/verify Drive when that is required.

@@ -10,8 +10,8 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 const MAGIC: &[u8; 8] = b"SMTFSHDR";
 const CONFIG_MAGIC: &[u8; 8] = b"SMTFSCFG";
-/// Version 5 requires atomic namespace-root publication of inode metadata.
-pub const VERSION: u16 = 5;
+/// Version 6 requires atomic namespaces and immutable-root online snapshots.
+pub const VERSION: u16 = 6;
 pub const MAX_SIZE: usize = 1024 * 1024;
 pub const MAX_KEYSLOTS: usize = 64;
 pub const MAX_PARAMETERS: usize = 4096;

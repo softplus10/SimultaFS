@@ -107,7 +107,7 @@ reclaim records still referenced by a clone. Dead records inside live packs
 remain until a future compactor is implemented.
 
 Inode envelopes/bodies are v12 and file-index pages are v4. Record AAD retains
-schema 2. Header v5 introduces atomic namespace storage; directory payloads and metadata chunk v2 keep their encodings.
+schema 2. Header v6 introduces atomic namespace storage; directory payloads and metadata chunk v2 keep their encodings.
 Inode v1–v11 volumes are rejected; no in-place migration is provided.
 
 Loopback tests cover both cipher suites, zero data I/O during clone, overlapping

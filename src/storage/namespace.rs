@@ -131,6 +131,19 @@ impl NamespaceStore {
             .ok_or("logical metadata missing")?;
         Ok(self.value_key(relative, &reference))
     }
+    pub fn frozen(&self, tree: Reference) -> Arc<dyn ObjectStore> {
+        Arc::new(Frozen {
+            owner: self.clone(),
+            snapshot: Snapshot {
+                root: Root {
+                    generation: 0,
+                    tree: Some(tree),
+                    recent: vec![],
+                },
+                etag: String::new(),
+            },
+        })
+    }
     pub fn metrics(&self) -> Metrics {
         let m = &self.inner.metrics;
         Metrics {
@@ -497,6 +510,29 @@ impl NamespaceStore {
         }
         Ok(entries)
     }
+    /// Logical metadata of one immutable tree; reuse a separately listed pack inventory.
+    pub(crate) async fn tree_inventory(
+        &self,
+        tree: &Reference,
+        prefix: &str,
+        limit: usize,
+    ) -> Result<Vec<ListedObject>> {
+        let root = Root {
+            generation: 0,
+            tree: Some(tree.clone()),
+            recent: vec![],
+        };
+        Ok(self
+            .entries(&root, prefix, limit.min(MAX_INVENTORY))
+            .await?
+            .into_iter()
+            .map(|(key, value)| ListedObject {
+                key: format!("{}{}", self.inner.prefix, key),
+                etag: value.etag(),
+                size: u64::from(value.len),
+            })
+            .collect())
+    }
     async fn inventory(
         &self,
         snapshot: &Snapshot,
@@ -794,38 +830,57 @@ impl NamespaceStore {
             Ok(PutResult::Conflict)
         }
     }
-    pub async fn sweep_versions(&self) -> Result<usize> {
+    pub async fn sweep_versions(
+        &self,
+        roots: &[Reference],
+        expected: Option<&str>,
+    ) -> Result<usize> {
         let snapshot = self.snapshot().await?;
+        if expected.is_some_and(|etag| etag != snapshot.etag) {
+            return Err("namespace changed before offline sweep".into());
+        }
         let mut marked = BTreeSet::from([self.root_key()]);
-        let mut todo: Vec<_> = snapshot
-            .root
-            .tree
-            .clone()
-            .into_iter()
-            .map(|r| (r, vec![]))
-            .collect();
-        let mut visited = BTreeSet::new();
+        let mut trees: Vec<_> = snapshot.root.tree.clone().into_iter().collect();
+        trees.extend_from_slice(roots);
+        let mut visited = BTreeMap::new();
         let mut marked_values = 0usize;
-        while let Some((r, path)) = todo.pop() {
-            if !visited.insert(r.id) || visited.len() > MAX_INVENTORY {
-                return Err("namespace sweep page limit or repeated page".into());
-            }
-            marked.insert(self.page_key(&r));
-            match self.page(&r, &path).await? {
-                Page::Leaf(entries) => {
-                    for e in entries {
-                        marked_values += 1;
-                        if marked_values > MAX_INVENTORY {
-                            return Err("namespace sweep object limit exceeded".into());
-                        }
-                        marked.insert(self.value_key(&e.key, &e.value));
-                    }
+        for tree in trees {
+            let mut local = BTreeSet::new();
+            let mut todo = vec![(tree, vec![])];
+            while let Some((r, path)) = todo.pop() {
+                if !local.insert(r.id) {
+                    return Err("namespace sweep repeated page".into());
                 }
-                Page::Branch(children) => {
-                    for c in children {
-                        let mut p = path.clone();
-                        p.push(c.slot);
-                        todo.push((c.page, p));
+                if let Some((len, previous_path)) = visited.get(&r.id) {
+                    if *len != r.len || previous_path != &path {
+                        return Err("namespace sweep shared page reference mismatch".into());
+                    }
+                    continue;
+                }
+                if visited.len() >= MAX_INVENTORY {
+                    return Err("namespace sweep page limit exceeded".into());
+                }
+                let page = self.page(&r, &path).await?;
+                visited.insert(r.id, (r.len, path.clone()));
+                marked.insert(self.page_key(&r));
+                match page {
+                    Page::Leaf(entries) => {
+                        for e in entries {
+                            let name = self.value_key(&e.key, &e.value);
+                            if marked.insert(name) {
+                                marked_values += 1;
+                            }
+                            if marked_values > MAX_INVENTORY {
+                                return Err("namespace sweep object limit exceeded".into());
+                            }
+                        }
+                    }
+                    Page::Branch(children) => {
+                        for c in children {
+                            let mut p = path.clone();
+                            p.push(c.slot);
+                            todo.push((c.page, p));
+                        }
                     }
                 }
             }
@@ -1109,6 +1164,16 @@ impl ObjectStore for NamespaceStore {
     }
 }
 impl ObjectStore for Transaction {
+    fn namespace_store(&self) -> Option<NamespaceStore> {
+        Some(self.owner.clone())
+    }
+    fn capture_tree(&self) -> Option<Reference> {
+        self.stage.lock().unwrap().full_scan = true;
+        self.snapshot.root.tree.clone()
+    }
+    fn root_etag(&self) -> Option<String> {
+        Some(self.snapshot.etag.clone())
+    }
     fn is_transaction_view(&self) -> bool {
         true
     }
@@ -1253,5 +1318,93 @@ impl Transaction {
         }
         page.objects.sort_by(|a, b| a.key.cmp(&b.key));
         Ok(page)
+    }
+}
+
+/// An immutable namespace view: no read-set bound and no write escape, including packs.
+struct Frozen {
+    owner: NamespaceStore,
+    snapshot: Snapshot,
+}
+impl ObjectStore for Frozen {
+    fn is_transaction_view(&self) -> bool {
+        true
+    }
+    fn get<'a>(
+        &'a self,
+        key: &'a str,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Option<StoredObject>>> {
+        Box::pin(async move {
+            if self.owner.direct(key) {
+                return self.owner.inner.base.get(key, limit).await;
+            }
+            let relative = self.owner.relative(key)?;
+            match self.owner.lookup(&self.snapshot.root, relative).await? {
+                Some(r) => self.owner.object(relative, &r, limit).await,
+                None => Ok(None),
+            }
+        })
+    }
+    fn get_data<'a>(
+        &'a self,
+        key: &'a str,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Option<StoredObject>>> {
+        self.owner.inner.base.get_data(key, limit)
+    }
+    fn get_data_range<'a>(
+        &'a self,
+        key: &'a str,
+        offset: u64,
+        len: usize,
+    ) -> BoxFuture<'a, Result<Option<StoredObject>>> {
+        self.owner.inner.base.get_data_range(key, offset, len)
+    }
+    fn head_etag<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<String>> {
+        Box::pin(async move {
+            if self.owner.direct(key) {
+                return self.owner.inner.base.head_etag(key).await;
+            }
+            self.owner
+                .lookup(&self.snapshot.root, self.owner.relative(key)?)
+                .await?
+                .map(|r| r.etag())
+                .ok_or_else(|| "snapshot object missing".into())
+        })
+    }
+    fn put<'a>(
+        &'a self,
+        _key: &'a str,
+        _bytes: Vec<u8>,
+        _expected: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<PutResult>> {
+        Box::pin(async { Err("read-only snapshot".into()) })
+    }
+    fn delete<'a>(&'a self, _key: &'a str) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { Err("read-only snapshot".into()) })
+    }
+    fn delete_checked<'a>(&'a self, _key: &'a str, _etag: &'a str) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { Err("read-only snapshot".into()) })
+    }
+    fn list_page<'a>(
+        &'a self,
+        prefix: &'a str,
+        token: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<ObjectPage>> {
+        self.list_page_limited(prefix, token, MAX_INVENTORY)
+    }
+    fn list_page_limited<'a>(
+        &'a self,
+        prefix: &'a str,
+        token: Option<&'a str>,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<ObjectPage>> {
+        Box::pin(async move {
+            if token.is_some() {
+                return Err("unexpected snapshot listing token".into());
+            }
+            self.owner.inventory(&self.snapshot, prefix, limit).await
+        })
     }
 }

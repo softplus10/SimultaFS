@@ -1,6 +1,6 @@
 # Atomic namespace (breaking format)
 
-Header v5 and inode v12 replace directory leases and independent inode publication.
+Header v6 and inode v12 replace directory leases and independent inode publication.
 Older volumes and clients are rejected. There is no compatibility mode or in-place
 migration. Export a volume with its old client and import into a separately created
 new volume; keep the original until the copy is verified. Never format over an
@@ -50,8 +50,7 @@ transaction spanning multiple independent user syscalls or a FUSE readdir cursor
 
 Normal inode/page revisions share one physical objects directory: a revision is
 a file named `<opaque-key>.<uuid>`, rather than a new directory per inode. This
-avoids extra backing-Drive directory creation for each new inode. Reserved snapshot
-prefixes still group their private metadata.
+avoids extra backing-Drive directory creation for each new inode. Snapshots retain tree references in the encrypted logical catalog.
 
 Logical keys retain their original crypto AAD. They are opaque keyed names, except
 for reserved snapshot/catalog paths. A fresh UUID revision is the logical ETag, so
@@ -83,7 +82,7 @@ namespace metadata, retaining the control-request budget without storing duplica
 ciphertext copies or evicting the mutable-root validator. Revision identity and declared length are checked;
 negative results and errors are not cached. Old pinned transactions keep their
 revision identity, while new operations always fetch the current root. Offline
-GC/fsck/snapshot scans start with cold namespace caches.
+GC/fsck and offline restore start with cold namespace caches. Online capture does not scan.
 
 Before uploading preparations, commit fetches the latest root and validates the
 complete read set (including negative reads and full-inventory roots). Known-stale
@@ -133,54 +132,31 @@ for 1/2/4/8 independent FUSE clients. One operation per client is a small diagno
 sample, not a stable p95 workload claim.
 
 
-## Snapshot and reclamation design boundary
+## Snapshots and reclamation boundary
 
-Current snapshot creation and subtree restore copy private inode/directory/index
-metadata in one transaction. They therefore share the 1,024-write, 32 MiB staging
-and 4,096-read limits; the practical file count can be lower than 1,024 when index
-pages are copied. This is a functional limitation compared with the former
-incremental copy implementation, not an O(1) snapshot implementation. Capacity
-errors propagate immediately, without retrying the copy 64 times. Restore now
-uses the same single-attempt offline transaction policy as create/delete.
+[Online snapshots](offline-snapshots.md) store the transaction's original tree
+reference in the encrypted catalog, with a full-root dependency so capture retries
+if another commit wins. One root CAS publishes the catalog revision; capture never
+copies inodes or computes whole-volume summaries. Catalog v3 is required by header
+v6. Snapshot readers use immutable, read-only namespace views without transaction
+read-set growth, and cannot mutate logical metadata or physical packs.
 
-File fsync publishes its inode, new index pages and retirement of old logical
-index pages in one namespace transaction. A regression checks that editing a
-large indexed file commits exactly one root, including its retired-page edits.
-Physical data packs are not reclaimed by the online write path. Header/keyslot
-administration is a separate mutable header path, so the namespace root is the
-sole mutable publication point for the namespace, not the only mutable object
-in the entire volume.
+Offline GC marks all currently cataloged trees and data packs. Shared authenticated
+pages are deduplicated only when reference length and path match. Captured older
+catalogs are not recursively interpreted, so deleting a snapshot from the live
+registry eventually releases its exclusive objects even if newer trees include
+its historical catalog entry.
 
-Physical reclamation has no distributed maintenance fence today. Root ETag
-checks cannot protect a writer that has uploaded an uncommitted page/revision or
-pack: an offline collector can consider that preparation unreachable and delete
-it before the writer publishes its root. This applies to data GC as well as
-namespace sweeping. The operator must actually stop every client/uploader/admin;
-an offline assertion is a precondition, not enforcement. New traversal limits
-and cold namespace caches do not solve this race. A fixed object-age grace period
-alone is also insufficient if a suspended writer can resume later; an online
-collector needs enforced writer epochs/lifetimes or another publication fence.
+File fsync publishes inode, new index pages and logical retirement in one root CAS.
+Header/keyslot administration remains a separate mutable header path. Physical
+reclamation still has no distributed maintenance fence: root ETags cannot protect
+unpublished writer pages/revisions/packs. Stop every client, reader, uploader and
+administrator for GC. A fixed age grace period alone cannot fence a suspended
+writer that later resumes.
 
-Saved immutable tree references could avoid volume-sized snapshot copies, but
-that feature is not implemented in this patch. A complete design also needs:
-
-- A durable snapshot registry, multi-root marking for both metadata and packs,
-  and authenticated reference/path validation before reusing shared pages.
-  Shared pages across roots are valid; the current per-tree repeated-page error
-  cannot simply become a global error across all snapshot roots.
-- Explicit catalog semantics. If a captured tree includes an older registry,
-  traversing historical registries transitively can keep deleted snapshots alive.
-  The live registry must remain well defined when the live tree is rolled back.
-- Whole-volume rollback that preserves monotonically increasing generation and
-  receipt history. Reusing an old tree also resurrects old logical revision IDs;
-  stale writers need an incarnation/epoch fence or an offline restart policy to
-  avoid weakening the current ABA guarantees. Replacing an old root blob as-is
-  is not a valid rollback protocol.
-- A bounded private-staging/batch-publication scheme for subtree restore, which
-  still needs fresh global inode IDs and remains O(N). A logical catalog entry
-  avoids a whole-tree copy at snapshot creation, but catalog serialization and
-  its COW path still cost work beyond the single publication CAS.
-
-Snapshots capture committed namespace state, not dirty client buffers. With an
-asynchronous rclone gateway, a root CAS may be acknowledged by server-local disk
-before Drive is updated; snapshot capture does not add a Drive-durability barrier.
+Subtree restore retains its exclusive, single-attempt O(N) copy and staging/read
+limits. Bounded batch publication is a separate design. Whole-volume rollback is
+not implemented: it requires catalog preservation, monotonic generations/receipts
+and an incarnation fence or enforced restart policy for stale writer handles.
+Snapshots do not include dirty client buffers or add a Drive-durability barrier to
+an asynchronously acknowledged rclone root CAS.

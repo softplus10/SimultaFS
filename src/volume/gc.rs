@@ -243,13 +243,17 @@ impl Volume {
         }
         for info in &catalog.snapshots {
             let view = self.snapshot_volume(info);
-            let tree = view.reachable(&inventory).await?;
-            if tree.inodes.len() as u64 != info.inodes || tree.logical_bytes != info.logical_bytes {
-                return Err(Error::Invalid);
-            }
+            let saved_inventory = self
+                .snapshot_inventory(info, &inventory, options.max_objects)
+                .await?;
+            let tree = view.reachable(&saved_inventory).await?;
             report.snapshots += 1;
             report.snapshot_inodes += tree.inodes.len();
-            live.extend(tree.objects);
+            live.extend(
+                tree.objects
+                    .into_iter()
+                    .filter(|key| key.starts_with(&format!("{}packs/", self.data_prefix))),
+            );
         }
         report.live_objects = live.len();
         let mut candidates = Vec::new();
@@ -302,8 +306,20 @@ impl Volume {
         if options.delete
             && let Some(namespace) = self.store.namespace_store()
         {
+            let namespace = namespace.with_empty_caches();
+            let transaction = namespace.begin().await?;
+            let view = self.view(transaction.clone());
+            let roots: Vec<_> = view
+                .read_snapshot_catalog()
+                .await?
+                .catalog
+                .snapshots
+                .into_iter()
+                .map(|info| info.tree)
+                .collect();
+            let guard = view.store.root_etag().ok_or(Error::Invalid)?;
             report.namespace_versions_deleted =
-                namespace.with_empty_caches().sweep_versions().await?;
+                namespace.sweep_versions(&roots, Some(&guard)).await?;
         }
         Ok(report)
     }

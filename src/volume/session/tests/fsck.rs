@@ -67,22 +67,20 @@ async fn interrupted_rmdir_blocks_gc_until_fsck_repair_removes_deleted_dir_entry
         .await
         .unwrap();
 
-    // Before repair, offline GC and snapshot capture abort with Invalid.
+    // Before repair, offline GC aborts with Invalid.
     assert!(matches!(
         v.collect_garbage(GcOptions::default()).await,
         Err(Error::Invalid)
     ));
-    assert!(matches!(
-        v.create_snapshot(
-            "before-fsck",
-            SnapshotOptions {
-                offline: true,
-                ..Default::default()
-            }
-        )
-        .await,
-        Err(Error::Invalid)
-    ));
+    // Capture is intentionally scan-free; checking a saved tree remains explicit.
+    let saved = v
+        .create_snapshot("before-fsck", SnapshotOptions::default())
+        .await
+        .unwrap();
+    assert!(v.open_snapshot(saved.id).await.is_ok());
+    v.delete_snapshot(saved.id, SnapshotOptions::default())
+        .await
+        .unwrap();
 
     // Read-only check detects the deleted directory entry without mutating S3.
     let before = server.state.objects.lock().unwrap().clone();

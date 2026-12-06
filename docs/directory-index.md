@@ -50,5 +50,5 @@ objects; an [offline collector](garbage-collection.md) can reclaim them.
 
 ## Compatibility
 
-Header v5/inode v12 require a fresh volume. Directory payload v1/v2 and file-index
+Header v6/inode v12 require a fresh volume. Directory payload v1/v2 and file-index
 payloads retain their encodings inside the new immutable namespace storage.

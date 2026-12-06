@@ -140,11 +140,11 @@ mod metadata;
 mod namespace;
 
 pub mod inode_cache;
-mod offline_snapshots;
 mod packs;
 mod session;
+mod snapshots;
 pub use crate::format::snapshot::SnapshotInfo;
-pub use offline_snapshots::{SnapshotFile, SnapshotOptions, SnapshotView};
+pub use snapshots::{SnapshotFile, SnapshotOptions, SnapshotView};
 pub mod writeback;
 mod writer_policy;
 pub use metadata::MetadataUpdate;

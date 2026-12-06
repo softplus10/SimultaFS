@@ -161,7 +161,7 @@ compatibility requires running `s3 check` with that provider's endpoint and cred
 
 ## Object formats and encryption
 
-- [Header v5](docs/header-format.md): password keyslots, protected root inode ID
+- [Header v6](docs/header-format.md): password keyslots, protected root inode ID
   and filesystem-wide inode naming configuration.
 - [Inode v12/UUID data packs](docs/object-format.md): wrapped per-inode key, common
   inode/data encryption profile, inline data or partial-record slice extents.
@@ -171,8 +171,8 @@ compatibility requires running `s3 check` with that provider's endpoint and cred
   reads and volume-wide GC.
 - [Whole-file COW clones](docs/copy-on-write.md): independent inode keys with shared
   immutable-record capabilities; `clone SOURCE DESTINATION` in one volume.
-- [Offline snapshots](docs/offline-snapshots.md): read-only metadata copies, shared
-  data packs, catalog-based GC retention and restoration into a new directory.
+- [Online snapshots](docs/offline-snapshots.md): immutable tree references, shared
+  metadata/data, catalog-based GC retention and offline subtree restore.
 - [Crypto profiles and key hierarchy](docs/crypto.md): XChaCha20-Poly1305,
   AES-256-GCM-SIV, Argon2id, HKDF-SHA256, HMAC-SHA256; explicit stable algorithm IDs.
 
@@ -188,16 +188,16 @@ not received a security audit.
 
 The current storage schema intentionally breaks compatibility with previous volumes:
 
-- Header `SMTFSHDR` / `SMTFSCFG` v5 ([header-format.md](docs/header-format.md))
+- Header `SMTFSHDR` / `SMTFSCFG` v6 ([header-format.md](docs/header-format.md))
 - Inode `SMTFSINO` / `SMTFSINB` v12 and data-chunk / pack-record v2 ([object-format.md](docs/object-format.md), [data-packs.md](docs/data-packs.md))
 - Directory payload `SMTFSDIR` v1/v2 and directory page `SMTFSDPG` v1 ([directory-index.md](docs/directory-index.md))
 - Namespace root/radix pages v1 ([atomic-namespace.md](docs/atomic-namespace.md))
 - File index page `SMTFSFPG` v4 ([file-index.md](docs/file-index.md))
-- Snapshot catalog `SMTFSSCT` / `SMTFSSCO` v2 ([offline-snapshots.md](docs/offline-snapshots.md))
+- Snapshot catalog `SMTFSSCT` / `SMTFSSCO` v3 ([offline-snapshots.md](docs/offline-snapshots.md))
 
 Filenames are fixed as UTF-8 (1–255 bytes) and inode kinds are fixed to regular
 files, directories and symlinks (no FIFO/socket/device `mknod` kinds). Earlier
-pre-freeze experimental versions (header v1–v4, inode v1–v11, file-index v1–v3,
+pre-freeze experimental versions (header v1–v5, inode v1–v11, file-index v1–v3,
 snapshot catalog v1) remain rejected. Future format additions should prefer
 forward-compatible `Extension` records, new algorithm IDs, versioned frames or
 separate reserved object namespaces, and any breaking version bump requires a
@@ -273,7 +273,7 @@ Rename, rmdir, hard links, symlinks and object-free sparse ranges are implemente
 Whole-file [COW clones](docs/copy-on-write.md) use `simultafs clone SOURCE DESTINATION`
 within one volume, reusing committed data records with private inode keys/index pages.
 Cross-directory rename, mkdir and link-count changes commit atomically through the
-[namespace root CAS](docs/atomic-namespace.md). Header v5/inode v12 are a breaking
+[namespace root CAS](docs/atomic-namespace.md). Header v6/inode v12 are a breaking
 format change: recreate a fresh volume or export/import with separate old/new clients.
 Online orphan reclamation remains separate work.
 
