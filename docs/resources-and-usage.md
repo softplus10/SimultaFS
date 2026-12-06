@@ -37,6 +37,15 @@ errors and caller read limits remain observable. Data-pack and range reads,
 and ambiguous-PUT exact-byte readback, bypass this cache. No cache entry has a
 freshness TTL or serves as an offline/error fallback.
 
+The [atomic namespace](atomic-namespace.md) adds a per-volume cache of at most
+128 immutable radix pages (64 KiB encoded each), plus bounded decoded-page overhead.
+Each transaction separately bounds ciphertext staging to 32 MiB / 1,024 writes,
+its read set to 4,096 keys, and COW memoization to 4,096 entries. Commit preparation
+can temporarily copy the staged ciphertext. These protocol buffers are outside
+the managed file-working-memory budget; concurrent transactions multiply them.
+Offline inventories are bounded independently. Use an OS/container limit when a
+hard process-wide memory ceiling is required.
+
 Spool ranges are charged in 4 KiB units, merging overlaps. Logical sparse size is
 not charged as resident bytes. Reserve space before accepting new data; exhaustion
 returns ENOSPC when no queued work can free space, without discarding previously

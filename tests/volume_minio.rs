@@ -100,7 +100,7 @@ async fn offline_gc_reports_sweeps_and_preserves_live_data() {
     file.write(0, &vec![7; 150_000]).await.unwrap();
     file.commit().await.unwrap();
     drop(file);
-    let unused = format!("{prefix}{}", "c".repeat(64));
+    let unused = format!("{prefix}packs/{}", "c".repeat(32));
     let PutResult::Applied(old) = c.put(&unused, vec![1], None).await.unwrap() else {
         panic!()
     };
@@ -259,15 +259,22 @@ async fn persistence_cow_sparse_truncate_conflicts_and_directory_merge() {
     assert_eq!(volume.list(volume.root).await.unwrap().len(), 30);
     // Unlinked inode survives for existing readers; reclamation is deferred.
     assert!(volume.load(id).await.is_ok());
-    let root = c
-        .get(
-            &volume.inode_name(&volume.root).unwrap(),
-            inode::MAX_INODE_SIZE,
-        )
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(!root.bytes.windows(8).any(|w| w == b"client-0"));
+    let logical = volume.inode_name(&volume.root).unwrap();
+    let revision_prefix = format!(
+        "{prefix}namespace/objects/{}.",
+        logical.strip_prefix(&prefix).unwrap()
+    );
+    let revisions = c.list_page(&revision_prefix, None).await.unwrap();
+    assert!(!revisions.objects.is_empty());
+    assert!(revisions.next.is_none());
+    for revision in revisions.objects {
+        let root = c
+            .get(&revision.key, inode::MAX_INODE_SIZE)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!root.bytes.windows(8).any(|w| w == b"client-0"));
+    }
     std::fs::remove_dir(cache).unwrap();
 }
 
