@@ -81,7 +81,9 @@ S3 timing covers the complete proxied response; Drive timing ends at response he
 
 - Rust: 221 tests passed locally, eight external/root-dependent tests intentionally ignored in that run; the dedicated S3 CI runs the disposable MinIO cases.
 - Namespace tests cover atomic multi-object visibility, failed preparation/publication, ambiguous root responses, negative reads, ABA, radix splits/deletes, disjoint subtree reuse and concurrent move cycles.
+- Seven disposable MinIO cases and the three-mounted-client workload passed in GitHub Actions.
 - Two native FUSE clients on disposable local rclone S3 verified file content/attribute refresh, creation races, cross-directory directory rename, rmdir and nlink.
+- The revision-aware gated FUSE harness passed locally: asynchronous close, independent-file progress, fsync barriers, unmount and INT/TERM/HUP drains, deferred errors, explicit retry and shutdown deadlines.
 - Actual Drive contention verifies observed creations through independent clients and all clients’ final shared-directory agreement.
 - No raw HTTP headers, Drive IDs, OAuth/S3 credentials, private configuration copies or user volume contents are included in the artifacts.
 
