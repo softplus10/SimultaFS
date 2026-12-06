@@ -132,8 +132,9 @@ compatibility and shares an SDK HTTP connection pool across clones.
 ## Validation
 
 The [directory/Drive request profile](docs/benchmarks/directory-drive-2026-12-06.md)
-records actual S3 and Drive request counts and timings, conditional metadata
-revalidation. The new [atomic namespace](docs/atomic-namespace.md) supersedes its lease protocol.
+records the earlier lease-based optimization. The new [atomic namespace](docs/atomic-namespace.md)
+supersedes that protocol; its [1/2/4/8-client contention measurements](docs/benchmarks/atomic-namespace-2026-12-06.md)
+include actual S3/Drive requests, successes, CAS conflicts and latency tradeoffs.
 
 ```sh
 cargo fmt --all -- --check

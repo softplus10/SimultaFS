@@ -19,8 +19,8 @@ jobs:
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked --all-targets
       - run: cargo build --locked
-      - name: Directory profiler aggregation regressions
-        run: python3 -m unittest discover -s tests -p test_directory_drive_bench.py
+      - name: Directory and contention profiler regressions
+        run: python3 -m unittest discover -s tests -p 'test*.py'
       - name: Install FUSE runtime
         run: sudo apt-get update && sudo apt-get install -y fuse3 strace
       - name: FUSE mount smoke test

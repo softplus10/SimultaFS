@@ -92,6 +92,15 @@ def aggregate(events):
                                    max=round(max(v)*1000, 3)) for k, v in sorted(durations.items())})
 
 
+def s3_category(target):
+    # AWS SDK requests include e.g. ?x-id=GetObject. Classify the URL path.
+    path=urllib.parse.urlsplit(target).path
+    if path.endswith('/namespace/root'):return 'root'
+    if '/namespace/pages/' in path:return 'page'
+    if '/namespace/objects/' in path:return 'revision'
+    return 'other'
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--binary', required=True)
@@ -176,7 +185,7 @@ def main():
                 upstream.close()
                 with event_lock:
                     events.append(dict(start=started, method=self.command, status=status,
-                                       seconds=time.time()-started, category=('root' if self.path.endswith('/namespace/root') else 'page' if '/namespace/pages/' in self.path else 'revision' if '/namespace/objects/' in self.path else 'other')))
+                                       seconds=time.time()-started, category=s3_category(self.path)))
         do_GET = do_HEAD = do_PUT = do_DELETE = do_POST = do_request
 
     proxy = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Proxy)
