@@ -82,6 +82,14 @@ pub struct Transaction {
     id: [u8; 16],
     stage: Mutex<Staging>,
 }
+impl Transaction {
+    /// Jitter preparations after contention, without delaying a failed lookup.
+    pub(crate) async fn backoff(&self, cost: std::time::Duration) {
+        let window = (cost.as_millis() as u64).saturating_mul(2).clamp(20, 500);
+        let entropy = u64::from_le_bytes(self.id[..8].try_into().unwrap());
+        tokio::time::sleep(std::time::Duration::from_millis(3 + entropy % window)).await;
+    }
+}
 impl NamespaceStore {
     pub fn new(
         base: Arc<dyn ObjectStore>,
@@ -636,6 +644,17 @@ impl NamespaceStore {
                 {
                     return Ok(false);
                 }
+                // Changed read sets return immediately (e.g. EEXIST on replay).
+                // Only work that can still rebase waits, then refreshes again so
+                // the sleep itself does not force publication against an old root.
+                transaction.backoff(preparation_started.elapsed()).await;
+                snapshot = self.snapshot().await?;
+                if !self
+                    .validate_reads(&snapshot, transaction, &reads, full_scan)
+                    .await?
+                {
+                    return Ok(false);
+                }
                 self.inner.metrics.rebases.fetch_add(1, Ordering::Relaxed);
             }
             let tree = self
@@ -702,15 +721,6 @@ impl NamespaceStore {
                     return Err(error);
                 }
             }
-            // Desynchronize losing clients using transaction-local entropy and
-            // observed preparation cost. Identical short sleeps recreate the
-            // same collision wave, especially on fsync/remote-backed stores.
-            let window = (preparation_started.elapsed().as_millis() as u64)
-                .saturating_mul(2)
-                .clamp(20, 500);
-            let entropy = u64::from_le_bytes(transaction.id[..8].try_into().unwrap())
-                .rotate_left(attempt as u32);
-            tokio::time::sleep(std::time::Duration::from_millis(3 + entropy % window)).await;
         }
         Err("namespace CAS retry budget exhausted".into())
     }

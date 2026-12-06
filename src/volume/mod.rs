@@ -194,14 +194,21 @@ impl Volume {
             return operation(Arc::new(self.view(self.store.clone()))).await;
         }
         let namespace = self.store.namespace_store().ok_or(Error::Invalid)?;
+        let mut retry_cost = std::time::Duration::ZERO;
         for attempt in 0..CAS_ATTEMPTS {
             let transaction = namespace.begin().await?;
             let view = Arc::new(self.view(transaction.clone()));
             let result = operation(view).await?;
+            // Resolve failures such as EEXIST before waiting. Delay successful
+            // retry preparations before preflight, so stale ones upload nothing.
+            if attempt > 0 {
+                transaction.backoff(retry_cost).await;
+            }
+            let started = std::time::Instant::now();
             if namespace.commit(&transaction).await? {
                 return Ok(result);
             }
-            cas_backoff(attempt).await;
+            retry_cost = retry_cost.max(started.elapsed());
         }
         Err(Error::Conflict)
     }
