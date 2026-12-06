@@ -137,6 +137,10 @@ supersedes that protocol; its [1/2/4/8-client contention measurements](docs/benc
 include actual S3/Drive requests, successes, CAS conflicts and latency tradeoffs.
 The [local MinIO profile](docs/benchmarks/minio-namespace-2026-12-06.md) separates XFS/tmpfs write latency
 from root contention and lists GET/PUT counts for individual filesystem operations.
+The [immutable-cache and retry comparison](docs/benchmarks/minio-namespace-cache-2026-12-06.md)
+measures request reductions alongside the remaining contention and latency regressions.
+The [Drive/writeback follow-up](docs/benchmarks/drive-namespace-cache-2026-12-06.md) distinguishes
+local-cache response time from completed Drive upload and verifies post-flush updates.
 
 ```sh
 cargo fmt --all -- --check

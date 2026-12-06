@@ -5,8 +5,14 @@ S3_* credentials are read from the environment. A separate loopback gateway only
 accesses a UUID test volume; the production gateway and user volumes are untouched.
 Raw rclone header logs and its copied OAuth configuration stay in the private
 work directory. Only aggregate counts, timings and status codes enter report.json.
+Optional --writeback-seconds changes acknowledgement durability to the gateway's
+local disk cache. This test unmounts clients, drains uploads, and verifies bytes
+through a new cache-disabled gateway before purging its own UUID volume.
 """
 import argparse
+import hashlib
+import urllib.request
+import urllib.error
 import collections
 import contextlib
 import datetime
@@ -95,13 +101,21 @@ def main():
     parser.add_argument('--label', required=True)
     parser.add_argument('--work-dir', required=True)
     parser.add_argument('--entries', type=int, default=4)
+    parser.add_argument('--writeback-seconds', type=int, help='Opt into full disk caching and delayed Drive durability (1..3600 seconds); flush and independently verify before cleanup.')
     parser.add_argument('--bucket', default=os.environ.get('S3_BUCKET', 'simultafs-bucket-1'))
     parser.add_argument('--rclone', default=str(Path.home()/'.local/bin/rclone'))
     parser.add_argument('--drive-config', default=str(Path.home()/'.config/rclone/rclone.conf'))
     parser.add_argument('--drive-remote', default='drive-buckets:')
     args = parser.parse_args()
+    if args.writeback_seconds is not None and not 1 <= args.writeback_seconds <= 3600:
+        parser.error('writeback-seconds must be 1..3600')
+    if args.writeback_seconds is not None and args.entries < 1:
+        parser.error('writeback verification requires at least one entry')
     if not 1 <= args.entries <= 64:
         parser.error('--entries must be 1..64')
+    binary = str(Path(args.binary).resolve())
+    with Path(binary).open('rb') as executable:
+        binary_sha256 = hashlib.file_digest(executable,'sha256').hexdigest()
     os.umask(0o077)
     work = Path(args.work_dir).resolve()
     work.mkdir(mode=0o700, parents=True, exist_ok=False)
@@ -117,13 +131,26 @@ def main():
     with socket.socket() as sock:
         sock.bind(('127.0.0.1', 0))
         gateway_port = sock.getsockname()[1]
+    with socket.socket() as sock:
+        sock.bind(('127.0.0.1', 0))
+        rc_port = sock.getsockname()[1]
+    while rc_port == gateway_port:
+        with socket.socket() as sock:
+            sock.bind(('127.0.0.1', 0))
+            rc_port = sock.getsockname()[1]
     env = os.environ.copy()
     env['RCLONE_AUTH_KEY'] = json.dumps(access+','+secret)
     raw_log = work/'gateway.jsonl'
     console = (work/'gateway-console.log').open('wb')
+    gateway_cache_args = ['--vfs-cache-mode=off']
+    if args.writeback_seconds is not None:
+        gateway_cache_args = ['--vfs-cache-mode=full', '--cache-dir', str(work/'vfs-cache'),
+            '--vfs-write-back', str(args.writeback_seconds)+'s', '--vfs-cache-max-age=168h',
+            '--vfs-cache-max-size=1G', '--rc', '--rc-addr', f'127.0.0.1:{rc_port}', '--rc-no-auth']
     gateway = subprocess.Popen([args.rclone, 'serve', 's3', args.drive_remote,
         '--config', str(config), '--addr', f'127.0.0.1:{gateway_port}',
-        '--vfs-cache-mode=off', '--disable=!PartialUploads', '--etag-hash=MD5',
+        *gateway_cache_args,
+        '--disable=!PartialUploads', '--etag-hash=MD5',
         '--force-path-style', '--poll-interval=0', '--dir-cache-time=1m',
         '--dump=headers', '--use-json-log', '--log-file', str(raw_log), '-vv', '--stats=0'],
         env=env, stdout=console, stderr=console)
@@ -189,7 +216,6 @@ def main():
     client.update(S3_ENDPOINT_URL=f'http://127.0.0.1:{proxy.server_port}',
                   S3_BUCKET=args.bucket, S3_REGION='us-east-1', S3_FORCE_PATH_STYLE='true')
     client.pop('S3_SESSION_TOKEN', None)
-    binary = str(Path(args.binary).resolve())
     common = ['--password-file', str(password), '--prefix', prefix,
               '--timeout-seconds', '300', '--parallelism', '2']
     mount = work/'mount'
@@ -224,6 +250,44 @@ def main():
         subprocess.run(['fusermount3', '-u', str(mount)], check=True)
         assert proc.wait(timeout=300) == 0
         proc = None
+
+    def rc(method, payload=None):
+        data=json.dumps(payload or {}).encode()
+        request=urllib.request.Request(f'http://127.0.0.1:{rc_port}/'+method,data=data,headers={'Content-Type':'application/json'})
+        with urllib.request.urlopen(request,timeout=30) as response:
+            return json.load(response)
+
+    flush_stats = {}
+    def flush_drive(cycle):
+        # All clients are unmounted. Hold the mutable root while dependencies drain.
+        initial=rc('vfs/stats')['diskCache']
+        flush_stats[cycle]={}
+        flush_stats[cycle]['before']={k:initial[k] for k in ('bytesUsed','files','uploadsQueued','uploadsInProgress','erroredFiles','outOfSpace')}
+        queue=rc('vfs/queue').get('queue',[])
+        roots=[item['id'] for item in queue if item['name'].endswith('/namespace/root')]
+        for item_id in roots:rc('vfs/queue-set-expiry',{'id':item_id,'expiry':3600})
+        deadline=time.monotonic()+600
+        while time.monotonic()<deadline:
+            queue=rc('vfs/queue').get('queue',[])
+            pending=[item for item in queue if not item['name'].endswith('/namespace/root')]
+            if not pending:break
+            for item in pending:
+                if not item['uploading']:
+                    try:rc('vfs/queue-set-expiry',{'id':item['id'],'expiry':-1000000000})
+                    except urllib.error.HTTPError as e:
+                        if e.code!=500:raise
+            time.sleep(.5)
+        else:raise RuntimeError('dependency flush timeout')
+        for item in rc('vfs/queue').get('queue',[]):
+            if not item['uploading']:rc('vfs/queue-set-expiry',{'id':item['id'],'expiry':-1000000000})
+        while time.monotonic()<deadline:
+            stats=rc('vfs/stats')['diskCache']
+            if stats['uploadsQueued']==0 and stats['uploadsInProgress']==0:
+                assert not stats['erroredFiles'] and not stats['outOfSpace']
+                flush_stats[cycle]['after']={k:stats[k] for k in ('bytesUsed','files','uploadsQueued','uploadsInProgress','erroredFiles','outOfSpace')}
+                return
+            time.sleep(.5)
+        raise RuntimeError('root flush timeout')
 
     success = False
     try:
@@ -261,6 +325,43 @@ def main():
                     sizes = {entry.name: entry.stat().st_size for entry in entries}
                 assert sizes == {f'file-{i:03}': 512 for i in range(args.entries)}
         stop()
+        if args.writeback_seconds is not None:
+            with phase('flush_to_drive'):
+                flush_drive('initial')
+            # Exercise the normal steady state, with existing objects already
+            # present on Drive, rather than only a never-uploaded new volume.
+            with phase('mount_after_flush'):
+                start()
+            with phase('mkdir_after_flush'):
+                (mount/'after-flush').mkdir()
+            with phase('overwrite_fsync_after_flush'):
+                with (mount/'parent/entries/file-000').open('r+b') as file:
+                    file.write(b'updated!');file.flush();os.fsync(file.fileno())
+            stop()
+            with phase('flush_after_updates'):
+                flush_drive('after_updates')
+            gateway.terminate();gateway.wait(timeout=120)
+            # A separate cache-disabled server proves the Drive copy is readable.
+            gateway=subprocess.Popen([args.rclone,'serve','s3',args.drive_remote,
+                '--config',str(config),'--addr',f'127.0.0.1:{gateway_port}',
+                '--vfs-cache-mode=off','--disable=!PartialUploads','--etag-hash=MD5',
+                '--force-path-style','--poll-interval=0','--dir-cache-time=1m',
+                '--dump=headers','--use-json-log','--log-file',str(raw_log),'-vv','--stats=0'],
+                env=env,stdout=console,stderr=console)
+            for _ in range(200):
+                try:
+                    with socket.create_connection(('127.0.0.1',gateway_port),timeout=.2):break
+                except OSError:time.sleep(.05)
+            else:raise RuntimeError('independent verifier startup failed')
+            with phase('mount_without_gateway_cache'):
+                start()
+            with phase('verify_drive_data_without_cache'):
+                for i in range(args.entries):
+                    expected=(b'updated!'+bytes(504)) if i==0 else bytes([i])*512
+                    assert (mount/f'parent/entries/file-{i:03}').read_bytes()==expected
+                assert (mount/'after-flush').is_dir()
+                assert (mount/'parent/entries').stat().st_nlink==2
+            stop()
         success = True
     finally:
         if proc is not None:
@@ -278,8 +379,13 @@ def main():
         mount_log.close()
         drive = drive_events(raw_log)
         report = dict(label=args.label, entries=args.entries, verified=success,
+                      binary_sha256=binary_sha256,
                       drive_latency_scope='HTTP request to response headers; summed overlapping requests are not wall time',
                       phases=[])
+        if args.writeback_seconds is not None:
+            report.update(gateway_cache=dict(mode='full',write_back_seconds=args.writeback_seconds,
+                max_age_hours=168,max_size='1GiB',ack_scope='local disk cache'),
+                flush=flush_stats,drive_readback_without_cache=success)
         for window in windows:
             selected = lambda rows: [r for r in rows if window['start'] <= r['start'] < window['end']]
             report['phases'].append(dict(name=window['name'], wall_seconds=round(window['wall_seconds'], 6),
@@ -291,6 +397,8 @@ def main():
                             '--config', str(config), '--log-level=ERROR'], check=True)
             password.unlink()
             config.unlink()
+            if args.writeback_seconds is not None:
+                shutil.rmtree(work/'vfs-cache')
         print('Sanitized aggregate report: '+str(work/'report.json'), flush=True)
     return 0
 
