@@ -187,7 +187,14 @@ async fn large_extent_and_version_trees_read_by_path_copy_edits_and_survive_gc()
     let old_pages = v.index_page_names(&f.base).unwrap();
     let puts = server.state.metadata_puts.load(Ordering::SeqCst);
     f.write(2000 * 128 + 3, b"changed").await.unwrap();
+    let namespace = v.store.namespace_store().unwrap();
+    let commits = namespace.metrics().commits;
     f.commit().await.unwrap();
+    assert_eq!(
+        namespace.metrics().commits - commits,
+        1,
+        "inode/index publication and retired-page deletion share one root CAS"
+    );
     assert!(server.state.metadata_puts.load(Ordering::SeqCst) - puts < 14);
     let pages = v.index_page_names(&f.base).unwrap();
     assert!(old_pages.iter().filter(|p| pages.contains(p)).count() > old_pages.len() - 10);

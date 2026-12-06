@@ -22,6 +22,35 @@ pub trait ObjectStore: Send + Sync {
         limit: usize,
     ) -> BoxFuture<'a, Result<Option<StoredObject>, ConnectionError>>;
 
+    /// Immutable metadata has a namespace-level cache; avoid duplicating it in
+    /// backend conditional-GET caches. Keep these requests in the control class.
+    fn get_immutable<'a>(
+        &'a self,
+        key: &'a str,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Option<StoredObject>, ConnectionError>> {
+        self.get(key, limit)
+    }
+    fn put_immutable<'a>(
+        &'a self,
+        key: &'a str,
+        bytes: Vec<u8>,
+    ) -> BoxFuture<'a, Result<PutResult, ConnectionError>> {
+        self.put(key, bytes, None)
+    }
+    /// Remaining inventory budget for adapters which synthesize a logical page.
+    /// Native paginated stores retain their bounded page behavior; callers also
+    /// enforce the budget as they consume each page.
+    fn list_page_limited<'a>(
+        &'a self,
+        prefix: &'a str,
+        continuation: Option<&'a str>,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<ObjectPage, ConnectionError>> {
+        let _ = limit;
+        self.list_page(prefix, continuation)
+    }
+
     fn get_data<'a>(
         &'a self,
         key: &'a str,
@@ -78,6 +107,21 @@ impl ObjectStore for Connection {
         limit: usize,
     ) -> BoxFuture<'a, Result<Option<StoredObject>, ConnectionError>> {
         Box::pin(Connection::get(self, key, limit))
+    }
+
+    fn get_immutable<'a>(
+        &'a self,
+        key: &'a str,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Option<StoredObject>, ConnectionError>> {
+        Box::pin(Connection::get_immutable(self, key, limit))
+    }
+    fn put_immutable<'a>(
+        &'a self,
+        key: &'a str,
+        bytes: Vec<u8>,
+    ) -> BoxFuture<'a, Result<PutResult, ConnectionError>> {
+        Box::pin(Connection::put_immutable(self, key, bytes))
     }
 
     fn get_data<'a>(

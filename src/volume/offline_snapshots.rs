@@ -402,9 +402,9 @@ impl Volume {
         name: &str,
         options: SnapshotOptions,
     ) -> Result<Loaded> {
-        self.transaction(
-            |v| async move { v.restore_snapshot_inner(id, parent, name, options).await },
-        )
+        self.transaction_once(|v| async move {
+            v.restore_snapshot_inner(id, parent, name, options).await
+        })
         .await
     }
 }

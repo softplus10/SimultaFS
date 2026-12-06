@@ -70,11 +70,17 @@ selects one of 16 children at each depth. Leaf path and ordering are validated.
 
 Bounds: 32 entries per leaf, 16 children, 64 nibble levels, 64 KiB per page,
 16 KiB per root, 4,096 read keys, 1,024 staged writes and 32 MiB staged ciphertext
-per transaction. The per-commit COW memo holds at most 4,096 entries. Offline inventories are bounded to 100,000 entries/pages. Large administrative operations can hit these bounds and fail
+per transaction. The per-commit COW memo holds at most 4,096 entries. Offline inventories are bounded to 100,000 entries/pages.
+The caller inventory budget is checked while collecting logical entries and
+physical results, rather than after a synthetic page is fully materialized.
+Physical LIST scans have a separate 100,000-object bound, including filtered
+retired namespace versions; they may still require scanning those versions. Large administrative operations can hit these bounds and fail
 without publication. The per-volume immutable page cache retains at most 128 pages;
 it uses LRU eviction and never substitutes a cached mutable root without checking S3.
 A separate immutable ciphertext revision LRU retains at most 128 entries / 8 MiB,
-with a 256 KiB per-entry limit. Revision identity and declared length are checked;
+with a 256 KiB per-entry limit. The S3 backend cache is bypassed for immutable
+namespace metadata, retaining the control-request budget without storing duplicate
+ciphertext copies or evicting the mutable-root validator. Revision identity and declared length are checked;
 negative results and errors are not cached. Old pinned transactions keep their
 revision identity, while new operations always fetch the current root. Offline
 GC/fsck/snapshot scans start with cold namespace caches.
@@ -125,3 +131,56 @@ Run `scripts/bench-namespace-contention.py` against an isolated Drive prefix to
 measure S3/Drive requests, root 412 responses, latency, throughput and errno outcomes
 for 1/2/4/8 independent FUSE clients. One operation per client is a small diagnostic
 sample, not a stable p95 workload claim.
+
+
+## Snapshot and reclamation design boundary
+
+Current snapshot creation and subtree restore copy private inode/directory/index
+metadata in one transaction. They therefore share the 1,024-write, 32 MiB staging
+and 4,096-read limits; the practical file count can be lower than 1,024 when index
+pages are copied. This is a functional limitation compared with the former
+incremental copy implementation, not an O(1) snapshot implementation. Capacity
+errors propagate immediately, without retrying the copy 64 times. Restore now
+uses the same single-attempt offline transaction policy as create/delete.
+
+File fsync publishes its inode, new index pages and retirement of old logical
+index pages in one namespace transaction. A regression checks that editing a
+large indexed file commits exactly one root, including its retired-page edits.
+Physical data packs are not reclaimed by the online write path. Header/keyslot
+administration is a separate mutable header path, so the namespace root is the
+sole mutable publication point for the namespace, not the only mutable object
+in the entire volume.
+
+Physical reclamation has no distributed maintenance fence today. Root ETag
+checks cannot protect a writer that has uploaded an uncommitted page/revision or
+pack: an offline collector can consider that preparation unreachable and delete
+it before the writer publishes its root. This applies to data GC as well as
+namespace sweeping. The operator must actually stop every client/uploader/admin;
+an offline assertion is a precondition, not enforcement. New traversal limits
+and cold namespace caches do not solve this race. A fixed object-age grace period
+alone is also insufficient if a suspended writer can resume later; an online
+collector needs enforced writer epochs/lifetimes or another publication fence.
+
+Saved immutable tree references could avoid volume-sized snapshot copies, but
+that feature is not implemented in this patch. A complete design also needs:
+
+- A durable snapshot registry, multi-root marking for both metadata and packs,
+  and authenticated reference/path validation before reusing shared pages.
+  Shared pages across roots are valid; the current per-tree repeated-page error
+  cannot simply become a global error across all snapshot roots.
+- Explicit catalog semantics. If a captured tree includes an older registry,
+  traversing historical registries transitively can keep deleted snapshots alive.
+  The live registry must remain well defined when the live tree is rolled back.
+- Whole-volume rollback that preserves monotonically increasing generation and
+  receipt history. Reusing an old tree also resurrects old logical revision IDs;
+  stale writers need an incarnation/epoch fence or an offline restart policy to
+  avoid weakening the current ABA guarantees. Replacing an old root blob as-is
+  is not a valid rollback protocol.
+- A bounded private-staging/batch-publication scheme for subtree restore, which
+  still needs fresh global inode IDs and remains O(N). A logical catalog entry
+  avoids a whole-tree copy at snapshot creation, but catalog serialization and
+  its COW path still cost work beyond the single publication CAS.
+
+Snapshots capture committed namespace state, not dirty client buffers. With an
+asynchronous rclone gateway, a root CAS may be acknowledged by server-local disk
+before Drive is updated; snapshot capture does not add a Drive-durability barrier.

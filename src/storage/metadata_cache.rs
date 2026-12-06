@@ -24,7 +24,12 @@ impl MetadataCache {
 
     pub(super) fn insert(&mut self, key: &str, bytes: &[u8], etag: &str) {
         self.remove(key);
-        if bytes.len() > MAX_OBJECT_BYTES || key.len() > 1024 || etag.len() > 1024 {
+        if bytes.len() > MAX_OBJECT_BYTES
+            || key.len() > 1024
+            || etag.len() > 1024
+            || etag.is_empty()
+            || etag == "*"
+        {
             return;
         }
         while self.entries.len() >= MAX_ENTRIES || self.bytes + bytes.len() > MAX_BYTES {
@@ -82,5 +87,9 @@ mod tests {
         cache.insert("oversized-tag", &[0], &"x".repeat(1025));
         assert_eq!(cache.entries.len(), MAX_ENTRIES);
         assert!(cache.get("oversized-tag", 1).is_none());
+        cache.insert("empty-tag", &[0], "");
+        cache.insert("wildcard-tag", &[0], "*");
+        assert!(cache.get("empty-tag", 1).is_none());
+        assert!(cache.get("wildcard-tag", 1).is_none());
     }
 }

@@ -281,20 +281,39 @@ impl Connection {
         limit: usize,
     ) -> Result<Option<StoredObject>, ConnectionError> {
         let cached = self.metadata_cache.lock().unwrap().get(key, limit);
-        let result = self.get_class(key, limit, false, None, cached).await?;
+        let (result, not_modified) = self.get_class(key, limit, false, None, cached).await?;
         let mut cache = self.metadata_cache.lock().unwrap();
         match &result {
-            Some(object) => cache.insert(key, &object.bytes, &object.etag),
+            Some(object) if !not_modified => cache.insert(key, &object.bytes, &object.etag),
+            Some(_) => {}
             None => cache.remove(key),
         }
         Ok(result)
+    }
+    pub async fn get_immutable(
+        &self,
+        key: &str,
+        limit: usize,
+    ) -> Result<Option<StoredObject>, ConnectionError> {
+        self.get_class(key, limit, false, None, None)
+            .await
+            .map(|(object, _)| object)
+    }
+    pub async fn put_immutable(
+        &self,
+        key: &str,
+        bytes: Vec<u8>,
+    ) -> Result<PutResult, ConnectionError> {
+        self.put_class(key, bytes, None, false, false).await
     }
     pub async fn get_data(
         &self,
         key: &str,
         limit: usize,
     ) -> Result<Option<StoredObject>, ConnectionError> {
-        self.get_class(key, limit, true, None, None).await
+        self.get_class(key, limit, true, None, None)
+            .await
+            .map(|(object, _)| object)
     }
     pub async fn get_data_range(
         &self,
@@ -308,6 +327,7 @@ impl Connection {
         let end = offset.checked_add(len as u64).ok_or("range overflow")?;
         self.get_class(key, len, true, Some((offset, end)), None)
             .await
+            .map(|(object, _)| object)
     }
     async fn get_class(
         &self,
@@ -316,7 +336,7 @@ impl Connection {
         data: bool,
         range: Option<(u64, u64)>,
         cached: Option<Arc<StoredObject>>,
-    ) -> Result<Option<StoredObject>, ConnectionError> {
+    ) -> Result<(Option<StoredObject>, bool), ConnectionError> {
         let _permit = self.request(data).await?;
         let deadline = tokio::time::Instant::now() + self.timeout;
         let chunk_timeout = attempt_timeout(self.timeout);
@@ -331,10 +351,12 @@ impl Connection {
             Ok(r) => r,
             Err(e) if e.raw_response().is_some_and(|r| r.status().as_u16() == 304) => {
                 return cached
-                    .map(|object| Some((*object).clone()))
+                    .map(|object| (Some((*object).clone()), true))
                     .ok_or_else(|| "unexpected S3 304 without cached ciphertext".into());
             }
-            Err(e) if e.as_service_error().is_some_and(|s| s.is_no_such_key()) => return Ok(None),
+            Err(e) if e.as_service_error().is_some_and(|s| s.is_no_such_key()) => {
+                return Ok((None, false));
+            }
             Err(e) => return Err(e.into()),
         };
         if response
@@ -376,7 +398,7 @@ impl Connection {
         if range.is_some() && bytes.len() != limit {
             return Err("truncated S3 range".into());
         }
-        Ok(Some(StoredObject { bytes, etag }))
+        Ok((Some(StoredObject { bytes, etag }), false))
     }
     /// None means create-only; Some(etag) means replace that exact version.
     /// Exact-byte readback resolves a retry that reached S3 before losing its reply.
@@ -386,7 +408,7 @@ impl Connection {
         bytes: Vec<u8>,
         expected: Option<&str>,
     ) -> Result<PutResult, ConnectionError> {
-        self.put_class(key, bytes, expected, false).await
+        self.put_class(key, bytes, expected, false, true).await
     }
     pub async fn put_data(
         &self,
@@ -394,7 +416,7 @@ impl Connection {
         bytes: Vec<u8>,
         expected: Option<&str>,
     ) -> Result<PutResult, ConnectionError> {
-        self.put_class(key, bytes, expected, true).await
+        self.put_class(key, bytes, expected, true, false).await
     }
     async fn put_class(
         &self,
@@ -402,6 +424,7 @@ impl Connection {
         bytes: Vec<u8>,
         expected: Option<&str>,
         data: bool,
+        cache_metadata: bool,
     ) -> Result<PutResult, ConnectionError> {
         let permit = self.request(data).await?;
         let bytes = bytes::Bytes::from(bytes);
@@ -437,7 +460,7 @@ impl Connection {
         match result {
             Ok(r) => {
                 let etag = r.e_tag().ok_or("S3 PUT response lacks ETag")?.to_owned();
-                if !data {
+                if cache_metadata {
                     self.metadata_cache
                         .lock()
                         .unwrap()
@@ -462,7 +485,7 @@ impl Connection {
                 // client/auth rejections such as 400/401/403/404.
                 if should_readback(status) {
                     match self.get_class(key, bytes.len(), data, None, None).await {
-                        Ok(Some(current)) if current.bytes.as_slice() == bytes.as_ref() => {
+                        Ok((Some(current), _)) if current.bytes.as_slice() == bytes.as_ref() => {
                             log::info!(
                                 "S3 PUT confirmed by exact-byte readback after failed response"
                             );
@@ -804,7 +827,10 @@ mod tests {
             });
             let conn = prod_connection(endpoint, Duration::from_secs(4));
             let started = std::time::Instant::now();
-            let result = conn.put_class("slow", payload, None, data).await.unwrap();
+            let result = conn
+                .put_class("slow", payload, None, data, !data)
+                .await
+                .unwrap();
             assert!(matches!(result, PutResult::Applied(ref e) if e == "\"slow-put\""));
             assert!(started.elapsed() > Duration::from_secs(2));
             server.await.unwrap();
@@ -989,6 +1015,96 @@ mod tests {
 
         let conn = prod_connection(endpoint, Duration::from_secs(5));
         conn.check_bucket().await.unwrap();
+        server.await.unwrap();
+    }
+    #[tokio::test]
+    async fn a_late_304_does_not_replace_a_newer_cached_put() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let c = Connection::test_client(&format!("http://{}", listener.local_addr().unwrap()));
+        c.metadata_cache
+            .lock()
+            .unwrap()
+            .insert("meta", b"old", "\"v1\"");
+        let (seen_tx, seen_rx) = tokio::sync::oneshot::channel();
+        let (published_tx, published_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut delayed, _) = listener.accept().await.unwrap();
+            let (headers, _) = read_http_request(&mut delayed).await;
+            assert!(
+                headers
+                    .to_ascii_lowercase()
+                    .contains("if-none-match: \"v1\"")
+            );
+            seen_tx.send(()).unwrap();
+            let (mut put, _) = listener.accept().await.unwrap();
+            let (_, body) = read_http_request(&mut put).await;
+            assert_eq!(body, b"new");
+            put.write_all(b"HTTP/1.1 200 OK\r\nETag: \"v2\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+            published_rx.await.unwrap();
+            delayed.write_all(b"HTTP/1.1 304 Not Modified\r\nETag: \"v1\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+            let (mut fresh, _) = listener.accept().await.unwrap();
+            let (headers, _) = read_http_request(&mut fresh).await;
+            assert!(
+                headers
+                    .to_ascii_lowercase()
+                    .contains("if-none-match: \"v2\"")
+            );
+            fresh.write_all(b"HTTP/1.1 304 Not Modified\r\nETag: \"v2\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+        });
+        let old = {
+            let c = c.clone();
+            tokio::spawn(async move { c.get("meta", 3).await.unwrap().unwrap() })
+        };
+        seen_rx.await.unwrap();
+        c.put("meta", b"new".to_vec(), Some("\"v1\""))
+            .await
+            .unwrap();
+        published_tx.send(()).unwrap();
+        assert_eq!(
+            old.await.unwrap().bytes,
+            b"old",
+            "the overlapping read may observe v1"
+        );
+        assert_eq!(c.get("meta", 3).await.unwrap().unwrap().bytes, b"new");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn immutable_metadata_does_not_evict_the_conditional_root_cache() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let c = Connection::test_client(&format!("http://{}", listener.local_addr().unwrap()));
+        let server = tokio::spawn(async move {
+            for _ in 0..131 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let (headers, body) = read_http_request(&mut stream).await;
+                assert!(headers.starts_with("PUT "));
+                assert_eq!(body.len(), 4);
+                stream.write_all(b"HTTP/1.1 200 OK\r\nETag: \"v1\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+            }
+            let (mut immutable, _) = listener.accept().await.unwrap();
+            let (headers, _) = read_http_request(&mut immutable).await;
+            assert!(!headers.to_ascii_lowercase().contains("if-none-match:"));
+            immutable.write_all(b"HTTP/1.1 200 OK\r\nETag: \"v1\"\r\nContent-Length: 4\r\nConnection: close\r\n\r\npage").await.unwrap();
+            let (mut root, _) = listener.accept().await.unwrap();
+            let (headers, _) = read_http_request(&mut root).await;
+            assert!(
+                headers
+                    .to_ascii_lowercase()
+                    .contains("if-none-match: \"v1\"")
+            );
+            root.write_all(b"HTTP/1.1 304 Not Modified\r\nETag: \"v1\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+        });
+        c.put("root", b"root".to_vec(), None).await.unwrap();
+        for i in 0..130 {
+            c.put_immutable(&format!("pages/{i}"), b"page".to_vec())
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            c.get_immutable("pages/0", 4).await.unwrap().unwrap().bytes,
+            b"page"
+        );
+        assert_eq!(c.get("root", 4).await.unwrap().unwrap().bytes, b"root");
         server.await.unwrap();
     }
 }

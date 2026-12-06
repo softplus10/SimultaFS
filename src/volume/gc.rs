@@ -98,7 +98,14 @@ impl Volume {
         let mut inventory = BTreeMap::new();
         let mut token = None;
         loop {
-            let page = self.store.list_page(&self.prefix, token.as_deref()).await?;
+            let page = self
+                .store
+                .list_page_limited(
+                    &self.prefix,
+                    token.as_deref(),
+                    max.saturating_sub(inventory.len()),
+                )
+                .await?;
             for object in page.objects {
                 if inventory.len() >= max {
                     return Err(Error::Other(
@@ -295,7 +302,8 @@ impl Volume {
         if options.delete
             && let Some(namespace) = self.store.namespace_store()
         {
-            report.namespace_versions_deleted = namespace.sweep_versions().await?;
+            report.namespace_versions_deleted =
+                namespace.with_empty_caches().sweep_versions().await?;
         }
         Ok(report)
     }

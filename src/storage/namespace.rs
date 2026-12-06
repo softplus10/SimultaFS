@@ -227,7 +227,7 @@ impl NamespaceStore {
         let object = self
             .inner
             .base
-            .get(&key, wire::MAX_PAGE + 256)
+            .get_immutable(&key, wire::MAX_PAGE + 256)
             .await?
             .ok_or("namespace page missing")?;
         let bytes = wire::open(&self.inner.key, &self.inner.fs, &key, &object.bytes, false)?;
@@ -236,6 +236,7 @@ impl NamespaceStore {
         }
         let page = Page::decode(&bytes, path)?;
         let mut cache = self.inner.pages.lock().unwrap();
+        cache.retain(|(key, _)| key != &cache_key);
         if cache.len() >= 128 {
             cache.pop_front();
         }
@@ -257,7 +258,7 @@ impl NamespaceStore {
             &plain,
             false,
         )?;
-        match self.inner.base.put(&key, bytes, None).await? {
+        match self.inner.base.put_immutable(&key, bytes).await? {
             PutResult::Applied(_) => {
                 let mut cache = self.inner.pages.lock().unwrap();
                 if cache.len() >= 128 {
@@ -437,7 +438,7 @@ impl NamespaceStore {
             }
             return Ok(Some((*object).clone()));
         }
-        let object = self.inner.base.get(&name, limit).await?;
+        let object = self.inner.base.get_immutable(&name, limit).await?;
         let Some(object) = object else {
             return Ok(None);
         };
@@ -455,10 +456,16 @@ impl NamespaceStore {
             etag,
         }))
     }
-    async fn entries(&self, root: &Root) -> Result<BTreeMap<String, Reference>> {
+    async fn entries(
+        &self,
+        root: &Root,
+        prefix: &str,
+        limit: usize,
+    ) -> Result<BTreeMap<String, Reference>> {
         let mut entries = BTreeMap::new();
         let mut todo: Vec<_> = root.tree.clone().into_iter().map(|r| (r, vec![])).collect();
         let mut visited = BTreeSet::new();
+        let mut scanned = 0usize;
         while let Some((reference, path)) = todo.pop() {
             if !visited.insert(reference.id) || visited.len() > MAX_INVENTORY {
                 return Err("namespace inventory page limit or repeated page".into());
@@ -466,7 +473,14 @@ impl NamespaceStore {
             match self.page(&reference, &path).await? {
                 Page::Leaf(values) => {
                     for entry in values {
-                        if entries.len() >= MAX_INVENTORY {
+                        scanned += 1;
+                        if scanned > MAX_INVENTORY {
+                            return Err("namespace inventory object scan limit exceeded".into());
+                        }
+                        if !format!("{}{}", self.inner.prefix, entry.key).starts_with(prefix) {
+                            continue;
+                        }
+                        if entries.len() >= limit {
                             return Err("namespace inventory object limit exceeded".into());
                         }
                         entries.insert(entry.key, entry.value);
@@ -483,9 +497,15 @@ impl NamespaceStore {
         }
         Ok(entries)
     }
-    async fn inventory(&self, snapshot: &Snapshot, prefix: &str) -> Result<ObjectPage> {
+    async fn inventory(
+        &self,
+        snapshot: &Snapshot,
+        prefix: &str,
+        limit: usize,
+    ) -> Result<ObjectPage> {
+        let limit = limit.min(MAX_INVENTORY);
         let mut objects: Vec<_> = self
-            .entries(&snapshot.root)
+            .entries(&snapshot.root, prefix, limit)
             .await?
             .into_iter()
             .filter_map(|(key, value)| {
@@ -498,12 +518,27 @@ impl NamespaceStore {
             })
             .collect();
         let mut token = None;
+        let mut scanned = 0usize;
         loop {
             let page = self.inner.base.list_page(prefix, token.as_deref()).await?;
-            objects.extend(page.objects.into_iter().filter(|o| {
-                !o.key
+            scanned = scanned
+                .checked_add(page.objects.len())
+                .ok_or("namespace physical inventory overflow")?;
+            if scanned > MAX_INVENTORY {
+                return Err("namespace physical inventory scan limit exceeded".into());
+            }
+            for object in page.objects {
+                if object
+                    .key
                     .starts_with(&format!("{}namespace/", self.inner.prefix))
-            }));
+                {
+                    continue;
+                }
+                if objects.len() >= limit {
+                    return Err("namespace inventory object limit exceeded".into());
+                }
+                objects.push(object);
+            }
             token = page.next;
             if token.is_none() {
                 break;
@@ -593,7 +628,7 @@ impl NamespaceStore {
                     let owner = self.clone();
                     let etag = reference.etag();
                     uploads.spawn(async move {
-                        match owner.inner.base.put(&name, bytes.clone(), None).await? {
+                        match owner.inner.base.put_immutable(&name, bytes.clone()).await? {
                             PutResult::Applied(_) => {
                                 owner
                                     .inner
@@ -622,6 +657,7 @@ impl NamespaceStore {
             result??;
         }
         let mut prepared = Prepared::new();
+        let mut attempted_generation = snapshot.root.generation;
         for attempt in 0..ATTEMPTS {
             if attempt > 0 {
                 snapshot = self.snapshot().await?;
@@ -633,7 +669,7 @@ impl NamespaceStore {
                 if snapshot
                     .root
                     .generation
-                    .saturating_sub(transaction.snapshot.root.generation)
+                    .saturating_sub(attempted_generation)
                     > snapshot.root.recent.len() as u64
                 {
                     return Err("namespace commit outcome exceeds retained history; do not replay automatically".into());
@@ -693,6 +729,9 @@ impl NamespaceStore {
                 &root.encode()?,
                 true,
             )?;
+            // An earlier attempt has now been ruled out by the retained receipt
+            // check. Only this CAS can introduce a new ambiguous outcome.
+            attempted_generation = snapshot.root.generation;
             match self
                 .inner
                 .base
@@ -765,11 +804,20 @@ impl NamespaceStore {
             .into_iter()
             .map(|r| (r, vec![]))
             .collect();
+        let mut visited = BTreeSet::new();
+        let mut marked_values = 0usize;
         while let Some((r, path)) = todo.pop() {
+            if !visited.insert(r.id) || visited.len() > MAX_INVENTORY {
+                return Err("namespace sweep page limit or repeated page".into());
+            }
             marked.insert(self.page_key(&r));
             match self.page(&r, &path).await? {
                 Page::Leaf(entries) => {
                     for e in entries {
+                        marked_values += 1;
+                        if marked_values > MAX_INVENTORY {
+                            return Err("namespace sweep object limit exceeded".into());
+                        }
                         marked.insert(self.value_key(&e.key, &e.value));
                     }
                 }
@@ -914,6 +962,7 @@ impl Transaction {
         if s.closed {
             return Err("namespace transaction already closed".into());
         }
+        let absent_originally = original.is_none();
         let current = s
             .writes
             .get(&key)
@@ -922,7 +971,7 @@ impl Transaction {
         if expected.is_some() && current.as_ref().map(Reference::etag).as_deref() != expected {
             return Err("namespace delete ETag changed".into());
         }
-        if !s.writes.contains_key(&key) && s.writes.len() >= MAX_WRITES {
+        if !absent_originally && !s.writes.contains_key(&key) && s.writes.len() >= MAX_WRITES {
             return Err("namespace write-set limit exceeded".into());
         }
         let old = s
@@ -931,7 +980,11 @@ impl Transaction {
             .and_then(|v| v.as_ref())
             .map_or(0, |v| v.object.bytes.len());
         s.bytes -= old;
-        s.writes.insert(key, None);
+        if absent_originally {
+            s.writes.remove(&key);
+        } else {
+            s.writes.insert(key, None);
+        }
         Ok(())
     }
 }
@@ -1037,7 +1090,21 @@ impl ObjectStore for NamespaceStore {
             if token.is_some() {
                 return Err("unexpected namespace listing token".into());
             }
-            self.inventory(&self.snapshot().await?, prefix).await
+            self.inventory(&self.snapshot().await?, prefix, MAX_INVENTORY)
+                .await
+        })
+    }
+    fn list_page_limited<'a>(
+        &'a self,
+        prefix: &'a str,
+        token: Option<&'a str>,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<ObjectPage>> {
+        Box::pin(async move {
+            if token.is_some() {
+                return Err("unexpected namespace listing token".into());
+            }
+            self.inventory(&self.snapshot().await?, prefix, limit).await
         })
     }
 }
@@ -1134,28 +1201,57 @@ impl ObjectStore for Transaction {
         prefix: &'a str,
         token: Option<&'a str>,
     ) -> BoxFuture<'a, Result<ObjectPage>> {
-        Box::pin(async move {
-            if token.is_some() {
-                return Err("unexpected namespace listing token".into());
-            }
-            self.stage.lock().unwrap().full_scan = true;
-            let mut page = self.owner.inventory(&self.snapshot, prefix).await?;
-            let s = self.stage.lock().unwrap();
-            for (key, value) in &s.writes {
-                let full = format!("{}{}", self.owner.inner.prefix, key);
-                if full.starts_with(prefix) {
-                    page.objects.retain(|o| o.key != full);
-                    if let Some(v) = value {
-                        page.objects.push(ListedObject {
-                            key: full,
-                            etag: v.reference.etag(),
-                            size: u64::from(v.reference.len),
-                        });
-                    }
+        Box::pin(self.inventory_limited(prefix, token, MAX_INVENTORY))
+    }
+    fn list_page_limited<'a>(
+        &'a self,
+        prefix: &'a str,
+        token: Option<&'a str>,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<ObjectPage>> {
+        Box::pin(self.inventory_limited(prefix, token, limit))
+    }
+}
+
+impl Transaction {
+    async fn inventory_limited(
+        &self,
+        prefix: &str,
+        token: Option<&str>,
+        limit: usize,
+    ) -> Result<ObjectPage> {
+        let limit = limit.min(MAX_INVENTORY);
+
+        if token.is_some() {
+            return Err("unexpected namespace listing token".into());
+        }
+        self.stage.lock().unwrap().full_scan = true;
+        let mut page = self.owner.inventory(&self.snapshot, prefix, limit).await?;
+        let s = self.stage.lock().unwrap();
+        // Remove replacements/deletions first: a new key sorting before a
+        // deleted one must not transiently consume an extra inventory slot.
+        page.objects.retain(|object| {
+            !object
+                .key
+                .strip_prefix(&self.owner.inner.prefix)
+                .is_some_and(|relative| s.writes.contains_key(relative))
+        });
+        for (key, value) in &s.writes {
+            let full = format!("{}{}", self.owner.inner.prefix, key);
+            if full.starts_with(prefix)
+                && let Some(v) = value
+            {
+                if page.objects.len() >= limit {
+                    return Err("namespace inventory object limit exceeded".into());
                 }
+                page.objects.push(ListedObject {
+                    key: full,
+                    etag: v.reference.etag(),
+                    size: u64::from(v.reference.len),
+                });
             }
-            page.objects.sort_by(|a, b| a.key.cmp(&b.key));
-            Ok(page)
-        })
+        }
+        page.objects.sort_by(|a, b| a.key.cmp(&b.key));
+        Ok(page)
     }
 }

@@ -567,3 +567,38 @@ async fn unknown_optional_extensions_are_preserved_across_inode_and_catalog_upda
     assert_eq!(saved.object_extensions, vec![obj_ext]);
     assert_eq!(saved.body.extensions, vec![body_ext]);
 }
+
+#[tokio::test]
+async fn restore_fails_on_a_concurrent_commit_without_repeating_its_inventory() {
+    let server = Server::new();
+    let v = volume(&server, 1).await;
+    let other = v.create(v.root, "other", inode::FILE).await.unwrap();
+    let saved = v.create_snapshot("saved", offline()).await.unwrap();
+    *server.state.inode.lock().unwrap() = v.inode_name(&v.root).unwrap();
+    *server.state.block_inode.lock().unwrap() = true;
+    let started = server.state.inode_started.load(Ordering::SeqCst);
+    let restore = {
+        let v = v.clone();
+        tokio::spawn(async move {
+            v.restore_snapshot(saved.id, v.root, "restored", offline())
+                .await
+        })
+    };
+    wait_for(|| server.state.inode_started.load(Ordering::SeqCst) > started).await;
+    let scans = server.state.list_requests.load(Ordering::SeqCst);
+    v.update_metadata(
+        other.body.id,
+        &crate::volume::MetadataUpdate {
+            mode: Some(0o600),
+            ..Default::default()
+        },
+        (0, 0),
+    )
+    .await
+    .unwrap();
+    server.release();
+    assert!(matches!(restore.await.unwrap(), Err(Error::Conflict)));
+    assert_eq!(server.state.list_requests.load(Ordering::SeqCst), scans);
+    assert!(v.lookup(v.root, "restored").await.unwrap().is_none());
+    assert_eq!(v.list_snapshots().await.unwrap().len(), 1);
+}

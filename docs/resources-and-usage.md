@@ -47,8 +47,11 @@ Each transaction separately bounds ciphertext staging to 32 MiB / 1,024 writes,
 its read set to 4,096 keys, and COW memoization to 4,096 entries. Commit preparation
 can temporarily copy the staged ciphertext. These protocol buffers are outside
 the managed file-working-memory budget; concurrent transactions multiply them.
-Offline inventories are bounded independently. Use an OS/container limit when a
-hard process-wide memory ceiling is required.
+Offline inventories are bounded independently. Logical namespace inventory
+collection receives the caller object budget, and filtered physical listings
+have a separate 100,000-object scan bound. Large copy-based snapshots/restores
+remain subject to the transaction staging/read limits. Use an OS/container limit
+when a hard process-wide memory ceiling is required.
 
 Spool ranges are charged in 4 KiB units, merging overlaps. Logical sparse size is
 not charged as resident bytes. Reserve space before accepting new data; exhaustion
