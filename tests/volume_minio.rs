@@ -100,7 +100,7 @@ async fn offline_gc_reports_sweeps_and_preserves_live_data() {
     file.write(0, &vec![7; 150_000]).await.unwrap();
     file.commit().await.unwrap();
     drop(file);
-    let unused = format!("{prefix}{}", "c".repeat(64));
+    let unused = format!("{prefix}packs/{}", "c".repeat(32));
     let PutResult::Applied(old) = c.put(&unused, vec![1], None).await.unwrap() else {
         panic!()
     };
@@ -259,15 +259,22 @@ async fn persistence_cow_sparse_truncate_conflicts_and_directory_merge() {
     assert_eq!(volume.list(volume.root).await.unwrap().len(), 30);
     // Unlinked inode survives for existing readers; reclamation is deferred.
     assert!(volume.load(id).await.is_ok());
-    let root = c
-        .get(
-            &volume.inode_name(&volume.root).unwrap(),
-            inode::MAX_INODE_SIZE,
-        )
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(!root.bytes.windows(8).any(|w| w == b"client-0"));
+    let logical = volume.inode_name(&volume.root).unwrap();
+    let revision_prefix = format!(
+        "{prefix}namespace/objects/{}.",
+        logical.strip_prefix(&prefix).unwrap()
+    );
+    let revisions = c.list_page(&revision_prefix, None).await.unwrap();
+    assert!(!revisions.objects.is_empty());
+    assert!(revisions.next.is_none());
+    for revision in revisions.objects {
+        let root = c
+            .get(&revision.key, inode::MAX_INODE_SIZE)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!root.bytes.windows(8).any(|w| w == b"client-0"));
+    }
     std::fs::remove_dir(cache).unwrap();
 }
 
@@ -402,74 +409,6 @@ async fn three_clients_merge_disjoint_slices_and_validate_reader_snapshot() {
     assert!(matches!(a.commit().await, Err(Error::Conflict)));
     pins.unpin(id);
     std::fs::remove_dir(cache).unwrap();
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires a disposable real S3/MinIO bucket"]
-async fn directory_lease_excludes_other_clients_until_release() {
-    let c = connection();
-    let prefix = prefix();
-    let a = Volume::format(
-        c.clone(),
-        prefix.clone(),
-        b"lease test",
-        WriterPolicy {
-            chunk_size: 128 * 1024,
-            parallelism: 4,
-            ..WriterPolicy::default()
-        },
-    )
-    .await
-    .unwrap();
-    let b = Volume::open(
-        c.clone(),
-        prefix.clone(),
-        b"lease test",
-        None,
-        WriterPolicy {
-            chunk_size: 128 * 1024,
-            parallelism: 4,
-            ..WriterPolicy::default()
-        },
-    )
-    .await
-    .unwrap();
-    let other = Volume::open(
-        c,
-        prefix,
-        b"lease test",
-        None,
-        WriterPolicy {
-            chunk_size: 128 * 1024,
-            parallelism: 4,
-            ..WriterPolicy::default()
-        },
-    )
-    .await
-    .unwrap();
-    let (left, right) = tokio::join!(
-        a.acquire_directory_lease(a.root),
-        b.acquire_directory_lease(b.root)
-    );
-    assert_eq!(usize::from(left.is_ok()) + usize::from(right.is_ok()), 1);
-    let mut holder = left.or(right).unwrap();
-    assert!(matches!(
-        other.create(other.root, "blocked", inode::FILE).await,
-        Err(Error::Conflict)
-    ));
-    a.renew_directory_lease(&mut holder, Duration::from_secs(30))
-        .await
-        .unwrap();
-    a.write_leased_directory(&mut holder, &Directory::default())
-        .await
-        .unwrap();
-    b.release_directory_lease(holder).await.unwrap();
-    other
-        .create(other.root, "after-release", inode::FILE)
-        .await
-        .unwrap();
-    assert_eq!(a.list(a.root).await.unwrap()[0].name, "after-release");
-    assert!(b.load(b.root).await.unwrap().body.lease.is_none());
 }
 
 #[test]
@@ -687,4 +626,449 @@ fn key_administration_cli_roundtrip_and_private_header_backups() {
     );
     success(call("header-backup", &["--output", "restored.backup"]));
     assert_eq!(fs::read(directory.join("restored.backup")).unwrap(), backup);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a disposable real S3/MinIO bucket"]
+async fn atomic_namespace_independent_clients_keep_all_creates_and_prevent_move_cycles() {
+    let prefix = prefix();
+    let writer = WriterPolicy::default();
+    let a = Volume::format(connection(), prefix.clone(), b"atomic namespace", writer)
+        .await
+        .unwrap();
+    let b = Volume::open(connection(), prefix, b"atomic namespace", None, writer)
+        .await
+        .unwrap();
+    let (left, right) = tokio::join!(
+        a.create(a.root, "left", inode::DIRECTORY),
+        b.create(b.root, "right", inode::DIRECTORY)
+    );
+    let left = left.unwrap().body.id;
+    let right = right.unwrap().body.id;
+    assert_eq!(a.list(a.root).await.unwrap().len(), 2);
+    assert_eq!(b.load(b.root).await.unwrap().body.nlink, 4);
+    let (x, y) = tokio::join!(
+        a.rename(a.root, "left", right, "left", false),
+        b.rename(b.root, "right", left, "right", false)
+    );
+    assert_eq!(usize::from(x.is_ok()) + usize::from(y.is_ok()), 1);
+    assert_eq!(a.list(a.root).await.unwrap().len(), 1);
+    assert_eq!(b.list(b.root).await.unwrap().len(), 1);
+    assert_eq!(a.load(a.root).await.unwrap().body.nlink, 3);
+    let (x, y) = tokio::join!(
+        a.create(a.root, "same", inode::DIRECTORY),
+        b.create(b.root, "same", inode::DIRECTORY)
+    );
+    assert_eq!(usize::from(x.is_ok()) + usize::from(y.is_ok()), 1);
+    assert_eq!(a.list(a.root).await.unwrap(), b.list(b.root).await.unwrap());
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable real S3/MinIO bucket"]
+async fn online_snapshots_keep_old_and_shared_versions_through_offline_gc() {
+    use simultafs::volume::{GcOptions, SnapshotOptions};
+    let c = connection();
+    let volume = Volume::format(c, prefix(), b"online snapshots", WriterPolicy::default())
+        .await
+        .unwrap();
+    let loaded = volume
+        .create(volume.root, "file", inode::FILE)
+        .await
+        .unwrap();
+    let id = loaded.body.id;
+    let cache = std::env::temp_dir().join(format!(
+        "simultafs-online-snapshots-{}",
+        uuid::Uuid::from_bytes(crypto::random_uuid().unwrap())
+    ));
+    std::fs::create_dir_all(&cache).unwrap();
+    let mut file = volume.file(loaded, &cache).unwrap();
+    file.write(0, &vec![3; 150_000]).await.unwrap();
+    file.commit().await.unwrap();
+    drop(file);
+    let old = volume
+        .create_snapshot("old", SnapshotOptions::default())
+        .await
+        .unwrap();
+    let mut file = volume.file(volume.load(id).await.unwrap(), &cache).unwrap();
+    file.write(0, &vec![7; 150_000]).await.unwrap();
+    file.commit().await.unwrap();
+    drop(file);
+    let new = volume
+        .create_snapshot("new", SnapshotOptions::default())
+        .await
+        .unwrap();
+    volume.unlink(volume.root, "file").await.unwrap();
+    let gc = GcOptions {
+        delete: true,
+        ..Default::default()
+    };
+    volume.collect_garbage(gc).await.unwrap();
+    for (info, byte) in [(&old, 3), (&new, 7)] {
+        let view = volume.open_snapshot(info.id).await.unwrap();
+        let mut file = view.file(view.load(id).await.unwrap(), &cache).unwrap();
+        assert_eq!(file.read(0, 150_000).await.unwrap(), vec![byte; 150_000]);
+    }
+    volume
+        .delete_snapshot(old.id, SnapshotOptions::default())
+        .await
+        .unwrap();
+    volume.collect_garbage(gc).await.unwrap();
+    let view = volume.open_snapshot(new.id).await.unwrap();
+    let mut file = view.file(view.load(id).await.unwrap(), &cache).unwrap();
+    assert_eq!(file.read(0, 4).await.unwrap(), vec![7; 4]);
+    drop(file);
+    drop(view);
+    volume
+        .delete_snapshot(new.id, SnapshotOptions::default())
+        .await
+        .unwrap();
+    volume.collect_garbage(gc).await.unwrap();
+    assert!(volume.list_snapshots().await.unwrap().is_empty());
+    std::fs::remove_dir_all(&cache).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a disposable real S3/MinIO bucket"]
+async fn snapshots_rebase_while_independent_clients_continuously_publish_metadata() {
+    use simultafs::volume::{GcOptions, MetadataUpdate, SnapshotOptions};
+    let c = connection();
+    let prefix = prefix();
+    let volume = Volume::format(
+        c.clone(),
+        prefix.clone(),
+        b"snapshot rebase",
+        WriterPolicy::default(),
+    )
+    .await
+    .unwrap();
+    let writer = Volume::open(
+        c.clone(),
+        prefix.clone(),
+        b"snapshot rebase",
+        None,
+        WriterPolicy::default(),
+    )
+    .await
+    .unwrap();
+    let observer = Volume::open(c, prefix, b"snapshot rebase", None, WriterPolicy::default())
+        .await
+        .unwrap();
+    let id = volume
+        .create(volume.root, "file", inode::FILE)
+        .await
+        .unwrap()
+        .body
+        .id;
+    let started = Arc::new(tokio::sync::Barrier::new(2));
+    let writing = {
+        let started = started.clone();
+        tokio::spawn(async move {
+            started.wait().await;
+            for index in 1..=120 {
+                writer
+                    .update_metadata(
+                        id,
+                        &MetadataUpdate {
+                            uid: Some(index),
+                            gid: Some(index),
+                            ..Default::default()
+                        },
+                        (0, 0),
+                    )
+                    .await
+                    .unwrap();
+            }
+        })
+    };
+    started.wait().await;
+    let mut saved = Vec::new();
+    for index in 0..12 {
+        let info = volume
+            .create_snapshot(&format!("capture-{index:02}"), SnapshotOptions::default())
+            .await
+            .unwrap();
+        let snapshot = observer.open_snapshot(info.id).await.unwrap();
+        let loaded = snapshot.load(id).await.unwrap();
+        assert_eq!(loaded.body.metadata.uid, loaded.body.metadata.gid);
+        saved.push((info, loaded.body));
+    }
+    assert!(
+        saved.iter().any(|(_, body)| body.metadata.uid < 120),
+        "capture must overlap the writer rather than only run after it finishes"
+    );
+    writing.await.unwrap();
+    // Physical GC is exclusive: stop the writer and drop all readers first.
+    volume
+        .collect_garbage(GcOptions {
+            delete: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    for (info, body) in saved {
+        let view = observer.open_snapshot(info.id).await.unwrap();
+        assert_eq!(view.load(id).await.unwrap().body, body);
+    }
+    assert_eq!(volume.load(id).await.unwrap().body.metadata.uid, 120);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a disposable real S3/MinIO bucket"]
+async fn gc_reclaims_over_100k_retired_objects_with_more_than_4096_live_inodes() {
+    use simultafs::volume::{GcOptions, SnapshotOptions};
+    let c = connection();
+    let prefix = prefix();
+    let volume = Volume::format(
+        c.clone(),
+        prefix.clone(),
+        b"large gc",
+        WriterPolicy::default(),
+    )
+    .await
+    .unwrap();
+    // Seed a valid large tree in bounded namespace transactions. Individual
+    // create/CAS contention is tested separately; this fixture exercises GC scale.
+    use simultafs::{
+        crypto::{SecretKey, encryption, kdf, naming, objects},
+        format::{header::Header, metadata::Metadata},
+        storage::{ObjectStore, namespace::NamespaceStore},
+    };
+    let header = Header::decode(
+        &c.get(
+            &format!("{prefix}header"),
+            simultafs::format::header::MAX_SIZE,
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .bytes,
+    )
+    .unwrap();
+    let unlocked = objects::unlock_header(&header, b"large gc", &header.keyslots[0].id).unwrap();
+    let fs = header.filesystem_id;
+    let suite = encryption::algorithm(encryption::XCHACHA20_POLY1305).unwrap();
+    let namespace = NamespaceStore::new(
+        c.clone().into(),
+        prefix.clone(),
+        fs,
+        kdf::derive(&unlocked.master_key, &fs, kdf::Purpose::Namespace).unwrap(),
+        header.protected.algorithm.clone(),
+    );
+    let seal = |body: &inode::InodeBody, key: &SecretKey| {
+        let name = format!(
+            "{prefix}{}",
+            naming::inode(&unlocked.config.naming, &fs, &body.id).unwrap()
+        );
+        let bytes = objects::seal_inode(&unlocked.master_key, key, &fs, &name, &suite, body)
+            .unwrap()
+            .encode()
+            .unwrap();
+        (name, bytes)
+    };
+    let mut revisions = Vec::new();
+    let mut parents = Vec::new();
+    for group in 0..5 {
+        let parent = crypto::random_uuid().unwrap();
+        let mut entries = Vec::new();
+        for index in 0..820 {
+            let id = crypto::random_uuid().unwrap();
+            entries.push(Entry {
+                name: format!("file-{index:04}"),
+                id,
+                kind: inode::FILE,
+            });
+            let body = inode::InodeBody {
+                id,
+                kind: inode::FILE,
+                generation: 0,
+                content: inode::InodeContent::Inline(vec![]),
+                metadata: Metadata::default(),
+                deleted: false,
+                nlink: 1,
+                mutations: vec![],
+                extensions: vec![],
+            };
+            revisions.push(seal(&body, &SecretKey::generate().unwrap()));
+        }
+        let body = inode::InodeBody {
+            id: parent,
+            kind: inode::DIRECTORY,
+            generation: 0,
+            content: inode::InodeContent::Inline(Directory { entries }.encode().unwrap()),
+            metadata: Metadata::new(0, 0, 0o755),
+            deleted: false,
+            nlink: 2,
+            mutations: vec![],
+            extensions: vec![],
+        };
+        revisions.push(seal(&body, &SecretKey::generate().unwrap()));
+        parents.push(Entry {
+            name: format!("dir-{group}"),
+            id: parent,
+            kind: inode::DIRECTORY,
+        });
+    }
+    for batch in revisions.chunks(500) {
+        let transaction = namespace.begin().await.unwrap();
+        for (name, bytes) in batch {
+            transaction.put(name, bytes.clone(), None).await.unwrap();
+        }
+        assert!(namespace.commit(&transaction).await.unwrap());
+    }
+    let mut root = volume.load(volume.root).await.unwrap();
+    root.body.content =
+        inode::InodeContent::Inline(Directory { entries: parents }.encode().unwrap());
+    root.body.nlink = 7;
+    root.body.generation += 1;
+    let (name, bytes) = seal(&root.body, &root.key);
+    assert!(matches!(
+        namespace.put(&name, bytes, Some(&root.etag)).await.unwrap(),
+        PutResult::Applied(_)
+    ));
+    let snapshot = volume
+        .create_snapshot("large", SnapshotOptions::default())
+        .await
+        .unwrap();
+    let started = std::time::Instant::now();
+    let mut uploads = tokio::task::JoinSet::new();
+    for index in 0..100_005 {
+        let c = c.clone();
+        let name = format!("{prefix}namespace/unpublished/{index:06}");
+        uploads.spawn(async move {
+            assert!(matches!(
+                c.put_data(&name, vec![0], None).await.unwrap(),
+                PutResult::Applied(_)
+            ));
+        });
+        if uploads.len() >= 48 {
+            uploads.join_next().await.unwrap().unwrap();
+        }
+    }
+    while let Some(result) = uploads.join_next().await {
+        result.unwrap();
+    }
+    let report = volume
+        .collect_garbage(GcOptions {
+            delete: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(report.live_inodes, 4106);
+    assert_eq!(report.snapshot_inodes, 4106);
+    assert!(report.namespace_versions_deleted >= 100_005);
+    assert!(
+        c.list_page(&format!("{prefix}namespace/unpublished/"), None)
+            .await
+            .unwrap()
+            .objects
+            .is_empty()
+    );
+    let view = volume.open_snapshot(snapshot.id).await.unwrap();
+    let directory = view.lookup(view.root(), "dir-4").await.unwrap().unwrap();
+    assert_eq!(view.list(directory.id).await.unwrap().len(), 820);
+    eprintln!(
+        "large GC verified: live={}, snapshot={}, retired_deleted={}, elapsed={:?}",
+        report.live_inodes,
+        report.snapshot_inodes,
+        report.namespace_versions_deleted,
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable real S3/MinIO bucket"]
+async fn gc_prunes_more_than_1024_unreachable_logical_revisions_atomically() {
+    use simultafs::{
+        crypto::{kdf, objects},
+        format::header::Header,
+        storage::{ObjectStore, namespace::NamespaceStore},
+        volume::{GcOptions, SnapshotOptions},
+    };
+    let c = connection();
+    let prefix = prefix();
+    let volume = Volume::format(
+        c.clone(),
+        prefix.clone(),
+        b"logical prune",
+        WriterPolicy::default(),
+    )
+    .await
+    .unwrap();
+    let live = volume
+        .create(volume.root, "live", inode::FILE)
+        .await
+        .unwrap()
+        .body
+        .id;
+    let saved = volume
+        .create_snapshot("live", SnapshotOptions::default())
+        .await
+        .unwrap();
+    let header = Header::decode(
+        &c.get(
+            &format!("{prefix}header"),
+            simultafs::format::header::MAX_SIZE,
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .bytes,
+    )
+    .unwrap();
+    let unlocked =
+        objects::unlock_header(&header, b"logical prune", &header.keyslots[0].id).unwrap();
+    let namespace = NamespaceStore::new(
+        c.into(),
+        prefix.clone(),
+        header.filesystem_id,
+        kdf::derive(
+            &unlocked.master_key,
+            &header.filesystem_id,
+            kdf::Purpose::Namespace,
+        )
+        .unwrap(),
+        header.protected.algorithm.clone(),
+    );
+    for batch in 0..3 {
+        let transaction = namespace.begin().await.unwrap();
+        for index in batch * 450..(batch + 1) * 450 {
+            transaction
+                .put(&format!("{prefix}{index:064x}"), vec![0], None)
+                .await
+                .unwrap();
+        }
+        assert!(namespace.commit(&transaction).await.unwrap());
+    }
+    let report = volume
+        .collect_garbage(GcOptions {
+            delete: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(report.deleted_objects, 1350);
+    assert_eq!(report.live_inodes, 2);
+    let scan = namespace.begin().await.unwrap();
+    for index in 0..1350 {
+        assert!(
+            scan.get(&format!("{prefix}{index:064x}"), 1)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+    assert_eq!(volume.load(live).await.unwrap().body.kind, inode::FILE);
+    assert_eq!(
+        volume
+            .open_snapshot(saved.id)
+            .await
+            .unwrap()
+            .load(live)
+            .await
+            .unwrap()
+            .body
+            .kind,
+        inode::FILE
+    );
 }

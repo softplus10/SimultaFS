@@ -10,6 +10,7 @@ use crate::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
+#[derive(Clone, Copy)]
 pub struct GcOptions {
     pub delete: bool,
     /// Bound inventory/mark memory; exceeding the limit aborts before deletion.
@@ -38,6 +39,8 @@ pub struct GcReport {
     pub unreferenced_objects: usize,
     pub unreferenced_bytes: u64,
     pub deleted_objects: usize,
+    /// Retired physical namespace pages/revisions reclaimed only by offline sweep.
+    pub namespace_versions_deleted: usize,
     pub deleted_bytes: u64,
 }
 pub(super) type Inventory = BTreeMap<String, ListedObject>;
@@ -95,7 +98,14 @@ impl Volume {
         let mut inventory = BTreeMap::new();
         let mut token = None;
         loop {
-            let page = self.store.list_page(&self.prefix, token.as_deref()).await?;
+            let page = self
+                .store
+                .list_page_limited(
+                    &self.prefix,
+                    token.as_deref(),
+                    max.saturating_sub(inventory.len()),
+                )
+                .await?;
             for object in page.objects {
                 if inventory.len() >= max {
                     return Err(Error::Other(
@@ -189,7 +199,7 @@ impl Volume {
     /// All clients, including unlinked open files/mappings and upload workers,
     /// MUST be stopped for the entire scan/sweep. ETags detect some violations,
     /// but cannot turn this protocol into an online collector.
-    pub async fn collect_garbage(&self, options: GcOptions) -> Result<GcReport> {
+    async fn collect_garbage_inner(&self, options: GcOptions) -> Result<GcReport> {
         let header_key = format!("{}header", self.prefix);
         let stored = self
             .store
@@ -233,13 +243,17 @@ impl Volume {
         }
         for info in &catalog.snapshots {
             let view = self.snapshot_volume(info);
-            let tree = view.reachable(&inventory).await?;
-            if tree.inodes.len() as u64 != info.inodes || tree.logical_bytes != info.logical_bytes {
-                return Err(Error::Invalid);
-            }
+            let saved_inventory = self
+                .snapshot_inventory(info, &inventory, options.max_objects)
+                .await?;
+            let tree = view.reachable(&saved_inventory).await?;
             report.snapshots += 1;
             report.snapshot_inodes += tree.inodes.len();
-            live.extend(tree.objects);
+            live.extend(
+                tree.objects
+                    .into_iter()
+                    .filter(|key| key.starts_with(&format!("{}packs/", self.data_prefix))),
+            );
         }
         report.live_objects = live.len();
         let mut candidates = Vec::new();
@@ -279,6 +293,34 @@ impl Volume {
                 add(&mut report.deleted_bytes, result??)?;
                 report.deleted_objects += 1;
             }
+        }
+        Ok(report)
+    }
+}
+
+impl Volume {
+    pub async fn collect_garbage(&self, options: GcOptions) -> Result<GcReport> {
+        let mut report = self
+            .transaction_once(|v| async move { v.collect_garbage_inner(options).await })
+            .await?;
+        if options.delete
+            && let Some(namespace) = self.store.namespace_store()
+        {
+            let namespace = namespace.with_empty_caches();
+            let transaction = namespace.begin().await?;
+            let view = self.view(transaction.clone());
+            let roots: Vec<_> = view
+                .read_snapshot_catalog()
+                .await?
+                .catalog
+                .snapshots
+                .into_iter()
+                .map(|info| info.tree)
+                .collect();
+            let guard = view.store.root_etag().ok_or(Error::Invalid)?;
+            report.namespace_versions_deleted = namespace
+                .sweep_versions(&roots, Some(&guard), options.max_objects)
+                .await?;
         }
         Ok(report)
     }

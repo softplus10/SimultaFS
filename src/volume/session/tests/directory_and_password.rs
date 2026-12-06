@@ -20,12 +20,10 @@ async fn indexed(server: &Server, count: usize) -> (Arc<Volume>, Directory) {
             })
             .collect(),
     };
-    let mut lease = volume.acquire_directory_lease(volume.root).await.unwrap();
     volume
-        .write_leased_directory(&mut lease, &directory)
+        .replace_directory(volume.root, &directory)
         .await
         .unwrap();
-    volume.release_directory_lease(lease).await.unwrap();
     (volume, directory)
 }
 
@@ -39,15 +37,15 @@ async fn indexed_directory_uses_bounded_lookup_and_cow_path_splits() {
     };
     let root = Root::decode(bytes).unwrap();
     assert_eq!(root.height, 2);
-    let gets = server.state.get_requests.load(Ordering::SeqCst);
+    let gets = server.state.payload_gets.load(Ordering::SeqCst);
     assert_eq!(
         v.lookup(v.root, "item-002000").await.unwrap(),
         Some(original.entries[2000].clone())
     );
-    assert!(server.state.get_requests.load(Ordering::SeqCst) - gets <= 8);
+    assert!(server.state.payload_gets.load(Ordering::SeqCst) - gets <= 8);
     assert!(v.lookup(v.root, "before-first").await.unwrap().is_none());
     assert_eq!(v.list(v.root).await.unwrap(), original.entries);
-    let uploads = server.state.completed.load(Ordering::SeqCst);
+    let uploads = server.state.metadata_puts.load(Ordering::SeqCst);
     let added = Entry {
         name: "item-000000a".into(),
         id: [66; 16],
@@ -57,7 +55,7 @@ async fn indexed_directory_uses_bounded_lookup_and_cow_path_splits() {
         .await
         .unwrap();
     // Splitting a full leaf and branch must not rewrite all 4,100 entries.
-    assert!(server.state.completed.load(Ordering::SeqCst) - uploads < 10);
+    assert!(server.state.metadata_puts.load(Ordering::SeqCst) - uploads < 10);
     assert_eq!(v.lookup(v.root, &added.name).await.unwrap(), Some(added));
     assert_eq!(v.list(v.root).await.unwrap().len(), 4101);
     let objects = server.state.objects.lock().unwrap();

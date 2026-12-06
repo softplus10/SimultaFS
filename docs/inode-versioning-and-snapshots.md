@@ -1,3 +1,6 @@
+> Historical design exploration predating header v5. Current publication and
+> reclamation rules are specified in [atomic namespace](atomic-namespace.md).
+
 # Inode-local versioning and snapshot conflict review
 
 Status: protocol proposal and bounded executable model. No persistent version

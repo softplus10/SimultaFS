@@ -1,6 +1,7 @@
-# Header format v4
+# Header format v6
 
-Frozen baseline header schema; pre-freeze experimental versions v1–v3 are rejected.
+Header v6 requires immutable-root snapshots (catalog v3) and atomic namespaces.
+Earlier header versions v1–v5 are rejected before volume access.
 The stable locator is the S3 object key `header` (under a caller-selected prefix).
 All integers in the 16-byte framing prefix are little endian:
 

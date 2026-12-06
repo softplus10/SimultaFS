@@ -1,7 +1,8 @@
 //! Pooled S3 client, bounded object reads and conditional object publication.
 
+use super::metadata_cache::MetadataCache;
 use std::error::Error;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
@@ -33,6 +34,7 @@ pub struct Connection {
     timeout: Duration,
     data_requests: Arc<Semaphore>,
     control_requests: Arc<Semaphore>,
+    metadata_cache: Arc<Mutex<MetadataCache>>,
 }
 
 pub type ConnectionError = Box<dyn Error + Send + Sync>;
@@ -110,6 +112,7 @@ impl Connection {
             timeout: config.timeout,
             data_requests: Arc::new(Semaphore::new(60)),
             control_requests: Arc::new(Semaphore::new(4)),
+            metadata_cache: Arc::default(),
         })
     }
 
@@ -161,6 +164,7 @@ pub enum PutResult {
     Applied(String),
     Conflict,
 }
+#[derive(Clone)]
 pub struct StoredObject {
     pub bytes: Vec<u8>,
     pub etag: String,
@@ -175,6 +179,10 @@ pub struct ObjectPage {
     pub objects: Vec<ListedObject>,
     pub next: Option<String>,
 }
+pub struct DirectoryPage {
+    pub page: ObjectPage,
+    pub prefixes: Vec<String>,
+}
 impl Connection {
     /// One bounded inventory page. This is not a point-in-time bucket snapshot.
     pub async fn list_page(
@@ -182,6 +190,21 @@ impl Connection {
         prefix: &str,
         continuation: Option<&str>,
     ) -> Result<ObjectPage, ConnectionError> {
+        Ok(self.list_class(prefix, continuation, false).await?.page)
+    }
+    pub async fn list_directory(
+        &self,
+        prefix: &str,
+        continuation: Option<&str>,
+    ) -> Result<DirectoryPage, ConnectionError> {
+        self.list_class(prefix, continuation, true).await
+    }
+    async fn list_class(
+        &self,
+        prefix: &str,
+        continuation: Option<&str>,
+        shallow: bool,
+    ) -> Result<DirectoryPage, ConnectionError> {
         let _permit = self.request(false).await?;
         let response = self
             .client
@@ -189,6 +212,7 @@ impl Connection {
             .bucket(&self.bucket)
             .prefix(prefix)
             .max_keys(1000)
+            .set_delimiter(shallow.then(|| "/".to_owned()))
             .set_continuation_token(continuation.map(str::to_owned))
             .send()
             .await?;
@@ -210,6 +234,16 @@ impl Connection {
                     .ok_or("S3 LIST response lacks a valid size")? as u64,
             });
         }
+        let mut prefixes = Vec::new();
+        if shallow {
+            for child in response.common_prefixes() {
+                let child = child.prefix().ok_or("S3 LIST common prefix missing")?;
+                if !child.starts_with(prefix) || child == prefix || !child.ends_with('/') {
+                    return Err("S3 LIST invalid common prefix".into());
+                }
+                prefixes.push(child.to_owned());
+            }
+        }
         let next = if response
             .is_truncated()
             .ok_or("S3 LIST lacks truncation status")?
@@ -218,14 +252,17 @@ impl Connection {
                 .next_continuation_token()
                 .filter(|t| !t.is_empty() && Some(*t) != continuation)
                 .ok_or("S3 LIST pagination did not advance")?;
-            if objects.is_empty() {
+            if objects.is_empty() && prefixes.is_empty() {
                 return Err("S3 LIST returned an empty truncated page".into());
             }
             Some(token.to_owned())
         } else {
             None
         };
-        Ok(ObjectPage { objects, next })
+        Ok(DirectoryPage {
+            page: ObjectPage { objects, next },
+            prefixes,
+        })
     }
     /// Offline sweep guard only. HEAD + DELETE is NOT atomic: callers must
     /// stop every client. Does not require provider support for conditional DELETE.
@@ -237,6 +274,7 @@ impl Connection {
     }
     /// Idempotent cleanup of an immutable object after its reference is retired.
     pub async fn delete(&self, key: &str) -> Result<(), ConnectionError> {
+        self.metadata_cache.lock().unwrap().remove(key);
         let _permit = self.request(false).await?;
         self.client
             .delete_object()
@@ -275,14 +313,40 @@ impl Connection {
         key: &str,
         limit: usize,
     ) -> Result<Option<StoredObject>, ConnectionError> {
-        self.get_class(key, limit, false, None).await
+        let cached = self.metadata_cache.lock().unwrap().get(key, limit);
+        let (result, not_modified) = self.get_class(key, limit, false, None, cached).await?;
+        let mut cache = self.metadata_cache.lock().unwrap();
+        match &result {
+            Some(object) if !not_modified => cache.insert(key, &object.bytes, &object.etag),
+            Some(_) => {}
+            None => cache.remove(key),
+        }
+        Ok(result)
+    }
+    pub async fn get_immutable(
+        &self,
+        key: &str,
+        limit: usize,
+    ) -> Result<Option<StoredObject>, ConnectionError> {
+        self.get_class(key, limit, false, None, None)
+            .await
+            .map(|(object, _)| object)
+    }
+    pub async fn put_immutable(
+        &self,
+        key: &str,
+        bytes: Vec<u8>,
+    ) -> Result<PutResult, ConnectionError> {
+        self.put_class(key, bytes, None, false, false).await
     }
     pub async fn get_data(
         &self,
         key: &str,
         limit: usize,
     ) -> Result<Option<StoredObject>, ConnectionError> {
-        self.get_class(key, limit, true, None).await
+        self.get_class(key, limit, true, None, None)
+            .await
+            .map(|(object, _)| object)
     }
     pub async fn get_data_range(
         &self,
@@ -294,7 +358,9 @@ impl Connection {
             return Err("empty range".into());
         }
         let end = offset.checked_add(len as u64).ok_or("range overflow")?;
-        self.get_class(key, len, true, Some((offset, end))).await
+        self.get_class(key, len, true, Some((offset, end)), None)
+            .await
+            .map(|(object, _)| object)
     }
     async fn get_class(
         &self,
@@ -302,17 +368,28 @@ impl Connection {
         limit: usize,
         data: bool,
         range: Option<(u64, u64)>,
-    ) -> Result<Option<StoredObject>, ConnectionError> {
+        cached: Option<Arc<StoredObject>>,
+    ) -> Result<(Option<StoredObject>, bool), ConnectionError> {
         let _permit = self.request(data).await?;
         let deadline = tokio::time::Instant::now() + self.timeout;
         let chunk_timeout = attempt_timeout(self.timeout);
         let mut request = self.client.get_object().bucket(&self.bucket).key(key);
+        if let Some(object) = &cached {
+            request = request.if_none_match(&object.etag);
+        }
         if let Some((start, end)) = range {
             request = request.range(format!("bytes={start}-{}", end - 1));
         }
         let mut response = match request.send().await {
             Ok(r) => r,
-            Err(e) if e.as_service_error().is_some_and(|s| s.is_no_such_key()) => return Ok(None),
+            Err(e) if e.raw_response().is_some_and(|r| r.status().as_u16() == 304) => {
+                return cached
+                    .map(|object| (Some((*object).clone()), true))
+                    .ok_or_else(|| "unexpected S3 304 without cached ciphertext".into());
+            }
+            Err(e) if e.as_service_error().is_some_and(|s| s.is_no_such_key()) => {
+                return Ok((None, false));
+            }
             Err(e) => return Err(e.into()),
         };
         if response
@@ -354,7 +431,7 @@ impl Connection {
         if range.is_some() && bytes.len() != limit {
             return Err("truncated S3 range".into());
         }
-        Ok(Some(StoredObject { bytes, etag }))
+        Ok((Some(StoredObject { bytes, etag }), false))
     }
     /// None means create-only; Some(etag) means replace that exact version.
     /// Exact-byte readback resolves a retry that reached S3 before losing its reply.
@@ -364,7 +441,7 @@ impl Connection {
         bytes: Vec<u8>,
         expected: Option<&str>,
     ) -> Result<PutResult, ConnectionError> {
-        self.put_class(key, bytes, expected, false).await
+        self.put_class(key, bytes, expected, false, true).await
     }
     pub async fn put_data(
         &self,
@@ -372,7 +449,7 @@ impl Connection {
         bytes: Vec<u8>,
         expected: Option<&str>,
     ) -> Result<PutResult, ConnectionError> {
-        self.put_class(key, bytes, expected, true).await
+        self.put_class(key, bytes, expected, true, false).await
     }
     async fn put_class(
         &self,
@@ -380,6 +457,7 @@ impl Connection {
         bytes: Vec<u8>,
         expected: Option<&str>,
         data: bool,
+        cache_metadata: bool,
     ) -> Result<PutResult, ConnectionError> {
         let permit = self.request(data).await?;
         let bytes = bytes::Bytes::from(bytes);
@@ -413,9 +491,16 @@ impl Connection {
             .await;
         drop(permit);
         match result {
-            Ok(r) => Ok(PutResult::Applied(
-                r.e_tag().ok_or("S3 PUT response lacks ETag")?.to_owned(),
-            )),
+            Ok(r) => {
+                let etag = r.e_tag().ok_or("S3 PUT response lacks ETag")?.to_owned();
+                if cache_metadata {
+                    self.metadata_cache
+                        .lock()
+                        .unwrap()
+                        .insert(key, &bytes, &etag);
+                }
+                Ok(PutResult::Applied(etag))
+            }
             Err(e) => {
                 let status = e.raw_response().map(|r| r.status().as_u16());
                 let conflict = matches!(status, Some(409 | 412));
@@ -432,8 +517,8 @@ impl Connection {
                 // lost 200 whose retry returned 409/412), while skipping deterministic
                 // client/auth rejections such as 400/401/403/404.
                 if should_readback(status) {
-                    match self.get_class(key, bytes.len(), data, None).await {
-                        Ok(Some(current)) if current.bytes.as_slice() == bytes.as_ref() => {
+                    match self.get_class(key, bytes.len(), data, None, None).await {
+                        Ok((Some(current), _)) if current.bytes.as_slice() == bytes.as_ref() => {
                             log::info!(
                                 "S3 PUT confirmed by exact-byte readback after failed response"
                             );
@@ -489,6 +574,7 @@ impl Connection {
             timeout,
             data_requests: Arc::new(Semaphore::new(60)),
             control_requests: Arc::new(Semaphore::new(4)),
+            metadata_cache: Arc::default(),
         }
     }
 }
@@ -554,6 +640,156 @@ mod tests {
         }
         body.truncate(content_len);
         (headers, body)
+    }
+
+    #[tokio::test]
+    async fn metadata_cache_revalidates_updates_deletion_errors_and_read_limits() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let cases = [
+                ("PUT", Some("*"), 200, "\"v1\"", ""),
+                ("GET", Some("\"v1\""), 304, "\"v1\"", ""),
+                // Another client publishes v2: an old cache must accept its body.
+                ("GET", Some("\"v1\""), 200, "\"v2\"", "new"),
+                ("GET", Some("\"v2\""), 304, "\"v2\"", ""),
+                // Data reads bypass the metadata cache, including conditional headers.
+                ("GET", None, 200, "\"v2\"", "new"),
+                // A smaller caller limit cannot reuse a larger cached value.
+                ("GET", None, 200, "\"v2\"", "new"),
+                // Access errors must not fall back to cached data.
+                (
+                    "GET",
+                    Some("\"v2\""),
+                    403,
+                    "",
+                    "<Error><Code>AccessDenied</Code></Error>",
+                ),
+                (
+                    "GET",
+                    Some("\"v2\""),
+                    404,
+                    "",
+                    "<Error><Code>NoSuchKey</Code></Error>",
+                ),
+                // A deleted object clears the cache; absence is not cached.
+                (
+                    "GET",
+                    None,
+                    404,
+                    "",
+                    "<Error><Code>NoSuchKey</Code></Error>",
+                ),
+                ("GET", None, 304, "", ""),
+            ];
+            for (method, condition, status, etag, body) in cases {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let (headers, _) = read_http_request(&mut stream).await;
+                assert!(headers.starts_with(&format!("{method} /test/meta")));
+                let actual = headers.lines().find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("if-none-match")
+                        .then(|| value.trim())
+                });
+                assert_eq!(actual, condition);
+                let tag = if etag.is_empty() {
+                    String::new()
+                } else {
+                    format!("ETag: {etag}\r\n")
+                };
+                let reply = format!(
+                    "HTTP/1.1 {status} Test\r\n{tag}Content-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+        let connection = Connection::test_client(&endpoint);
+        connection.put("meta", b"old".to_vec(), None).await.unwrap();
+        assert_eq!(
+            connection.get("meta", 3).await.unwrap().unwrap().bytes,
+            b"old"
+        );
+        assert_eq!(
+            connection
+                .clone()
+                .get("meta", 3)
+                .await
+                .unwrap()
+                .unwrap()
+                .bytes,
+            b"new"
+        );
+        assert_eq!(
+            connection.get("meta", 3).await.unwrap().unwrap().bytes,
+            b"new"
+        );
+        assert_eq!(
+            connection.get_data("meta", 3).await.unwrap().unwrap().bytes,
+            b"new"
+        );
+        assert!(connection.get("meta", 2).await.is_err());
+        assert!(connection.get("meta", 3).await.is_err());
+        assert!(connection.get("meta", 3).await.unwrap().is_none());
+        assert!(connection.get("meta", 3).await.unwrap().is_none());
+        assert!(connection.get("meta", 3).await.is_err());
+        tokio::time::timeout(Duration::from_secs(10), server)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn late_not_modified_response_cannot_hide_a_newer_remote_version() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let (seen, waiting) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let reply = |tag: &str, body: &str| {
+                format!(
+                    "HTTP/1.1 200 OK\r\nETag: {tag}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+            };
+            let (mut seed, _) = listener.accept().await.unwrap();
+            let _ = read_http_request(&mut seed).await;
+            seed.write_all(reply("\"v1\"", "old").as_bytes())
+                .await
+                .unwrap();
+            let (mut slow, _) = listener.accept().await.unwrap();
+            let (headers, _) = read_http_request(&mut slow).await;
+            assert!(headers.to_lowercase().contains("if-none-match: \"v1\""));
+            seen.send(()).unwrap();
+            // The slow request validated v1 before another client published v2.
+            let (mut fast, _) = listener.accept().await.unwrap();
+            let _ = read_http_request(&mut fast).await;
+            fast.write_all(reply("\"v2\"", "new").as_bytes())
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            slow.write_all(
+                b"HTTP/1.1 304 Not Modified\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            // Even if the late response restored v1 to the local cache, the next
+            // read still contacts the server and receives v2, rather than a TTL hit.
+            let (mut final_read, _) = listener.accept().await.unwrap();
+            let _ = read_http_request(&mut final_read).await;
+            final_read
+                .write_all(reply("\"v2\"", "new").as_bytes())
+                .await
+                .unwrap();
+        });
+        let c = Connection::test_client(&endpoint);
+        assert_eq!(c.get("meta", 3).await.unwrap().unwrap().bytes, b"old");
+        let first = c.clone();
+        let slow = tokio::spawn(async move { first.get("meta", 3).await.unwrap().unwrap() });
+        waiting.await.unwrap();
+        assert_eq!(c.get("meta", 3).await.unwrap().unwrap().bytes, b"new");
+        assert_eq!(slow.await.unwrap().bytes, b"old");
+        assert_eq!(c.get("meta", 3).await.unwrap().unwrap().bytes, b"new");
+        server.await.unwrap();
     }
 
     #[tokio::test]
@@ -624,7 +860,10 @@ mod tests {
             });
             let conn = prod_connection(endpoint, Duration::from_secs(4));
             let started = std::time::Instant::now();
-            let result = conn.put_class("slow", payload, None, data).await.unwrap();
+            let result = conn
+                .put_class("slow", payload, None, data, !data)
+                .await
+                .unwrap();
             assert!(matches!(result, PutResult::Applied(ref e) if e == "\"slow-put\""));
             assert!(started.elapsed() > Duration::from_secs(2));
             server.await.unwrap();
@@ -809,6 +1048,148 @@ mod tests {
 
         let conn = prod_connection(endpoint, Duration::from_secs(5));
         conn.check_bucket().await.unwrap();
+        server.await.unwrap();
+    }
+    #[tokio::test]
+    async fn a_late_304_does_not_replace_a_newer_cached_put() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let c = Connection::test_client(&format!("http://{}", listener.local_addr().unwrap()));
+        c.metadata_cache
+            .lock()
+            .unwrap()
+            .insert("meta", b"old", "\"v1\"");
+        let (seen_tx, seen_rx) = tokio::sync::oneshot::channel();
+        let (published_tx, published_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut delayed, _) = listener.accept().await.unwrap();
+            let (headers, _) = read_http_request(&mut delayed).await;
+            assert!(
+                headers
+                    .to_ascii_lowercase()
+                    .contains("if-none-match: \"v1\"")
+            );
+            seen_tx.send(()).unwrap();
+            let (mut put, _) = listener.accept().await.unwrap();
+            let (_, body) = read_http_request(&mut put).await;
+            assert_eq!(body, b"new");
+            put.write_all(b"HTTP/1.1 200 OK\r\nETag: \"v2\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+            published_rx.await.unwrap();
+            delayed.write_all(b"HTTP/1.1 304 Not Modified\r\nETag: \"v1\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+            let (mut fresh, _) = listener.accept().await.unwrap();
+            let (headers, _) = read_http_request(&mut fresh).await;
+            assert!(
+                headers
+                    .to_ascii_lowercase()
+                    .contains("if-none-match: \"v2\"")
+            );
+            fresh.write_all(b"HTTP/1.1 304 Not Modified\r\nETag: \"v2\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+        });
+        let old = {
+            let c = c.clone();
+            tokio::spawn(async move { c.get("meta", 3).await.unwrap().unwrap() })
+        };
+        seen_rx.await.unwrap();
+        c.put("meta", b"new".to_vec(), Some("\"v1\""))
+            .await
+            .unwrap();
+        published_tx.send(()).unwrap();
+        assert_eq!(
+            old.await.unwrap().bytes,
+            b"old",
+            "the overlapping read may observe v1"
+        );
+        assert_eq!(c.get("meta", 3).await.unwrap().unwrap().bytes, b"new");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn immutable_metadata_does_not_evict_the_conditional_root_cache() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let c = Connection::test_client(&format!("http://{}", listener.local_addr().unwrap()));
+        let server = tokio::spawn(async move {
+            for _ in 0..131 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let (headers, body) = read_http_request(&mut stream).await;
+                assert!(headers.starts_with("PUT "));
+                assert_eq!(body.len(), 4);
+                stream.write_all(b"HTTP/1.1 200 OK\r\nETag: \"v1\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+            }
+            let (mut immutable, _) = listener.accept().await.unwrap();
+            let (headers, _) = read_http_request(&mut immutable).await;
+            assert!(!headers.to_ascii_lowercase().contains("if-none-match:"));
+            immutable.write_all(b"HTTP/1.1 200 OK\r\nETag: \"v1\"\r\nContent-Length: 4\r\nConnection: close\r\n\r\npage").await.unwrap();
+            let (mut root, _) = listener.accept().await.unwrap();
+            let (headers, _) = read_http_request(&mut root).await;
+            assert!(
+                headers
+                    .to_ascii_lowercase()
+                    .contains("if-none-match: \"v1\"")
+            );
+            root.write_all(b"HTTP/1.1 304 Not Modified\r\nETag: \"v1\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+        });
+        c.put("root", b"root".to_vec(), None).await.unwrap();
+        for i in 0..130 {
+            c.put_immutable(&format!("pages/{i}"), b"page".to_vec())
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            c.get_immutable("pages/0", 4).await.unwrap().unwrap().bytes,
+            b"page"
+        );
+        assert_eq!(c.get("root", 4).await.unwrap().unwrap().bytes, b"root");
+        server.await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod directory_tests {
+    use super::*;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+    #[tokio::test]
+    async fn delimiter_listing_accepts_prefix_only_pages_and_advances_continuation() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let connection =
+            Connection::test_client(&format!("http://{}", listener.local_addr().unwrap()));
+        let server = tokio::spawn(async move {
+            for index in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                let mut buffer = [0; 1024];
+                while !request.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+                    let count = stream.read(&mut buffer).await.unwrap();
+                    assert!(count > 0);
+                    request.extend_from_slice(&buffer[..count]);
+                }
+                let request = String::from_utf8(request).unwrap();
+                assert!(request.contains("delimiter=%2F") || request.contains("delimiter=/"));
+                if index == 1 {
+                    assert!(request.contains("continuation-token=next"));
+                }
+                let body = if index == 0 {
+                    "<ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken>next</NextContinuationToken><CommonPrefixes><Prefix>unit/namespace/</Prefix></CommonPrefixes></ListBucketResult>"
+                } else {
+                    "<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>unit/header</Key><ETag>tag</ETag><Size>1</Size></Contents></ListBucketResult>"
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let first = connection.list_directory("unit/", None).await.unwrap();
+        assert!(first.page.objects.is_empty());
+        assert_eq!(first.prefixes, ["unit/namespace/"]);
+        let second = connection
+            .list_directory("unit/", first.page.next.as_deref())
+            .await
+            .unwrap();
+        assert_eq!(second.page.objects[0].key, "unit/header");
+        assert!(second.page.next.is_none());
         server.await.unwrap();
     }
 }

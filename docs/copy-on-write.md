@@ -24,7 +24,7 @@ copy the committed metadata tree separately and reuse the same data records.
 
 ## Keys and record identity
 
-Inode v11 extents contain `data: DataContext { id, key }` for each immutable
+Inode v12 extents contain `data: DataContext { id, key }` for each immutable
 record. Its key is an independent random 32-byte secret and its ID is a random
 UUID. These fields live in the encrypted inode body or file-index leaf, never
 in the pack record. There is no inode-wide data key. In-memory contexts redact
@@ -106,9 +106,9 @@ last reachable reference disappears. Deleting or overwriting the source cannot
 reclaim records still referenced by a clone. Dead records inside live packs
 remain until a future compactor is implemented.
 
-Inode envelopes/bodies are v11 and file-index pages are v4. Record AAD retains
-schema 2; header v4, directory payloads and metadata chunk v2 are unchanged.
-Inode v1–v10 volumes are rejected; no in-place migration is provided.
+Inode envelopes/bodies are v12 and file-index pages are v4. Record AAD retains
+schema 2. Header v6 introduces atomic namespace storage; directory payloads and metadata chunk v2 keep their encodings.
+Inode v1–v11 volumes are rejected; no in-place migration is provided.
 
 Loopback tests cover both cipher suites, zero data I/O during clone, overlapping
 independent writes, truncate/re-extension, inline/empty/sparse files, clone chains,

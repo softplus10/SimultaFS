@@ -164,7 +164,6 @@ fn password_header_inode_chunk_and_sharing_roundtrip_with_cow() {
             kind: FILE,
             generation: 1,
             metadata: Default::default(),
-            lease: None,
             deleted: false,
             nlink: 1,
 
@@ -253,6 +252,7 @@ fn domains_and_contexts_are_distinct() {
     let data = kdf::derive(&key, &fs, kdf::Purpose::DataChunk).unwrap();
     let record = kdf::derive(&key, &fs, kdf::Purpose::DataRecord).unwrap();
     let index = kdf::derive(&key, &fs, kdf::Purpose::FileIndexNaming).unwrap();
+    let namespace = kdf::derive(&key, &fs, kdf::Purpose::Namespace).unwrap();
 
     let a = enc::algorithm(1).unwrap();
     let mut r = enc::region(a).unwrap();
@@ -260,6 +260,7 @@ fn domains_and_contexts_are_distinct() {
     assert!(enc::open(&r, &data, b"").is_err());
     assert!(enc::open(&r, &index, b"").is_err());
     assert!(enc::open(&r, &record, b"").is_err());
+    assert!(enc::open(&r, &namespace, b"").is_err());
     let mut data_region = enc::region(enc::algorithm(1).unwrap()).unwrap();
     enc::seal(&mut data_region, &data, b"", b"test").unwrap();
     assert!(enc::open(&data_region, &index, b"").is_err());

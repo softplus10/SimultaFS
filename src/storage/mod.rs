@@ -1,18 +1,79 @@
 //! Object storage backends and provider-neutral `ObjectStore` abstraction.
+mod metadata_cache;
+pub mod namespace;
 pub mod s3;
+mod sweep_spool;
 
-use s3::{Connection, ConnectionError, ObjectPage, PutResult, StoredObject};
+use s3::{Connection, ConnectionError, DirectoryPage, ObjectPage, PutResult, StoredObject};
 use std::{future::Future, pin::Pin, sync::Arc};
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// Provider-neutral conditional object store used by `volume`.
 pub trait ObjectStore: Send + Sync {
+    fn namespace_store(&self) -> Option<namespace::NamespaceStore> {
+        None
+    }
+    /// Return the committed tree observed at transaction begin (T0); allow rebase.
+    fn capture_tree(&self) -> Option<crate::format::namespace::Reference> {
+        None
+    }
+    /// Guard offline scans by the entire pinned root, without per-key read tracking.
+    fn require_unchanged_root(&self) {}
+    /// Providers with hierarchical listing can prune reserved subtrees before recursion.
+    /// Flat fallback remains bounded by the consumer's object/directory budgets.
+    fn list_directory<'a>(
+        &'a self,
+        prefix: &'a str,
+        continuation: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<DirectoryPage, ConnectionError>> {
+        Box::pin(async move {
+            Ok(DirectoryPage {
+                page: self.list_page(prefix, continuation).await?,
+                prefixes: vec![],
+            })
+        })
+    }
+    fn root_etag(&self) -> Option<String> {
+        None
+    }
+    fn is_transaction_view(&self) -> bool {
+        false
+    }
     fn get<'a>(
         &'a self,
         key: &'a str,
         limit: usize,
     ) -> BoxFuture<'a, Result<Option<StoredObject>, ConnectionError>>;
+
+    /// Immutable metadata has a namespace-level cache; avoid duplicating it in
+    /// backend conditional-GET caches. Keep these requests in the control class.
+    fn get_immutable<'a>(
+        &'a self,
+        key: &'a str,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Option<StoredObject>, ConnectionError>> {
+        self.get(key, limit)
+    }
+    fn put_immutable<'a>(
+        &'a self,
+        key: &'a str,
+        bytes: Vec<u8>,
+    ) -> BoxFuture<'a, Result<PutResult, ConnectionError>> {
+        self.put(key, bytes, None)
+    }
+    /// Remaining inventory budget for adapters which synthesize a logical page.
+    /// Native paginated stores retain their bounded page behavior; callers also
+    /// enforce the budget as they consume each page.
+    fn list_page_limited<'a>(
+        &'a self,
+        prefix: &'a str,
+        continuation: Option<&'a str>,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<ObjectPage, ConnectionError>> {
+        let _ = limit;
+        self.list_page(prefix, continuation)
+    }
 
     fn get_data<'a>(
         &'a self,
@@ -64,12 +125,35 @@ pub trait ObjectStore: Send + Sync {
 }
 
 impl ObjectStore for Connection {
+    fn list_directory<'a>(
+        &'a self,
+        prefix: &'a str,
+        continuation: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<DirectoryPage, ConnectionError>> {
+        Box::pin(Connection::list_directory(self, prefix, continuation))
+    }
+
     fn get<'a>(
         &'a self,
         key: &'a str,
         limit: usize,
     ) -> BoxFuture<'a, Result<Option<StoredObject>, ConnectionError>> {
         Box::pin(Connection::get(self, key, limit))
+    }
+
+    fn get_immutable<'a>(
+        &'a self,
+        key: &'a str,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Option<StoredObject>, ConnectionError>> {
+        Box::pin(Connection::get_immutable(self, key, limit))
+    }
+    fn put_immutable<'a>(
+        &'a self,
+        key: &'a str,
+        bytes: Vec<u8>,
+    ) -> BoxFuture<'a, Result<PutResult, ConnectionError>> {
+        Box::pin(Connection::put_immutable(self, key, bytes))
     }
 
     fn get_data<'a>(
@@ -136,3 +220,6 @@ impl From<Connection> for Arc<dyn ObjectStore> {
         Arc::new(connection)
     }
 }
+
+#[cfg(test)]
+mod namespace_tests;

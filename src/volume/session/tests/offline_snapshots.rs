@@ -56,13 +56,12 @@ async fn saved_data_survives_live_overwrite_unlink_gc_and_reopen_for_both_suites
         let gets = server.state.pack_get_bytes.load(Ordering::SeqCst);
         let puts = server.state.pack_puts.load(Ordering::SeqCst);
         let info = v.create_snapshot("before", offline()).await.unwrap();
-        assert_eq!(info.inodes, 2);
-        assert_eq!(info.logical_bytes, bytes.len() as u64);
+        assert_ne!(info.tree.id, [0; 16]);
         assert_eq!(server.state.pack_get_bytes.load(Ordering::SeqCst), gets);
         assert_eq!(server.state.pack_puts.load(Ordering::SeqCst), puts);
         let view = v.open_snapshot(info.id).await.unwrap();
         let saved = view.load(id).await.unwrap();
-        assert_ne!(saved.key.0, before.key.0);
+        assert_eq!(saved.key.0, before.key.0);
         assert_eq!(saved.body, before.body);
         assert_eq!(
             view.lookup(view.root(), "alias").await.unwrap().unwrap().id,
@@ -101,7 +100,7 @@ async fn saved_data_survives_live_overwrite_unlink_gc_and_reopen_for_both_suites
         assert!(reopened.list_snapshots().await.unwrap().is_empty());
         let report = sweep(&reopened).await;
         assert_eq!(report.snapshots, 0);
-        assert!(report.deleted_objects > 0);
+        assert!(report.deleted_objects + report.namespace_versions_deleted > 0);
         assert!(
             !server
                 .state
@@ -231,44 +230,43 @@ async fn indexed_file_and_directory_pages_remain_private_and_readable_after_sour
 }
 
 #[tokio::test]
-async fn offline_assertions_and_limits_reject_before_mutation() {
+async fn capture_and_delete_are_online_but_restore_requires_offline() {
     let server = Server::new();
     let v = volume(&server, 1).await;
-    let objects = server.state.objects.lock().unwrap().clone();
-    assert!(
-        v.create_snapshot("saved", SnapshotOptions::default())
-            .await
-            .is_err()
-    );
-    assert!(
-        v.delete_snapshot([1; 16], SnapshotOptions::default())
-            .await
-            .is_err()
-    );
     assert!(
         v.restore_snapshot([1; 16], v.root, "copy", SnapshotOptions::default())
             .await
             .is_err()
     );
-    assert!(v.create_snapshot("bad/name", offline()).await.is_err());
     assert!(
-        v.create_snapshot(
-            "limited",
+        v.create_snapshot("bad/name", SnapshotOptions::default())
+            .await
+            .is_err()
+    );
+    let scans = server.state.list_requests.load(Ordering::SeqCst);
+    let info = v
+        .create_snapshot(
+            "saved",
             SnapshotOptions {
-                offline: true,
-                max_objects: 1
-            }
+                offline: false,
+                max_objects: 1,
+            },
         )
         .await
-        .is_err()
-    );
-    assert_eq!(*server.state.objects.lock().unwrap(), objects);
-    let info = v.create_snapshot("saved", offline()).await.unwrap();
+        .unwrap();
+    assert_eq!(server.state.list_requests.load(Ordering::SeqCst), scans);
     assert!(matches!(
-        v.create_snapshot("saved", offline()).await,
+        v.create_snapshot("saved", SnapshotOptions::default()).await,
         Err(Error::Exists)
     ));
-    assert_eq!(v.list_snapshots().await.unwrap(), [info]);
+    assert_eq!(
+        v.list_snapshots().await.unwrap().as_slice(),
+        std::slice::from_ref(&info)
+    );
+    v.delete_snapshot(info.id, SnapshotOptions::default())
+        .await
+        .unwrap();
+    assert!(v.list_snapshots().await.unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -278,24 +276,13 @@ async fn failed_catalog_publication_leaves_only_collectable_orphans() {
     *server.state.deny_put_once.lock().unwrap() = Some((v.snapshot_catalog_name(), 1));
     assert!(v.create_snapshot("failed", offline()).await.is_err());
     assert!(v.list_snapshots().await.unwrap().is_empty());
-    assert!(
-        server
-            .state
-            .objects
-            .lock()
-            .unwrap()
-            .keys()
-            .any(|k| k.starts_with("unit/snapshots/") && !k.ends_with("catalog"))
-    );
     let report = sweep(&v).await;
-    assert!(report.deleted_objects > 0);
     assert!(
-        server
-            .state
-            .objects
-            .lock()
+        v.store
+            .get(&v.snapshot_catalog_name(), crate::format::header::MAX_SIZE)
+            .await
             .unwrap()
-            .contains_key(&v.snapshot_catalog_name())
+            .is_some()
     );
     assert_eq!(report.snapshots, 0);
 }
@@ -313,7 +300,10 @@ async fn failed_restore_entry_publication_keeps_snapshot_and_current_namespace()
     );
     assert!(v.lookup(v.root, "failed").await.unwrap().is_none());
     assert_eq!(v.list_snapshots().await.unwrap(), [info]);
-    assert!(sweep(&v).await.deleted_objects > 0);
+    {
+        let report = sweep(&v).await;
+        assert!(report.deleted_objects + report.namespace_versions_deleted > 0);
+    }
 }
 
 #[tokio::test]
@@ -321,7 +311,7 @@ async fn missing_or_corrupt_catalog_and_missing_snapshot_inode_abort_gc_before_d
     let server = Server::new();
     let v = volume(&server, 1).await;
     let info = v.create_snapshot("saved", offline()).await.unwrap();
-    let key = v.snapshot_catalog_name();
+    let key = v.physical_name(&v.snapshot_catalog_name()).await;
     let catalog = server.state.objects.lock().unwrap().remove(&key).unwrap();
     let deletes = server.state.delete_started.load(Ordering::SeqCst);
     assert!(
@@ -332,7 +322,7 @@ async fn missing_or_corrupt_catalog_and_missing_snapshot_inode_abort_gc_before_d
         .await
         .is_err()
     );
-    assert!(v.list_snapshots().await.is_err());
+    assert!(v.cold_view().list_snapshots().await.is_err());
     server
         .state
         .objects
@@ -349,12 +339,8 @@ async fn missing_or_corrupt_catalog_and_missing_snapshot_inode_abort_gc_before_d
     );
     server.state.objects.lock().unwrap().insert(key, catalog);
     let view = v.snapshot_volume(&info);
-    server
-        .state
-        .objects
-        .lock()
-        .unwrap()
-        .remove(&view.inode_name(&view.root).unwrap());
+    let key = v.physical_name(&view.inode_name(&view.root).unwrap()).await;
+    server.state.objects.lock().unwrap().remove(&key);
     assert!(
         v.collect_garbage(GcOptions {
             delete: true,
@@ -382,14 +368,11 @@ async fn catalog_ciphertext_cannot_be_moved_to_another_volume_or_prefix() {
     )
     .await
     .unwrap();
-    let data = server.state.objects.lock().unwrap()[&a.snapshot_catalog_name()].clone();
-    server
-        .state
-        .objects
-        .lock()
-        .unwrap()
-        .insert(b.snapshot_catalog_name(), data);
-    assert!(b.list_snapshots().await.is_err());
+    let a_key = a.physical_name(&a.snapshot_catalog_name()).await;
+    let b_key = b.physical_name(&b.snapshot_catalog_name()).await;
+    let data = server.state.objects.lock().unwrap()[&a_key].clone();
+    server.state.objects.lock().unwrap().insert(b_key, data);
+    assert!(b.cold_view().list_snapshots().await.is_err());
 }
 
 #[tokio::test]
@@ -448,28 +431,41 @@ async fn empty_inline_and_large_all_hole_files_keep_their_saved_representations(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn source_etag_change_during_copy_prevents_snapshot_publication() {
+async fn a_concurrent_commit_rebases_capture_without_changing_its_t0_tree() {
     let server = Server::new();
     let v = volume(&server, 1).await;
     let started = server.state.started.load(Ordering::SeqCst);
+    let metadata_puts = server.state.metadata_puts.load(Ordering::SeqCst);
     *server.state.block.lock().unwrap() = true;
     let writer = v.clone();
     let task = tokio::spawn(async move { writer.create_snapshot("raced", offline()).await });
     wait_for(|| server.state.started.load(Ordering::SeqCst) > started).await;
-    // Deliberately violate offline operation after scanning but during metadata
-    // upload. Even equal contents with a changed ETag must abort this capture.
-    server
-        .state
-        .objects
-        .lock()
-        .unwrap()
-        .get_mut(&v.inode_name(&v.root).unwrap())
-        .unwrap()
-        .1 = "\"changed-during-copy\"".into();
+    // The first catalog preparation is blocked; the live namespace can still advance.
+    let loaded = v.load(v.root).await.unwrap();
+    let mut body = loaded.body.clone();
+    body.generation += 1;
+    v.publish(&loaded, &body, Some(&loaded.etag)).await.unwrap();
     server.release();
-    assert!(matches!(task.await.unwrap(), Err(Error::Conflict)));
-    assert!(v.list_snapshots().await.unwrap().is_empty());
-    assert!(sweep(&v).await.deleted_objects > 0);
+    let info = task.await.unwrap().unwrap();
+    let snapshot = v.open_snapshot(info.id).await.unwrap();
+    assert_eq!(
+        snapshot.load(v.root).await.unwrap().body.generation,
+        loaded.body.generation
+    );
+    assert_eq!(
+        v.load(v.root).await.unwrap().body.generation,
+        body.generation
+    );
+    assert_eq!(
+        server.state.metadata_puts.load(Ordering::SeqCst) - metadata_puts,
+        2,
+        "one live inode revision and one catalog revision; rebase must reuse the prepared catalog"
+    );
+    assert_eq!(v.list_snapshots().await.unwrap().len(), 1);
+    {
+        let report = sweep(&v).await;
+        assert!(report.deleted_objects + report.namespace_versions_deleted > 0);
+    }
 }
 
 #[tokio::test]
@@ -572,4 +568,174 @@ async fn unknown_optional_extensions_are_preserved_across_inode_and_catalog_upda
     let saved = view.load(file.body.id).await.unwrap();
     assert_eq!(saved.object_extensions, vec![obj_ext]);
     assert_eq!(saved.body.extensions, vec![body_ext]);
+}
+
+#[tokio::test]
+async fn restore_fails_on_a_concurrent_commit_without_repeating_its_inventory() {
+    let server = Server::new();
+    let v = volume(&server, 1).await;
+    let other = v.create(v.root, "other", inode::FILE).await.unwrap();
+    let saved = v.create_snapshot("saved", offline()).await.unwrap();
+    *server.state.inode.lock().unwrap() = v.inode_name(&v.root).unwrap();
+    *server.state.block_inode.lock().unwrap() = true;
+    let started = server.state.inode_started.load(Ordering::SeqCst);
+    let restore = {
+        let v = v.clone();
+        tokio::spawn(async move {
+            v.restore_snapshot(saved.id, v.root, "restored", offline())
+                .await
+        })
+    };
+    wait_for(|| server.state.inode_started.load(Ordering::SeqCst) > started).await;
+    let scans = server.state.list_requests.load(Ordering::SeqCst);
+    v.update_metadata(
+        other.body.id,
+        &crate::volume::MetadataUpdate {
+            mode: Some(0o600),
+            ..Default::default()
+        },
+        (0, 0),
+    )
+    .await
+    .unwrap();
+    server.release();
+    assert!(matches!(restore.await.unwrap(), Err(Error::Conflict)));
+    assert_eq!(server.state.list_requests.load(Ordering::SeqCst), scans);
+    assert!(v.lookup(v.root, "restored").await.unwrap().is_none());
+    assert_eq!(v.list_snapshots().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn capture_exceeds_the_former_copy_limit_without_scanning_or_copying_inodes() {
+    let server = Server::new();
+    let v = volume(&server, 1).await;
+    for batch in 0..11 {
+        v.transaction(|view| async move {
+            for index in 0..100 {
+                view.create(view.root, &format!("file-{}", batch * 100 + index), FILE)
+                    .await?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+    let scans = server.state.list_requests.load(Ordering::SeqCst);
+    let inode_puts = server.state.inode_puts.load(Ordering::SeqCst);
+    let metadata_puts = server.state.metadata_puts.load(Ordering::SeqCst);
+    let commits = v.store.namespace_store().unwrap().metrics().commits;
+    let info = v
+        .create_snapshot("large", SnapshotOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(server.state.list_requests.load(Ordering::SeqCst), scans);
+    assert_eq!(server.state.inode_puts.load(Ordering::SeqCst), inode_puts);
+    assert_eq!(
+        server.state.metadata_puts.load(Ordering::SeqCst) - metadata_puts,
+        1
+    );
+    assert_eq!(
+        v.store.namespace_store().unwrap().metrics().commits - commits,
+        1
+    );
+    let view = v.open_snapshot(info.id).await.unwrap();
+    assert_eq!(view.list(view.root()).await.unwrap().len(), 1100);
+    let last = view
+        .lookup(view.root(), "file-1099")
+        .await
+        .unwrap()
+        .unwrap();
+    v.unlink(v.root, "file-1099").await.unwrap();
+    assert_eq!(view.load(last.id).await.unwrap().body.kind, FILE);
+    assert_eq!(
+        v.open_snapshot(info.id)
+            .await
+            .unwrap()
+            .list(view.root())
+            .await
+            .unwrap()
+            .len(),
+        1100
+    );
+}
+
+#[tokio::test]
+async fn historical_catalog_entries_are_not_transitive_snapshot_pins() {
+    let server = Server::new();
+    let v = volume(&server, 1).await;
+    let loaded = v.create(v.root, "data", FILE).await.unwrap();
+    let id = loaded.body.id;
+    let mut file = v.file(loaded, &server.cache).unwrap();
+    file.write(0, &vec![73; 150_000]).await.unwrap();
+    file.commit().await.unwrap();
+    drop(file);
+    let first = v
+        .create_snapshot("first", SnapshotOptions::default())
+        .await
+        .unwrap();
+    let before = server.state.list_requests.load(Ordering::SeqCst);
+    v.collect_garbage(GcOptions::default()).await.unwrap();
+    let lists_for_one_root = server.state.list_requests.load(Ordering::SeqCst) - before;
+    let shared = v
+        .create_snapshot("shared", SnapshotOptions::default())
+        .await
+        .unwrap();
+    let before = server.state.list_requests.load(Ordering::SeqCst);
+    v.collect_garbage(GcOptions::default()).await.unwrap();
+    assert_eq!(
+        server.state.list_requests.load(Ordering::SeqCst) - before,
+        lists_for_one_root,
+        "additional retained roots must reuse the physical inventory"
+    );
+    v.unlink(v.root, "data").await.unwrap();
+    // This captures a catalog mentioning both earlier snapshots. It must not pin them.
+    let empty = v
+        .create_snapshot("empty", SnapshotOptions::default())
+        .await
+        .unwrap();
+    v.delete_snapshot(first.id, SnapshotOptions::default())
+        .await
+        .unwrap();
+    sweep(&v).await;
+    let view = v.open_snapshot(shared.id).await.unwrap();
+    assert_eq!(read(&view, &server, id, 4).await, vec![73; 4]);
+    let frozen = v.snapshot_volume(&shared);
+    assert!(
+        frozen
+            .store
+            .put_data(&v.data_name(&[3; 16]), vec![1], None)
+            .await
+            .is_err()
+    );
+    assert!(
+        frozen
+            .store
+            .delete(&v.inode_name(&id).unwrap())
+            .await
+            .is_err()
+    );
+    drop(view);
+    drop(frozen);
+    v.delete_snapshot(shared.id, SnapshotOptions::default())
+        .await
+        .unwrap();
+    sweep(&v).await;
+    assert!(
+        v.open_snapshot(empty.id)
+            .await
+            .unwrap()
+            .list(v.root)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        !server
+            .state
+            .objects
+            .lock()
+            .unwrap()
+            .keys()
+            .any(|key| key.starts_with("unit/packs/"))
+    );
 }

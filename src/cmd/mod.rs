@@ -40,7 +40,7 @@ enum Command {
     /// Run the optional axum/SQLite sharing server with S3 access.
     #[cfg(feature = "sharing")]
     ShareServer(share::ServerArgs),
-    /// Manage offline, read-only metadata snapshots of this volume.
+    /// Manage online, read-only snapshots of committed metadata.
     Snapshot(snapshot::Args),
     /// COW-clone a committed regular file into a new path in the same volume.
     Clone(clone::Args),
@@ -237,24 +237,25 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_mutations_require_explicit_offline_and_read_commands_do_not() {
+    fn only_snapshot_restore_requires_explicit_offline() {
+        let args = [
+            "simultafs",
+            "snapshot",
+            "--bucket",
+            "b",
+            "restore",
+            "saved",
+            "copy",
+        ];
+        let error = Cli::try_parse_from(args)
+            .err()
+            .expect("must require offline assertion");
+        assert_eq!(error.kind(), ErrorKind::MissingRequiredArgument);
+        assert!(error.to_string().contains("--offline"));
+        assert!(Cli::try_parse_from(args.into_iter().chain(["--offline"])).is_ok());
         for operation in [
             vec!["create", "saved"],
             vec!["delete", "saved"],
-            vec!["restore", "saved", "copy"],
-        ] {
-            let args: Vec<_> = ["simultafs", "snapshot", "--bucket", "b"]
-                .into_iter()
-                .chain(operation)
-                .collect();
-            let error = Cli::try_parse_from(&args)
-                .err()
-                .expect("must require offline assertion");
-            assert_eq!(error.kind(), ErrorKind::MissingRequiredArgument);
-            assert!(error.to_string().contains("--offline"));
-            assert!(Cli::try_parse_from(args.into_iter().chain(["--offline"])).is_ok());
-        }
-        for operation in [
             vec!["list"],
             vec!["ls", "saved"],
             vec!["cat", "saved", "file", "--cache-dir", "/cache"],

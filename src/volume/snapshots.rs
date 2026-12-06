@@ -1,5 +1,8 @@
-//! Offline metadata copies with a separate authenticated catalog publication.
-use super::{Error, FileSession, Loaded, Result, Volume, gc::Reachable};
+//! Online immutable-root snapshots; subtree restore remains offline.
+use super::{
+    Error, FileSession, Loaded, Result, Volume,
+    gc::{Inventory, Reachable},
+};
 use crate::{
     crypto::{self, SecretKey, encryption, kdf},
     format::{
@@ -16,8 +19,10 @@ use zeroize::Zeroizing;
 
 #[derive(Clone, Copy, Debug)]
 pub struct SnapshotOptions {
+    /// Required for subtree restore only. Capture/delete are online.
     /// Assert ALL mounts, mappings, uploaders, GC and other administrators are stopped.
     pub offline: bool,
+    /// Inventory limit for subtree restore; capture/delete perform no inventory.
     pub max_objects: usize,
 }
 impl Default for SnapshotOptions {
@@ -152,28 +157,52 @@ impl Volume {
     }
 
     pub(super) fn snapshot_volume(&self, info: &SnapshotInfo) -> Arc<Self> {
-        Arc::new(Self {
-            fs_id: self.fs_id,
-            root: info.root,
-            prefix: format!(
-                "{}snapshots/{}/",
-                self.prefix,
-                uuid::Uuid::from_bytes(info.id).simple()
-            ),
-            data_prefix: self.data_prefix.clone(),
-            store: self.store.clone(),
-            master: SecretKey::from_bytes(self.master.0),
-            names: self.names.clone(),
-            suite: self.suite.clone(),
-            writer: self.writer,
-            resources: self.resources.clone(),
-            packs: super::packs::PackWriter::default(),
-        })
+        let namespace = self
+            .store
+            .namespace_store()
+            .expect("namespace-backed volume");
+        let mut volume = self.view(namespace.frozen(info.tree.clone()));
+        volume.root = info.root;
+        Arc::new(volume)
+    }
+
+    /// Reuse the one physical inventory across all roots; only metadata differs.
+    pub(super) async fn snapshot_inventory(
+        &self,
+        info: &SnapshotInfo,
+        physical: &Inventory,
+        max: usize,
+    ) -> Result<Inventory> {
+        let packs = format!("{}packs/", self.data_prefix);
+        let header = format!("{}header", self.prefix);
+        let mut inventory: Inventory = physical
+            .iter()
+            .filter(|(key, _)| key.starts_with(&packs) || **key == header)
+            .map(|(key, object)| (key.clone(), object.clone()))
+            .collect();
+        let namespace = self.store.namespace_store().ok_or(Error::Invalid)?;
+        for object in namespace
+            .tree_inventory(
+                &info.tree,
+                &self.prefix,
+                max.saturating_sub(inventory.len()),
+            )
+            .await?
+        {
+            if inventory.len() >= max {
+                return Err(Error::TooLarge);
+            }
+            inventory.insert(object.key.clone(), object);
+        }
+        Ok(inventory)
     }
 
     pub async fn list_snapshots(&self) -> Result<Vec<SnapshotInfo>> {
-        self.validate_snapshot_header().await?;
-        Ok(self.read_snapshot_catalog().await?.catalog.snapshots)
+        self.transaction(|v| async move {
+            v.validate_snapshot_header().await?;
+            Ok(v.read_snapshot_catalog().await?.catalog.snapshots)
+        })
+        .await
     }
     pub async fn open_snapshot(&self, id: [u8; 16]) -> Result<SnapshotView> {
         let info = self
@@ -234,7 +263,6 @@ impl Volume {
             );
             let mut body = source.body;
             body.id = ids[&id];
-            body.lease = None;
             let mut loaded = Loaded {
                 body,
                 object_extensions: source.object_extensions,
@@ -261,12 +289,12 @@ impl Volume {
         self.check_tree_etags(tree).await
     }
 
-    pub async fn create_snapshot(
+    async fn create_snapshot_inner(
         &self,
         name: &str,
         options: SnapshotOptions,
     ) -> Result<SnapshotInfo> {
-        options.check()?;
+        let _ = options;
         validate_name(name)?;
         self.validate_snapshot_header().await?;
         let LoadedCatalog {
@@ -280,27 +308,14 @@ impl Volume {
         if catalog.snapshots.len() >= MAX_SNAPSHOTS {
             return Err(Error::TooLarge);
         }
-        let inventory = self.gc_inventory(options.max_objects).await?;
-        let tree = self.reachable(&inventory).await?;
         let info = SnapshotInfo {
             id: crypto::random_uuid()?,
             name: name.into(),
             created: Timestamp::now(),
             root: self.root,
-            inodes: tree.inodes.len() as u64,
-            logical_bytes: tree.logical_bytes,
+            tree: self.store.capture_tree().ok_or(Error::Invalid)?,
             extensions: vec![],
         };
-        let target = self.snapshot_volume(&info);
-        let ids = tree.inodes.keys().map(|id| (*id, *id)).collect();
-        self.copy_snapshot_tree(&target, &tree, &ids).await?;
-        // Validate the private tree and its data dependencies before publication.
-        let after = self.gc_inventory(options.max_objects).await?;
-        let copied = target.reachable(&after).await?;
-        if copied.inodes.len() as u64 != info.inodes || copied.logical_bytes != info.logical_bytes {
-            return Err(Error::Invalid);
-        }
-        self.check_tree_etags(&tree).await?;
         catalog.snapshots.push(info.clone());
         catalog.snapshots.sort_by(|a, b| a.name.cmp(&b.name));
         self.publish_snapshot_catalog(&catalog, &extensions, Some(&etag))
@@ -308,8 +323,8 @@ impl Volume {
         Ok(info)
     }
 
-    pub async fn delete_snapshot(&self, id: [u8; 16], options: SnapshotOptions) -> Result<()> {
-        options.check()?;
+    async fn delete_snapshot_inner(&self, id: [u8; 16], options: SnapshotOptions) -> Result<()> {
+        let _ = options;
         self.validate_snapshot_header().await?;
         let LoadedCatalog {
             mut catalog,
@@ -328,7 +343,7 @@ impl Volume {
 
     /// Restore the complete saved tree under one new directory, with fresh inode
     /// IDs/keys and private index pages. Preserve saved metadata and hard links.
-    pub async fn restore_snapshot(
+    async fn restore_snapshot_inner(
         &self,
         id: [u8; 16],
         parent: [u8; 16],
@@ -336,18 +351,18 @@ impl Volume {
         options: SnapshotOptions,
     ) -> Result<Loaded> {
         options.check()?;
+        // Offline restore must fail after any concurrent namespace commit.
+        self.store.require_unchanged_root();
         super::namespace::validate_name(name)?;
         if self.lookup(parent, name).await?.is_some() {
             return Err(Error::Exists);
         }
         let snapshot = self.open_snapshot(id).await?;
-        let inventory = self.gc_inventory(options.max_objects).await?;
+        let physical = self.gc_inventory(options.max_objects).await?;
+        let inventory = self
+            .snapshot_inventory(&snapshot.info, &physical, options.max_objects)
+            .await?;
         let tree = snapshot.volume.reachable(&inventory).await?;
-        if tree.inodes.len() as u64 != snapshot.info.inodes
-            || tree.logical_bytes != snapshot.info.logical_bytes
-        {
-            return Err(Error::Invalid);
-        }
         let ids: BTreeMap<_, _> = tree
             .inodes
             .keys()
@@ -374,5 +389,38 @@ impl Volume {
         )
         .await?;
         Ok(loaded)
+    }
+}
+
+impl Volume {
+    pub async fn create_snapshot(
+        &self,
+        name: &str,
+        options: SnapshotOptions,
+    ) -> Result<SnapshotInfo> {
+        self.transaction(|v| async move { v.create_snapshot_inner(name, options).await })
+            .await
+    }
+}
+
+impl Volume {
+    pub async fn delete_snapshot(&self, id: [u8; 16], options: SnapshotOptions) -> Result<()> {
+        self.transaction(|v| async move { v.delete_snapshot_inner(id, options).await })
+            .await
+    }
+}
+
+impl Volume {
+    pub async fn restore_snapshot(
+        &self,
+        id: [u8; 16],
+        parent: [u8; 16],
+        name: &str,
+        options: SnapshotOptions,
+    ) -> Result<Loaded> {
+        self.transaction_once(|v| async move {
+            v.restore_snapshot_inner(id, parent, name, options).await
+        })
+        .await
     }
 }

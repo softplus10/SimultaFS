@@ -54,13 +54,20 @@ class Proxy(http.server.BaseHTTPRequestHandler):
     def forward(self):
         body = self.rfile.read(int(self.headers.get('Content-Length', '0')))
         request_id = object()
+        identity = None
+        if self.command == 'PUT' and body.startswith(b'SMTFSINO'):
+            # Revisions have fresh UUID suffixes. Gate the stable logical inode
+            # prefix, excluding namespace pages and the shared root register.
+            path=urllib.parse.urlsplit(self.path).path
+            identity, separator, revision=path.rpartition('.')
+            assert separator and len(revision)==32, 'unexpected inode revision path'
         with lock:
-            if self.command == 'PUT':
-                known.add(self.path)
-            gate = gates.get(self.path) if self.command == 'PUT' else None
-            deny = self.command == 'PUT' and self.path in denied
+            if identity is not None:
+                known.add(identity)
+            gate = gates.get(identity) if identity is not None else None
+            deny = identity is not None and identity in denied
             if gate:
-                active_requests[request_id] = self.path
+                active_requests[request_id] = identity
         try:
             if gate:
                 gate[0].set()
@@ -128,8 +135,10 @@ def create(name, flags=0):
     fd = os.open(mount/name, os.O_CREAT | os.O_EXCL | os.O_RDWR | flags, 0o600)
     with lock:
         new = known-before
-    assert len(new) == 1, new  # one new child inode, plus the existing parent CAS
-    return fd, new.pop()
+    if len(new)!=1:
+        os.close(fd)
+        raise AssertionError(new)
+    return fd, new.pop()  # one new logical child inode; parent revisions reuse its identity
 
 def gate(path):
     pair = threading.Event(), threading.Event()
