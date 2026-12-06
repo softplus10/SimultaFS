@@ -135,6 +135,8 @@ The [directory/Drive request profile](docs/benchmarks/directory-drive-2026-12-06
 records the earlier lease-based optimization. The new [atomic namespace](docs/atomic-namespace.md)
 supersedes that protocol; its [1/2/4/8-client contention measurements](docs/benchmarks/atomic-namespace-2026-12-06.md)
 include actual S3/Drive requests, successes, CAS conflicts and latency tradeoffs.
+The [local MinIO profile](docs/benchmarks/minio-namespace-2026-12-06.md) separates XFS/tmpfs write latency
+from root contention and lists GET/PUT counts for individual filesystem operations.
 
 ```sh
 cargo fmt --all -- --check
