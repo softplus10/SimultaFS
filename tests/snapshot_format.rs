@@ -13,8 +13,10 @@ fn info() -> SnapshotInfo {
             nanos: 4,
         },
         root: [2; 16],
-        inodes: 3,
-        logical_bytes: 1234,
+        tree: simultafs::format::namespace::Reference {
+            id: [4; 16],
+            len: 1234,
+        },
         extensions: vec![],
     }
 }
@@ -39,12 +41,14 @@ fn catalog_requires_canonical_unique_names_ids_and_bounded_entries() {
     for end in 0..encoded.len() {
         assert!(Catalog::decode(&encoded[..end]).is_err());
     }
-    let mut old = encoded;
-    old[8] = 1;
-    assert_eq!(
-        Catalog::decode(&old),
-        Err(FormatError::UnsupportedVersion(1))
-    );
+    for version in [1u16, 2] {
+        let mut old = encoded.clone();
+        old[8..10].copy_from_slice(&version.to_le_bytes());
+        assert_eq!(
+            Catalog::decode(&old),
+            Err(FormatError::UnsupportedVersion(version))
+        );
+    }
     let mut invalid = Vec::new();
     for name in ["", ".", "..", "bad/name", "bad\0name"] {
         let mut i = info();
@@ -73,7 +77,7 @@ fn catalog_requires_canonical_unique_names_ids_and_bounded_entries() {
         extensions: vec![],
     });
     let mut i = info();
-    i.inodes = 0;
+    i.tree.id = [0; 16];
     invalid.push(Catalog {
         snapshots: vec![i],
         extensions: vec![],

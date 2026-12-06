@@ -30,6 +30,7 @@ pub(super) struct State {
     pub(super) block_inode: Mutex<bool>,
     pub(super) inode_started: AtomicUsize,
     pub(super) inode_puts: AtomicUsize,
+    pub(super) metadata_puts: AtomicUsize,
     pub(super) gate: Condvar,
     pub(super) deny_chunks: AtomicBool,
     pub(super) deny_inode: AtomicBool,
@@ -37,7 +38,8 @@ pub(super) struct State {
     pub(super) block_delete: Mutex<bool>,
     pub(super) delete_started: AtomicUsize,
     pub(super) missing_gets: AtomicUsize,
-    pub(super) get_requests: AtomicUsize,
+    // Logical metadata revisions and data GETs; namespace traversal is measured separately by the HTTP benchmark.
+    pub(super) payload_gets: AtomicUsize,
     pub(super) chunk_gets: Mutex<HashMap<String, usize>>,
     pub(super) chunk_put_bytes: AtomicUsize,
     pub(super) pack_puts: AtomicUsize,
@@ -74,6 +76,7 @@ impl Server {
             block_inode: Mutex::new(false),
             inode_started: AtomicUsize::new(0),
             inode_puts: AtomicUsize::new(0),
+            metadata_puts: AtomicUsize::new(0),
             gate: Condvar::new(),
             deny_chunks: AtomicBool::new(false),
             deny_inode: AtomicBool::new(false),
@@ -81,7 +84,7 @@ impl Server {
             block_delete: Mutex::new(false),
             delete_started: AtomicUsize::new(0),
             missing_gets: AtomicUsize::new(0),
-            get_requests: AtomicUsize::new(0),
+            payload_gets: AtomicUsize::new(0),
             chunk_gets: Mutex::new(HashMap::new()),
             chunk_put_bytes: AtomicUsize::new(0),
             pack_puts: AtomicUsize::new(0),
@@ -154,13 +157,23 @@ impl Server {
         &self,
         writer: WriterPolicy,
     ) -> (Arc<Volume>, FileSession) {
+        let master = SecretKey::generate().unwrap();
+        let namespace = crate::storage::namespace::NamespaceStore::new(
+            Arc::new(Connection::test_client(&self.endpoint)),
+            "unit/".into(),
+            [1; 16],
+            crate::crypto::kdf::derive(&master, &[1; 16], crate::crypto::kdf::Purpose::Namespace)
+                .unwrap(),
+            encryption::algorithm(1).unwrap(),
+        );
+        namespace.initialize().await.unwrap();
         let volume = Arc::new(Volume {
             fs_id: [1; 16],
             root: [2; 16],
-            store: Arc::new(Connection::test_client(&self.endpoint)),
+            store: Arc::new(namespace),
             prefix: "unit/".into(),
             data_prefix: "unit/".into(),
-            master: SecretKey::generate().unwrap(),
+            master,
             names: NamingConfig {
                 algorithm: naming::algorithm().unwrap(),
                 key: [3; 32],
@@ -168,7 +181,7 @@ impl Server {
             suite: encryption::algorithm(1).unwrap(),
             writer,
             resources: Arc::new(Resources::default()),
-            packs: PackWriter::default(),
+            packs: PackWriter::default().into(),
         });
         let mut loaded = Loaded {
             body: InodeBody {
@@ -176,7 +189,6 @@ impl Server {
                 kind: FILE,
                 generation: 0,
                 metadata: Default::default(),
-                lease: None,
                 deleted: false,
                 nlink: 1,
 
@@ -240,13 +252,23 @@ fn serve(mut stream: TcpStream, s: &State) -> std::io::Result<()> {
     if method == "GET" && fields[1].contains("list-type=2") {
         return serve_list(&mut stream, fields[1], s);
     }
-    let is_inode = key == *s.inode.lock().unwrap();
-    if method == "GET" {
-        s.get_requests.fetch_add(1, Ordering::SeqCst);
+    let inode_key = s.inode.lock().unwrap().clone();
+    let relative = inode_key.split_once('/').map(|(_, r)| r).unwrap_or("");
+    let is_inode = key == inode_key
+        || (!relative.is_empty() && key.contains(&format!("/namespace/objects/{relative}.")));
+    let is_payload = !is_inode && !key.contains("/namespace/");
+    if method == "GET" && (!key.contains("/namespace/") || key.contains("/namespace/objects/")) {
+        s.payload_gets.fetch_add(1, Ordering::SeqCst);
     }
     let take_key = |rule: &Mutex<Option<String>>| {
         let mut rule = rule.lock().unwrap();
-        if rule.as_deref() == Some(&key) {
+        let matches_revision = rule.as_ref().is_some_and(|wanted| {
+            key.contains(&format!(
+                "/namespace/objects/{}.",
+                wanted.split_once('/').map(|(_, r)| r).unwrap_or(wanted)
+            ))
+        }) && s.lose_put_once.lock().unwrap().is_none();
+        if rule.as_deref() == Some(&key) || matches_revision {
             rule.take();
             true
         } else {
@@ -280,7 +302,7 @@ fn serve(mut stream: TcpStream, s: &State) -> std::io::Result<()> {
         ),
         "GET" => match s.objects.lock().unwrap().get(&key).cloned() {
             Some((b, e)) => {
-                if !is_inode {
+                if is_payload {
                     *s.chunk_gets.lock().unwrap().entry(key.clone()).or_default() += 1;
                 }
                 (200, b, Some(e))
@@ -315,7 +337,7 @@ fn serve(mut stream: TcpStream, s: &State) -> std::io::Result<()> {
                     gate = s.gate.wait(gate).unwrap();
                 }
             }
-            if !is_inode {
+            if is_payload || key.contains("/snapshots/") {
                 s.started.fetch_add(1, Ordering::SeqCst);
                 let mut gate = s.block.lock().unwrap();
                 while *gate && !s.stop.load(Ordering::SeqCst) {
@@ -325,7 +347,12 @@ fn serve(mut stream: TcpStream, s: &State) -> std::io::Result<()> {
             let forced = {
                 let mut rule = s.deny_put_once.lock().unwrap();
                 if let Some((wanted, left)) = rule.as_mut() {
-                    if wanted == &key {
+                    if wanted == &key
+                        || key.contains(&format!(
+                            "/namespace/objects/{}.",
+                            wanted.split_once('/').map(|(_, r)| r).unwrap_or(wanted)
+                        ))
+                    {
                         *left -= 1;
                         if *left == 0 {
                             *rule = None;
@@ -363,17 +390,20 @@ fn serve(mut stream: TcpStream, s: &State) -> std::io::Result<()> {
                     )
                 } else {
                     let etag = format!("\"v{}\"", s.serial.fetch_add(1, Ordering::SeqCst));
-                    if !is_inode {
+                    if is_payload {
                         s.chunk_put_bytes.fetch_add(body.len(), Ordering::SeqCst);
                     }
                     if key.contains("/packs/") {
                         s.pack_puts.fetch_add(1, Ordering::SeqCst);
                     }
+                    if key.contains("/namespace/objects/") {
+                        s.metadata_puts.fetch_add(1, Ordering::SeqCst);
+                    }
                     if body.starts_with(b"SMTFSINO") {
                         s.inode_puts.fetch_add(1, Ordering::SeqCst);
                     }
                     objects.insert(key.clone(), (body, etag.clone()));
-                    if !is_inode {
+                    if is_payload {
                         s.completed.fetch_add(1, Ordering::SeqCst);
                     }
                     if lost_put == Some(true) {

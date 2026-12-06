@@ -78,7 +78,8 @@ async fn old_clone_capabilities_cannot_decrypt_future_source_records_for_both_su
             }
         }
         let name = v.inode_name(&id).unwrap();
-        let encoded = server.state.objects.lock().unwrap()[&name].0.clone();
+        let physical = v.physical_name(&name).await;
+        let encoded = server.state.objects.lock().unwrap()[&physical].0.clone();
         let object = crate::format::inode::InodeObject::decode(&encoded).unwrap();
         assert!(objects::open_shared_inode(&copy.key, &v.fs_id, &name, &id, &object).is_err());
         let mut reader = v.file(copy, &server.cache).unwrap();
@@ -189,14 +190,10 @@ async fn share_copy_rejects_source_changes_and_never_publishes_partial_results()
             .await
     });
     wait_for(|| server.state.started.load(Ordering::SeqCst) > started).await;
-    server
-        .state
-        .objects
-        .lock()
-        .unwrap()
-        .get_mut(&v.inode_name(&id).unwrap())
-        .unwrap()
-        .1 = "\"changed\"".into();
+    let loaded = v.load(id).await.unwrap();
+    let mut body = loaded.body.clone();
+    body.generation += 1;
+    v.publish(&loaded, &body, Some(&loaded.etag)).await.unwrap();
     server.release();
     assert!(matches!(copy.await.unwrap(), Err(Error::Conflict)));
     assert!(v.lookup(v.root, "share").await.unwrap().is_none());
@@ -230,9 +227,9 @@ async fn multi_chunk_share_copy_batches_inode_publications_and_preserves_bytes()
         .clone_file_for_share(id, v.root, "share", &server.cache)
         .await
         .unwrap();
-    // Initial inode + three data commits (4+4+2 records) + history reset +
-    // directory attachment. Committing every record would require 13 PUTs.
-    assert_eq!(server.state.inode_puts.load(Ordering::SeqCst) - before, 6);
+    // Intermediate generations are staged locally. Only the final child and
+    // parent inode revisions upload, and one namespace CAS publishes both.
+    assert_eq!(server.state.inode_puts.load(Ordering::SeqCst) - before, 2);
     assert_eq!(copy.body.generation, 0);
     assert!(copy.body.mutations.is_empty());
     assert_eq!(v.load(id).await.unwrap().etag, etag);

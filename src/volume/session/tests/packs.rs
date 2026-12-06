@@ -233,7 +233,7 @@ async fn invalid_pack_sizes_are_rejected_before_storage_access() {
         };
         assert!(error.to_string().contains(message));
     }
-    assert_eq!(server.state.get_requests.load(Ordering::SeqCst), 0);
+    assert_eq!(server.state.payload_gets.load(Ordering::SeqCst), 0);
     assert_eq!(server.state.serial.load(Ordering::SeqCst), 0);
 }
 

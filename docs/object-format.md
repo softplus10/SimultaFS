@@ -1,18 +1,18 @@
-# Inode v11 and data-chunk v2 formats
+# Inode v12 and data-chunk v2 formats
 
-Frozen baseline inode and chunk schemas; pre-freeze inode v1–v10 are rejected. Inode v11 stores independent record
+Frozen baseline inode and chunk schemas; previous inode v1–v11 are rejected. Inode v12 stores independent record
 IDs/keys in encrypted extent metadata so clones never retain a future-write key.
 It retains UUID packs, authenticated slice extents,
 encrypted file extent/version trees, sparse holes, link counts, symbolic links,
-directory leases and numeric POSIX metadata. Header remains v4.
+numeric POSIX metadata. Header is v5; publication uses the [atomic namespace](atomic-namespace.md).
 Code lives in `src/format/{header,inode,data_chunk}.rs`. The
 [S3/FUSE layer](s3-fuse.md) implements inline directory entries, conditional
-object publication and basic POSIX metadata. Multi-object transactions remain deferred.
+object publication and basic POSIX metadata. Multi-object metadata changes commit through one root CAS.
 
 ## Inode envelope
 
 `SMTFSINO` + the 16-byte framing convention in [header format](header-format.md),
-version 11, followed by canonical Postcard:
+version 12, followed by canonical Postcard:
 
 ```
 InodeObject {
@@ -30,20 +30,18 @@ from that record key, never the inode key or a file-wide writer key. Wrapping
 and body profiles are independently described by the envelope. Creation currently
 uses the selected AEAD for both. Both supported AEADs are allowed for wrapping.
 
-Decrypted body has its own `SMTFSINB` frame, version 11:
+Decrypted body has its own `SMTFSINB` frame, version 12:
 
 ```
 InodeBody {
   id: [u8;16], kind:u8, generation:u64,
   content: InodeContent,
   metadata: Metadata,
-  lease: Option<DirectoryLease>,
   deleted:bool, nlink:u32,
   mutations:Vec<Mutation>,
   extensions: Vec<Extension>,
 }
 DataContext { id:[u8;16], key:[u8;32] }
-DirectoryLease { owner:[u8;16], expires_at:Timestamp }
 Mutation { generation:u64, size_changed:bool, attribute_fields:u8, ranges:Vec<(u64,u64)> }
 InodeContent = Inline(Vec<u8>) | Chunks(ChunkedContent) | Indexed(FileRoot)
 ChunkedContent {
@@ -96,15 +94,15 @@ logical range. Adjacent slices of one record with contiguous source offsets merg
 ## Complete object hierarchy
 
 ```text
-Volume header (v4)
+Volume header (v5)
 ├── filesystem_id, keyslots -> master key
 └── encrypted config -> root_inode, global naming config
-    └── inode object (v11; ETag CAS)
+    └── immutable inode revision (v12; mapped through namespace root CAS)
         ├── wrapped_inode_key
         ├── protected (encrypted InodeBody)
         │   ├── id, kind, generation
         │   ├── metadata: uid, gid, mode, atime, mtime, ctime, created
-        │   ├── lease?, deleted, nlink
+        │   ├── deleted, nlink
         │   ├── mutations: generation, size_changed, attribute_fields, ranges
         │   ├── content
         │   │   ├── Inline: bytes (small file / directory payload / symlink)
@@ -120,7 +118,7 @@ Data pack: independently encrypted records, each nonce | ciphertext | tag
 Directory payload: name -> child inode id/kind (inline or directory index)
 ```
 
-The volume header and directory payload schemas are unchanged. Inode v1–v10 and
+The v5 header selects atomic namespace storage; directory payload encodings are unchanged. Inode v1–v11 and
 file-index page v2 are rejected; development volumes must be recreated or exported
 using their old client. There is no compatibility reader or automatic migration.
 
@@ -166,18 +164,10 @@ entire old, valid inode/header. Generation alone does not solve rollback.
 
 ## Publication boundary
 
-Storage integration uploads new chunks create-only (`If-None-Match:*`)
-then publish the inode with ETag `If-Match`. On conflict, rebase/merge while
-retaining staged chunks. Raw S3 ETags are concurrency tokens, not AEAD integrity
-checks. The S3/FUSE prototype implements conditional publication and parent-directory
-CAS retry. Disjoint same-file writes are merged; append conflicts use first-CAS-wins.
-Offline GC is available; online GC remains separate work. Interrupted namespace operations are not automatically recovered.
-
-Metadata fields and snapshot/merge policies are defined in
-[concurrency and metadata](concurrency-and-metadata.md).
-
-Directory-only lease acquisition and ETag fencing are described in
-[directory leases](directory-leases.md). No automatic operation recovery is implemented.
+Storage integration uploads immutable packs and metadata revisions before atomically
+publishing their radix-map root. See [atomic namespace](atomic-namespace.md) for
+wire schemas, read-set validation, ambiguous outcomes and offline reclamation.
+File byte-range merge and append conflict rules remain unchanged.
 
 Mutation records form a compact last-writer map, ordered by generation. Byte
 intervals do not overlap across records; EOF and each explicit attribute bit have

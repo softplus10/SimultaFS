@@ -134,7 +134,7 @@ impl Volume {
             }
         }
     }
-    pub async fn lookup(&self, id: [u8; 16], name: &str) -> Result<Option<Entry>> {
+    async fn lookup_inner(&self, id: [u8; 16], name: &str) -> Result<Option<Entry>> {
         self.read_consistent(id, |loaded| async move {
             self.lookup_loaded(&loaded, name).await
         })
@@ -321,7 +321,7 @@ impl Volume {
 
 impl Volume {
     /// Return a bounded lexicographic batch, without materializing the directory.
-    pub async fn directory_after(
+    async fn directory_after_inner(
         &self,
         id: [u8; 16],
         after: Option<&str>,
@@ -374,5 +374,21 @@ impl Volume {
             Ok(entries)
         })
         .await
+    }
+}
+
+impl Volume {
+    pub async fn lookup(&self, id: [u8; 16], name: &str) -> Result<Option<Entry>> {
+        self.transaction(|v| async move { v.lookup_inner(id, name).await })
+            .await
+    }
+    pub async fn directory_after(
+        &self,
+        id: [u8; 16],
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<Entry>> {
+        self.transaction(|v| async move { v.directory_after_inner(id, after, limit).await })
+            .await
     }
 }

@@ -224,10 +224,10 @@ append, polling and DAC rules. `--inode-poll-seconds` defaults to five seconds;
 `--allow-other` explicitly enables other local users while retaining kernel checks.
 `--allow-root` permits only root and the mount owner and conflicts with `--allow-other`.
 Rename, rmdir, hard links and symlinks are supported as described in
-[directory leases](directory-leases.md). ACLs, xattrs, application locks and
-fallocate are unsupported. No cross-directory atomic transaction is promised.
+[atomic namespace transactions](atomic-namespace.md). ACLs, xattrs, application locks and
+fallocate are unsupported. Cross-directory rename uses the namespace-root transaction.
 Successful inode commits retain data packs, which may be shared by other inodes.
-Excluded private metadata pages can be deleted after the exact predecessor CAS.
+Excluded private metadata remains physically immutable until exclusive offline GC.
 That metadata cleanup requires S3 DeleteObject permission; failures are logged
 without failing an already successful commit.
 Unreferenced data packs, unlinked inodes and never-committed uploads remain in S3 until

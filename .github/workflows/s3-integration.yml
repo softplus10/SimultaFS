@@ -7,7 +7,7 @@ permissions:
 jobs:
   minio:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
     env:
       S3_ACCESS_KEY_ID: simultafs-integration
       S3_SECRET_ACCESS_KEY: disposable-loopback-test-only

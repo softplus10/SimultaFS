@@ -18,6 +18,19 @@ impl Volume {
         name: &str,
         cache_dir: &Path,
     ) -> Result<Loaded> {
+        self.transaction_once(|v| async move {
+            v.clone_file_for_share_inner(source, parent, name, cache_dir)
+                .await
+        })
+        .await
+    }
+    async fn clone_file_for_share_inner(
+        self: &Arc<Self>,
+        source: [u8; 16],
+        parent: [u8; 16],
+        name: &str,
+        cache_dir: &Path,
+    ) -> Result<Loaded> {
         validate_name(name)?;
         if self.lookup(parent, name).await?.is_some() {
             return Err(Error::Exists);
@@ -115,6 +128,15 @@ impl Volume {
     /// rewritten; indexed extent metadata is copied into privately keyed pages.
     /// Like create, failed publication can leave unreachable objects for offline GC.
     pub async fn clone_file(
+        &self,
+        source: [u8; 16],
+        parent: [u8; 16],
+        name: &str,
+    ) -> Result<Loaded> {
+        self.transaction(|v| async move { v.clone_file_inner(source, parent, name).await })
+            .await
+    }
+    async fn clone_file_inner(
         &self,
         source: [u8; 16],
         parent: [u8; 16],

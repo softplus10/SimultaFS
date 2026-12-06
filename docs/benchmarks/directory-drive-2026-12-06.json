@@ -1,0 +1,1536 @@
+{
+  "measured_date": "2026-12-06",
+  "timezone": "Asia/Tokyo",
+  "baseline_commit": "9bce27143fca491ff5d66e5a5d21953659b6b261",
+  "rclone_version": "v1.76.0",
+  "entries": 4,
+  "file_bytes": 512,
+  "parallelism": 2,
+  "s3_requests": 8,
+  "samples": [
+    {
+      "label": "baseline",
+      "entries": 4,
+      "verified": true,
+      "drive_latency_scope": "HTTP request to response headers; summed overlapping requests are not wall time",
+      "phases": [
+        {
+          "name": "format",
+          "wall_seconds": 14.434501,
+          "s3": {
+            "requests": 4,
+            "methods": {
+              "GET": 1,
+              "PUT": 3
+            },
+            "statuses": {
+              "200": 3,
+              "404": 1
+            },
+            "request_seconds": 10.943968,
+            "latency_ms": {
+              "GET": {
+                "mean": 628.9,
+                "max": 628.9
+              },
+              "PUT": {
+                "mean": 3438.356,
+                "max": 4042.612
+              }
+            }
+          },
+          "drive": {
+            "requests": 20,
+            "methods": {
+              "GET list": 12,
+              "PATCH file": 3,
+              "POST upload": 3,
+              "POST create": 2
+            },
+            "statuses": {
+              "200": 20
+            },
+            "request_seconds": 10.902627,
+            "latency_ms": {
+              "GET list": {
+                "mean": 273.764,
+                "max": 317.331
+              },
+              "PATCH file": {
+                "mean": 590.45,
+                "max": 748.929
+              },
+              "POST upload": {
+                "mean": 1515.064,
+                "max": 1537.07
+              },
+              "POST create": {
+                "mean": 650.455,
+                "max": 661.059
+              }
+            }
+          }
+        },
+        {
+          "name": "mount_initial",
+          "wall_seconds": 7.809468,
+          "s3": {
+            "requests": 4,
+            "methods": {
+              "GET": 4
+            },
+            "statuses": {
+              "200": 4
+            },
+            "request_seconds": 4.031519,
+            "latency_ms": {
+              "GET": {
+                "mean": 1007.88,
+                "max": 1023.805
+              }
+            }
+          },
+          "drive": {
+            "requests": 4,
+            "methods": {
+              "GET download": 4
+            },
+            "statuses": {
+              "206": 4
+            },
+            "request_seconds": 4.012328,
+            "latency_ms": {
+              "GET download": {
+                "mean": 1003.082,
+                "max": 1017.795
+              }
+            }
+          }
+        },
+        {
+          "name": "mkdir_root",
+          "wall_seconds": 15.990358,
+          "s3": {
+            "requests": 7,
+            "methods": {
+              "GET": 3,
+              "PUT": 4
+            },
+            "statuses": {
+              "200": 7
+            },
+            "request_seconds": 15.921581,
+            "latency_ms": {
+              "GET": {
+                "mean": 836.773,
+                "max": 911.001
+              },
+              "PUT": {
+                "mean": 3352.816,
+                "max": 3837.905
+              }
+            }
+          },
+          "drive": {
+            "requests": 22,
+            "methods": {
+              "GET download": 3,
+              "GET list": 8,
+              "PATCH file": 7,
+              "POST upload": 4
+            },
+            "statuses": {
+              "200": 19,
+              "206": 3
+            },
+            "request_seconds": 15.869882,
+            "latency_ms": {
+              "GET download": {
+                "mean": 833.136,
+                "max": 907.553
+              },
+              "GET list": {
+                "mean": 281.722,
+                "max": 314.579
+              },
+              "PATCH file": {
+                "mean": 652.087,
+                "max": 1222.148
+              },
+              "POST upload": {
+                "mean": 1638.022,
+                "max": 2026.623
+              }
+            }
+          }
+        },
+        {
+          "name": "mkdir_nested",
+          "wall_seconds": 25.290856,
+          "s3": {
+            "requests": 13,
+            "methods": {
+              "GET": 7,
+              "PUT": 6
+            },
+            "statuses": {
+              "200": 13
+            },
+            "request_seconds": 25.165792,
+            "latency_ms": {
+              "GET": {
+                "mean": 887.877,
+                "max": 1032.581
+              },
+              "PUT": {
+                "mean": 3158.442,
+                "max": 3599.017
+              }
+            }
+          },
+          "drive": {
+            "requests": 38,
+            "methods": {
+              "GET download": 7,
+              "GET list": 14,
+              "PATCH file": 11,
+              "POST upload": 6
+            },
+            "statuses": {
+              "200": 31,
+              "206": 7
+            },
+            "request_seconds": 25.07611,
+            "latency_ms": {
+              "GET download": {
+                "mean": 883.715,
+                "max": 1028.248
+              },
+              "GET list": {
+                "mean": 278.357,
+                "max": 310.687
+              },
+              "PATCH file": {
+                "mean": 544.1,
+                "max": 828.201
+              },
+              "POST upload": {
+                "mean": 1501.334,
+                "max": 1846.225
+              }
+            }
+          }
+        },
+        {
+          "name": "seed",
+          "wall_seconds": 71.018522,
+          "s3": {
+            "requests": 52,
+            "methods": {
+              "GET": 40,
+              "PUT": 12
+            },
+            "statuses": {
+              "200": 52
+            },
+            "request_seconds": 70.497264,
+            "latency_ms": {
+              "GET": {
+                "mean": 867.375,
+                "max": 1314.762
+              },
+              "PUT": {
+                "mean": 2983.522,
+                "max": 3399.124
+              }
+            }
+          },
+          "drive": {
+            "requests": 100,
+            "methods": {
+              "GET download": 40,
+              "GET list": 28,
+              "PATCH file": 20,
+              "POST upload": 12
+            },
+            "statuses": {
+              "200": 60,
+              "206": 40
+            },
+            "request_seconds": 70.218203,
+            "latency_ms": {
+              "GET download": {
+                "mean": 856.092,
+                "max": 1036.227
+              },
+              "GET list": {
+                "mean": 277.8,
+                "max": 354.109
+              },
+              "PATCH file": {
+                "mean": 531.783,
+                "max": 617.584
+              },
+              "POST upload": {
+                "mean": 1463.372,
+                "max": 1565.873
+              }
+            }
+          }
+        },
+        {
+          "name": "mount_cold",
+          "wall_seconds": 7.129364,
+          "s3": {
+            "requests": 4,
+            "methods": {
+              "GET": 4
+            },
+            "statuses": {
+              "200": 4
+            },
+            "request_seconds": 3.660309,
+            "latency_ms": {
+              "GET": {
+                "mean": 915.077,
+                "max": 1194.248
+              }
+            }
+          },
+          "drive": {
+            "requests": 5,
+            "methods": {
+              "GET download": 4,
+              "GET list": 1
+            },
+            "statuses": {
+              "200": 1,
+              "206": 4
+            },
+            "request_seconds": 3.642469,
+            "latency_ms": {
+              "GET download": {
+                "mean": 839.563,
+                "max": 912.339
+              },
+              "GET list": {
+                "mean": 284.216,
+                "max": 284.216
+              }
+            }
+          }
+        },
+        {
+          "name": "list_stat_cold",
+          "wall_seconds": 35.533626,
+          "s3": {
+            "requests": 45,
+            "methods": {
+              "GET": 45
+            },
+            "statuses": {
+              "200": 45
+            },
+            "request_seconds": 35.019758,
+            "latency_ms": {
+              "GET": {
+                "mean": 778.217,
+                "max": 1086.468
+              }
+            }
+          },
+          "drive": {
+            "requests": 45,
+            "methods": {
+              "GET download": 45
+            },
+            "statuses": {
+              "206": 45
+            },
+            "request_seconds": 34.805713,
+            "latency_ms": {
+              "GET download": {
+                "mean": 773.46,
+                "max": 1082.279
+              }
+            }
+          }
+        },
+        {
+          "name": "list_stat_repeat",
+          "wall_seconds": 36.047178,
+          "s3": {
+            "requests": 46,
+            "methods": {
+              "GET": 46
+            },
+            "statuses": {
+              "200": 46
+            },
+            "request_seconds": 35.470882,
+            "latency_ms": {
+              "GET": {
+                "mean": 771.106,
+                "max": 1364.477
+              }
+            }
+          },
+          "drive": {
+            "requests": 49,
+            "methods": {
+              "GET download": 46,
+              "GET list": 3
+            },
+            "statuses": {
+              "200": 3,
+              "206": 46
+            },
+            "request_seconds": 35.255628,
+            "latency_ms": {
+              "GET download": {
+                "mean": 747.12,
+                "max": 845.466
+              },
+              "GET list": {
+                "mean": 296.029,
+                "max": 302.364
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "label": "baseline-repeat",
+      "entries": 4,
+      "verified": true,
+      "drive_latency_scope": "HTTP request to response headers; summed overlapping requests are not wall time",
+      "phases": [
+        {
+          "name": "format",
+          "wall_seconds": 15.645053,
+          "s3": {
+            "requests": 4,
+            "methods": {
+              "GET": 1,
+              "PUT": 3
+            },
+            "statuses": {
+              "200": 3,
+              "404": 1
+            },
+            "request_seconds": 10.849482,
+            "latency_ms": {
+              "GET": {
+                "mean": 609.631,
+                "max": 609.631
+              },
+              "PUT": {
+                "mean": 3413.284,
+                "max": 4153.018
+              }
+            }
+          },
+          "drive": {
+            "requests": 20,
+            "methods": {
+              "GET list": 12,
+              "PATCH file": 3,
+              "POST create": 2,
+              "POST upload": 3
+            },
+            "statuses": {
+              "200": 20
+            },
+            "request_seconds": 10.807846,
+            "latency_ms": {
+              "GET list": {
+                "mean": 268.54,
+                "max": 311.475
+              },
+              "PATCH file": {
+                "mean": 514.105,
+                "max": 515.991
+              },
+              "POST create": {
+                "mean": 630.095,
+                "max": 634.442
+              },
+              "POST upload": {
+                "mean": 1594.286,
+                "max": 1955.272
+              }
+            }
+          }
+        },
+        {
+          "name": "mount_initial",
+          "wall_seconds": 8.201472,
+          "s3": {
+            "requests": 4,
+            "methods": {
+              "GET": 4
+            },
+            "statuses": {
+              "200": 4
+            },
+            "request_seconds": 3.831167,
+            "latency_ms": {
+              "GET": {
+                "mean": 957.792,
+                "max": 1039.828
+              }
+            }
+          },
+          "drive": {
+            "requests": 4,
+            "methods": {
+              "GET download": 4
+            },
+            "statuses": {
+              "206": 4
+            },
+            "request_seconds": 3.81872,
+            "latency_ms": {
+              "GET download": {
+                "mean": 954.68,
+                "max": 1037.628
+              }
+            }
+          }
+        },
+        {
+          "name": "mkdir_root",
+          "wall_seconds": 14.322201,
+          "s3": {
+            "requests": 7,
+            "methods": {
+              "GET": 3,
+              "PUT": 4
+            },
+            "statuses": {
+              "200": 7
+            },
+            "request_seconds": 14.188545,
+            "latency_ms": {
+              "GET": {
+                "mean": 762.504,
+                "max": 795.12
+              },
+              "PUT": {
+                "mean": 2975.258,
+                "max": 3255.991
+              }
+            }
+          },
+          "drive": {
+            "requests": 22,
+            "methods": {
+              "GET download": 3,
+              "GET list": 8,
+              "PATCH file": 7,
+              "POST upload": 4
+            },
+            "statuses": {
+              "200": 19,
+              "206": 3
+            },
+            "request_seconds": 14.151045,
+            "latency_ms": {
+              "GET download": {
+                "mean": 759.757,
+                "max": 792.491
+              },
+              "GET list": {
+                "mean": 282.275,
+                "max": 330.981
+              },
+              "PATCH file": {
+                "mean": 560.799,
+                "max": 691.981
+              },
+              "POST upload": {
+                "mean": 1421.996,
+                "max": 1467.499
+              }
+            }
+          }
+        },
+        {
+          "name": "mkdir_nested",
+          "wall_seconds": 26.709842,
+          "s3": {
+            "requests": 14,
+            "methods": {
+              "GET": 8,
+              "PUT": 6
+            },
+            "statuses": {
+              "200": 14
+            },
+            "request_seconds": 26.558558,
+            "latency_ms": {
+              "GET": {
+                "mean": 917.573,
+                "max": 1015.19
+              },
+              "PUT": {
+                "mean": 3202.996,
+                "max": 3775.404
+              }
+            }
+          },
+          "drive": {
+            "requests": 39,
+            "methods": {
+              "GET download": 8,
+              "GET list": 14,
+              "PATCH file": 11,
+              "POST upload": 6
+            },
+            "statuses": {
+              "200": 31,
+              "206": 8
+            },
+            "request_seconds": 26.464706,
+            "latency_ms": {
+              "GET download": {
+                "mean": 913.857,
+                "max": 1010.369
+              },
+              "GET list": {
+                "mean": 270.731,
+                "max": 302.202
+              },
+              "PATCH file": {
+                "mean": 575.986,
+                "max": 1241.973
+              },
+              "POST upload": {
+                "mean": 1504.629,
+                "max": 1533.168
+              }
+            }
+          }
+        },
+        {
+          "name": "seed",
+          "wall_seconds": 71.759746,
+          "s3": {
+            "requests": 52,
+            "methods": {
+              "GET": 40,
+              "PUT": 12
+            },
+            "statuses": {
+              "200": 52
+            },
+            "request_seconds": 71.259556,
+            "latency_ms": {
+              "GET": {
+                "mean": 864.315,
+                "max": 1302.563
+              },
+              "PUT": {
+                "mean": 3057.246,
+                "max": 4424.485
+              }
+            }
+          },
+          "drive": {
+            "requests": 100,
+            "methods": {
+              "GET download": 40,
+              "GET list": 28,
+              "PATCH file": 20,
+              "POST upload": 12
+            },
+            "statuses": {
+              "200": 60,
+              "206": 40
+            },
+            "request_seconds": 70.9808,
+            "latency_ms": {
+              "GET download": {
+                "mean": 853.421,
+                "max": 1056.832
+              },
+              "GET list": {
+                "mean": 274.336,
+                "max": 332.874
+              },
+              "PATCH file": {
+                "mean": 576.185,
+                "max": 1496.691
+              },
+              "POST upload": {
+                "mean": 1469.902,
+                "max": 1549.784
+              }
+            }
+          }
+        },
+        {
+          "name": "mount_cold",
+          "wall_seconds": 7.702942,
+          "s3": {
+            "requests": 4,
+            "methods": {
+              "GET": 4
+            },
+            "statuses": {
+              "200": 4
+            },
+            "request_seconds": 3.674588,
+            "latency_ms": {
+              "GET": {
+                "mean": 918.647,
+                "max": 1306.541
+              }
+            }
+          },
+          "drive": {
+            "requests": 5,
+            "methods": {
+              "GET download": 4,
+              "GET list": 1
+            },
+            "statuses": {
+              "200": 1,
+              "206": 4
+            },
+            "request_seconds": 3.655725,
+            "latency_ms": {
+              "GET download": {
+                "mean": 840.263,
+                "max": 1006.786
+              },
+              "GET list": {
+                "mean": 294.675,
+                "max": 294.675
+              }
+            }
+          }
+        },
+        {
+          "name": "list_stat_cold",
+          "wall_seconds": 36.882618,
+          "s3": {
+            "requests": 45,
+            "methods": {
+              "GET": 45
+            },
+            "statuses": {
+              "200": 45
+            },
+            "request_seconds": 36.424589,
+            "latency_ms": {
+              "GET": {
+                "mean": 809.435,
+                "max": 1060.419
+              }
+            }
+          },
+          "drive": {
+            "requests": 45,
+            "methods": {
+              "GET download": 45
+            },
+            "statuses": {
+              "206": 45
+            },
+            "request_seconds": 36.244166,
+            "latency_ms": {
+              "GET download": {
+                "mean": 805.426,
+                "max": 1056.447
+              }
+            }
+          }
+        },
+        {
+          "name": "list_stat_repeat",
+          "wall_seconds": 36.806858,
+          "s3": {
+            "requests": 46,
+            "methods": {
+              "GET": 46
+            },
+            "statuses": {
+              "200": 46
+            },
+            "request_seconds": 36.307268,
+            "latency_ms": {
+              "GET": {
+                "mean": 789.288,
+                "max": 1327.229
+              }
+            }
+          },
+          "drive": {
+            "requests": 49,
+            "methods": {
+              "GET download": 46,
+              "GET list": 3
+            },
+            "statuses": {
+              "200": 3,
+              "206": 46
+            },
+            "request_seconds": 36.075207,
+            "latency_ms": {
+              "GET download": {
+                "mean": 764.212,
+                "max": 1027.227
+              },
+              "GET list": {
+                "mean": 307.155,
+                "max": 319.937
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "label": "candidate",
+      "entries": 4,
+      "verified": true,
+      "drive_latency_scope": "HTTP request to response headers; summed overlapping requests are not wall time",
+      "phases": [
+        {
+          "name": "format",
+          "wall_seconds": 14.519738,
+          "s3": {
+            "requests": 4,
+            "methods": {
+              "GET": 1,
+              "PUT": 3
+            },
+            "statuses": {
+              "200": 3,
+              "404": 1
+            },
+            "request_seconds": 11.035191,
+            "latency_ms": {
+              "GET": {
+                "mean": 601.01,
+                "max": 601.01
+              },
+              "PUT": {
+                "mean": 3478.06,
+                "max": 3848.241
+              }
+            }
+          },
+          "drive": {
+            "requests": 20,
+            "methods": {
+              "GET list": 12,
+              "PATCH file": 3,
+              "POST upload": 3,
+              "POST create": 2
+            },
+            "statuses": {
+              "200": 20
+            },
+            "request_seconds": 10.982857,
+            "latency_ms": {
+              "GET list": {
+                "mean": 274.927,
+                "max": 300.364
+              },
+              "PATCH file": {
+                "mean": 519.778,
+                "max": 551.094
+              },
+              "POST upload": {
+                "mean": 1595.988,
+                "max": 1725.161
+              },
+              "POST create": {
+                "mean": 668.216,
+                "max": 696.554
+              }
+            }
+          }
+        },
+        {
+          "name": "mount_initial",
+          "wall_seconds": 6.891322,
+          "s3": {
+            "requests": 4,
+            "methods": {
+              "GET": 4
+            },
+            "statuses": {
+              "200": 3,
+              "304": 1
+            },
+            "request_seconds": 3.07031,
+            "latency_ms": {
+              "GET": {
+                "mean": 767.578,
+                "max": 1063.758
+              }
+            }
+          },
+          "drive": {
+            "requests": 3,
+            "methods": {
+              "GET download": 3
+            },
+            "statuses": {
+              "206": 3
+            },
+            "request_seconds": 3.055081,
+            "latency_ms": {
+              "GET download": {
+                "mean": 1018.36,
+                "max": 1059.707
+              }
+            }
+          }
+        },
+        {
+          "name": "mkdir_root",
+          "wall_seconds": 9.807981,
+          "s3": {
+            "requests": 6,
+            "methods": {
+              "GET": 3,
+              "PUT": 3
+            },
+            "statuses": {
+              "200": 3,
+              "304": 3
+            },
+            "request_seconds": 9.75474,
+            "latency_ms": {
+              "GET": {
+                "mean": 2.547,
+                "max": 2.701
+              },
+              "PUT": {
+                "mean": 3249.033,
+                "max": 4002.708
+              }
+            }
+          },
+          "drive": {
+            "requests": 14,
+            "methods": {
+              "GET list": 6,
+              "PATCH file": 5,
+              "POST upload": 3
+            },
+            "statuses": {
+              "200": 14
+            },
+            "request_seconds": 9.716877,
+            "latency_ms": {
+              "GET list": {
+                "mean": 279.421,
+                "max": 346.729
+              },
+              "PATCH file": {
+                "mean": 676.172,
+                "max": 1243.45
+              },
+              "POST upload": {
+                "mean": 1553.165,
+                "max": 1659.085
+              }
+            }
+          }
+        },
+        {
+          "name": "mkdir_nested",
+          "wall_seconds": 14.964364,
+          "s3": {
+            "requests": 12,
+            "methods": {
+              "GET": 7,
+              "PUT": 5
+            },
+            "statuses": {
+              "200": 5,
+              "304": 7
+            },
+            "request_seconds": 14.861721,
+            "latency_ms": {
+              "GET": {
+                "mean": 2.259,
+                "max": 2.408
+              },
+              "PUT": {
+                "mean": 2969.182,
+                "max": 3171.846
+              }
+            }
+          },
+          "drive": {
+            "requests": 24,
+            "methods": {
+              "GET list": 10,
+              "PATCH file": 9,
+              "POST upload": 5
+            },
+            "statuses": {
+              "200": 24
+            },
+            "request_seconds": 14.796167,
+            "latency_ms": {
+              "GET list": {
+                "mean": 272.607,
+                "max": 310.141
+              },
+              "PATCH file": {
+                "mean": 546.008,
+                "max": 671.797
+              },
+              "POST upload": {
+                "mean": 1431.204,
+                "max": 1518.58
+              }
+            }
+          }
+        },
+        {
+          "name": "seed",
+          "wall_seconds": 36.288581,
+          "s3": {
+            "requests": 52,
+            "methods": {
+              "GET": 40,
+              "PUT": 12
+            },
+            "statuses": {
+              "200": 12,
+              "304": 40
+            },
+            "request_seconds": 35.841267,
+            "latency_ms": {
+              "GET": {
+                "mean": 2.304,
+                "max": 3.187
+              },
+              "PUT": {
+                "mean": 2979.094,
+                "max": 3621.501
+              }
+            }
+          },
+          "drive": {
+            "requests": 59,
+            "methods": {
+              "GET list": 27,
+              "PATCH file": 20,
+              "POST upload": 12
+            },
+            "statuses": {
+              "200": 59
+            },
+            "request_seconds": 35.622159,
+            "latency_ms": {
+              "GET list": {
+                "mean": 272.474,
+                "max": 308.47
+              },
+              "PATCH file": {
+                "mean": 528.952,
+                "max": 672.999
+              },
+              "POST upload": {
+                "mean": 1473.859,
+                "max": 1583.605
+              }
+            }
+          }
+        },
+        {
+          "name": "mount_cold",
+          "wall_seconds": 6.637192,
+          "s3": {
+            "requests": 4,
+            "methods": {
+              "GET": 4
+            },
+            "statuses": {
+              "200": 3,
+              "304": 1
+            },
+            "request_seconds": 2.759427,
+            "latency_ms": {
+              "GET": {
+                "mean": 689.857,
+                "max": 1007.896
+              }
+            }
+          },
+          "drive": {
+            "requests": 4,
+            "methods": {
+              "GET download": 3,
+              "GET list": 1
+            },
+            "statuses": {
+              "200": 1,
+              "206": 3
+            },
+            "request_seconds": 2.743341,
+            "latency_ms": {
+              "GET download": {
+                "mean": 818.669,
+                "max": 920.891
+              },
+              "GET list": {
+                "mean": 287.333,
+                "max": 287.333
+              }
+            }
+          }
+        },
+        {
+          "name": "list_stat_cold",
+          "wall_seconds": 5.855182,
+          "s3": {
+            "requests": 25,
+            "methods": {
+              "GET": 25
+            },
+            "statuses": {
+              "200": 6,
+              "304": 19
+            },
+            "request_seconds": 5.642074,
+            "latency_ms": {
+              "GET": {
+                "mean": 225.683,
+                "max": 1015.788
+              }
+            }
+          },
+          "drive": {
+            "requests": 6,
+            "methods": {
+              "GET download": 6
+            },
+            "statuses": {
+              "206": 6
+            },
+            "request_seconds": 5.576264,
+            "latency_ms": {
+              "GET download": {
+                "mean": 929.377,
+                "max": 1012.499
+              }
+            }
+          }
+        },
+        {
+          "name": "list_stat_repeat",
+          "wall_seconds": 0.146398,
+          "s3": {
+            "requests": 15,
+            "methods": {
+              "GET": 15
+            },
+            "statuses": {
+              "304": 15
+            },
+            "request_seconds": 0.032295,
+            "latency_ms": {
+              "GET": {
+                "mean": 2.153,
+                "max": 2.438
+              }
+            }
+          },
+          "drive": {
+            "requests": 0,
+            "methods": {},
+            "statuses": {},
+            "request_seconds": 0,
+            "latency_ms": {}
+          }
+        }
+      ]
+    },
+    {
+      "label": "candidate-repeat",
+      "entries": 4,
+      "verified": true,
+      "drive_latency_scope": "HTTP request to response headers; summed overlapping requests are not wall time",
+      "phases": [
+        {
+          "name": "format",
+          "wall_seconds": 15.015341,
+          "s3": {
+            "requests": 4,
+            "methods": {
+              "GET": 1,
+              "PUT": 3
+            },
+            "statuses": {
+              "200": 3,
+              "404": 1
+            },
+            "request_seconds": 11.315376,
+            "latency_ms": {
+              "GET": {
+                "mean": 628.792,
+                "max": 628.792
+              },
+              "PUT": {
+                "mean": 3562.195,
+                "max": 4046.088
+              }
+            }
+          },
+          "drive": {
+            "requests": 20,
+            "methods": {
+              "GET list": 12,
+              "PATCH file": 3,
+              "POST create": 2,
+              "POST upload": 3
+            },
+            "statuses": {
+              "200": 20
+            },
+            "request_seconds": 11.268646,
+            "latency_ms": {
+              "GET list": {
+                "mean": 283.549,
+                "max": 426.903
+              },
+              "PATCH file": {
+                "mean": 498.035,
+                "max": 508.183
+              },
+              "POST create": {
+                "mean": 859.647,
+                "max": 956.649
+              },
+              "POST upload": {
+                "mean": 1550.885,
+                "max": 1576.194
+              }
+            }
+          }
+        },
+        {
+          "name": "mount_initial",
+          "wall_seconds": 6.520767,
+          "s3": {
+            "requests": 4,
+            "methods": {
+              "GET": 4
+            },
+            "statuses": {
+              "200": 3,
+              "304": 1
+            },
+            "request_seconds": 3.102328,
+            "latency_ms": {
+              "GET": {
+                "mean": 775.582,
+                "max": 1081.92
+              }
+            }
+          },
+          "drive": {
+            "requests": 3,
+            "methods": {
+              "GET download": 3
+            },
+            "statuses": {
+              "206": 3
+            },
+            "request_seconds": 3.087273,
+            "latency_ms": {
+              "GET download": {
+                "mean": 1029.091,
+                "max": 1077.168
+              }
+            }
+          }
+        },
+        {
+          "name": "mkdir_root",
+          "wall_seconds": 8.650571,
+          "s3": {
+            "requests": 6,
+            "methods": {
+              "GET": 3,
+              "PUT": 3
+            },
+            "statuses": {
+              "200": 3,
+              "304": 3
+            },
+            "request_seconds": 8.600308,
+            "latency_ms": {
+              "GET": {
+                "mean": 2.257,
+                "max": 2.439
+              },
+              "PUT": {
+                "mean": 2864.512,
+                "max": 3082.353
+              }
+            }
+          },
+          "drive": {
+            "requests": 14,
+            "methods": {
+              "GET list": 6,
+              "PATCH file": 5,
+              "POST upload": 3
+            },
+            "statuses": {
+              "200": 14
+            },
+            "request_seconds": 8.564311,
+            "latency_ms": {
+              "GET list": {
+                "mean": 264.894,
+                "max": 288.735
+              },
+              "PATCH file": {
+                "mean": 517.182,
+                "max": 542.677
+              },
+              "POST upload": {
+                "mean": 1463.012,
+                "max": 1498.658
+              }
+            }
+          }
+        },
+        {
+          "name": "mkdir_nested",
+          "wall_seconds": 15.269075,
+          "s3": {
+            "requests": 12,
+            "methods": {
+              "GET": 7,
+              "PUT": 5
+            },
+            "statuses": {
+              "200": 5,
+              "304": 7
+            },
+            "request_seconds": 15.171457,
+            "latency_ms": {
+              "GET": {
+                "mean": 2.231,
+                "max": 2.363
+              },
+              "PUT": {
+                "mean": 3031.168,
+                "max": 3551.977
+              }
+            }
+          },
+          "drive": {
+            "requests": 24,
+            "methods": {
+              "GET list": 10,
+              "PATCH file": 9,
+              "POST upload": 5
+            },
+            "statuses": {
+              "200": 24
+            },
+            "request_seconds": 15.104959,
+            "latency_ms": {
+              "GET list": {
+                "mean": 272.542,
+                "max": 295.835
+              },
+              "PATCH file": {
+                "mean": 577.105,
+                "max": 1114.393
+              },
+              "POST upload": {
+                "mean": 1437.119,
+                "max": 1506.338
+              }
+            }
+          }
+        },
+        {
+          "name": "seed",
+          "wall_seconds": 36.609365,
+          "s3": {
+            "requests": 52,
+            "methods": {
+              "GET": 40,
+              "PUT": 12
+            },
+            "statuses": {
+              "200": 12,
+              "304": 40
+            },
+            "request_seconds": 36.173326,
+            "latency_ms": {
+              "GET": {
+                "mean": 2.374,
+                "max": 3.744
+              },
+              "PUT": {
+                "mean": 3006.531,
+                "max": 4394.781
+              }
+            }
+          },
+          "drive": {
+            "requests": 59,
+            "methods": {
+              "GET list": 27,
+              "PATCH file": 20,
+              "POST upload": 12
+            },
+            "statuses": {
+              "200": 59
+            },
+            "request_seconds": 35.948261,
+            "latency_ms": {
+              "GET list": {
+                "mean": 271.196,
+                "max": 315.428
+              },
+              "PATCH file": {
+                "mean": 559.341,
+                "max": 1200.137
+              },
+              "POST upload": {
+                "mean": 1453.262,
+                "max": 1538.193
+              }
+            }
+          }
+        },
+        {
+          "name": "mount_cold",
+          "wall_seconds": 6.374177,
+          "s3": {
+            "requests": 4,
+            "methods": {
+              "GET": 4
+            },
+            "statuses": {
+              "200": 3,
+              "304": 1
+            },
+            "request_seconds": 2.934022,
+            "latency_ms": {
+              "GET": {
+                "mean": 733.505,
+                "max": 1121.36
+              }
+            }
+          },
+          "drive": {
+            "requests": 4,
+            "methods": {
+              "GET download": 3,
+              "GET list": 1
+            },
+            "statuses": {
+              "200": 1,
+              "206": 3
+            },
+            "request_seconds": 2.918042,
+            "latency_ms": {
+              "GET download": {
+                "mean": 880.124,
+                "max": 937.721
+              },
+              "GET list": {
+                "mean": 277.67,
+                "max": 277.67
+              }
+            }
+          }
+        },
+        {
+          "name": "list_stat_cold",
+          "wall_seconds": 6.109323,
+          "s3": {
+            "requests": 25,
+            "methods": {
+              "GET": 25
+            },
+            "statuses": {
+              "200": 6,
+              "304": 19
+            },
+            "request_seconds": 5.912649,
+            "latency_ms": {
+              "GET": {
+                "mean": 236.506,
+                "max": 1031.825
+              }
+            }
+          },
+          "drive": {
+            "requests": 6,
+            "methods": {
+              "GET download": 6
+            },
+            "statuses": {
+              "206": 6
+            },
+            "request_seconds": 5.846596,
+            "latency_ms": {
+              "GET download": {
+                "mean": 974.433,
+                "max": 1028.158
+              }
+            }
+          }
+        },
+        {
+          "name": "list_stat_repeat",
+          "wall_seconds": 0.149791,
+          "s3": {
+            "requests": 15,
+            "methods": {
+              "GET": 15
+            },
+            "statuses": {
+              "304": 15
+            },
+            "request_seconds": 0.034949,
+            "latency_ms": {
+              "GET": {
+                "mean": 2.33,
+                "max": 2.977
+              }
+            }
+          },
+          "drive": {
+            "requests": 0,
+            "methods": {},
+            "statuses": {},
+            "request_seconds": 0,
+            "latency_ms": {}
+          }
+        }
+      ]
+    }
+  ],
+  "two_client_consistency": {
+    "clients": 2,
+    "creation_refresh": true,
+    "content_refresh": true,
+    "same_name_one_winner": true,
+    "disjoint_mkdir": true,
+    "nlink": true,
+    "deletion_refresh": true,
+    "file_rename_refresh": true
+  }
+}

@@ -1,0 +1,774 @@
+use super::namespace::*;
+use super::{
+    BoxFuture, ObjectStore,
+    s3::{ConnectionError, ListedObject, ObjectPage, PutResult, StoredObject},
+};
+use crate::crypto::{SecretKey, encryption};
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+};
+type Result<T> = std::result::Result<T, ConnectionError>;
+#[derive(Default)]
+struct Memory {
+    objects: Mutex<BTreeMap<String, StoredObject>>,
+    serial: AtomicU64,
+    gets: AtomicU64,
+    lists: AtomicU64,
+    virtual_objects: AtomicU64,
+    virtual_hidden: AtomicBool,
+    virtual_deletes: AtomicU64,
+    root_replacement: Mutex<Option<Vec<u8>>>,
+    reject_root: AtomicBool,
+    lose_root: AtomicBool,
+    root_gate: Mutex<Option<(Arc<tokio::sync::Barrier>, usize)>>,
+}
+impl ObjectStore for Memory {
+    fn get<'a>(
+        &'a self,
+        key: &'a str,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Option<StoredObject>>> {
+        Box::pin(async move {
+            self.gets.fetch_add(1, Ordering::SeqCst);
+            let value = self.objects.lock().unwrap().get(key).cloned();
+            if value.as_ref().is_some_and(|v| v.bytes.len() > limit) {
+                return Err("read limit".into());
+            }
+            Ok(value)
+        })
+    }
+    fn put<'a>(
+        &'a self,
+        key: &'a str,
+        bytes: Vec<u8>,
+        expected: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<PutResult>> {
+        Box::pin(async move {
+            let root = key.ends_with("namespace/root");
+            let gate = if root {
+                let mut gate = self.root_gate.lock().unwrap();
+                gate.as_mut().and_then(|(barrier, left)| {
+                    if *left == 0 {
+                        None
+                    } else {
+                        *left -= 1;
+                        Some(barrier.clone())
+                    }
+                })
+            } else {
+                None
+            };
+            if let Some(gate) = gate {
+                gate.wait().await;
+            }
+            if root && self.reject_root.swap(false, Ordering::SeqCst) {
+                return Err("injected root failure".into());
+            }
+            let mut objects = self.objects.lock().unwrap();
+            if objects.get(key).map(|v| v.etag.as_str()) != expected {
+                return Ok(PutResult::Conflict);
+            }
+            let etag = format!("\"{}\"", self.serial.fetch_add(1, Ordering::SeqCst));
+            if root && let Some(replacement) = self.root_replacement.lock().unwrap().take() {
+                objects.insert(
+                    key.into(),
+                    StoredObject {
+                        bytes: replacement,
+                        etag,
+                    },
+                );
+                return Ok(PutResult::Conflict);
+            }
+            objects.insert(
+                key.into(),
+                StoredObject {
+                    bytes,
+                    etag: etag.clone(),
+                },
+            );
+            if root && self.lose_root.swap(false, Ordering::SeqCst) {
+                return Err("injected lost response".into());
+            }
+            Ok(PutResult::Applied(etag))
+        })
+    }
+    fn get_data_range<'a>(
+        &'a self,
+        _: &'a str,
+        _: u64,
+        _: usize,
+    ) -> BoxFuture<'a, Result<Option<StoredObject>>> {
+        Box::pin(async { Err("unused".into()) })
+    }
+    fn head_etag<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<String>> {
+        Box::pin(async move {
+            self.objects
+                .lock()
+                .unwrap()
+                .get(key)
+                .map(|o| o.etag.clone())
+                .ok_or_else(|| "missing".into())
+        })
+    }
+    fn delete<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            self.objects.lock().unwrap().remove(key);
+            Ok(())
+        })
+    }
+    fn delete_checked<'a>(&'a self, key: &'a str, etag: &'a str) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            if self.virtual_hidden.load(Ordering::SeqCst)
+                && key.starts_with("unit/namespace/old")
+                && etag == "tag"
+            {
+                self.virtual_deletes.fetch_add(1, Ordering::SeqCst);
+                // Offset pagination would now shorten subsequent pages.
+                self.virtual_objects.fetch_sub(1, Ordering::SeqCst);
+                return Ok(());
+            }
+            let mut objects = self.objects.lock().unwrap();
+            if objects.get(key).is_some_and(|o| o.etag != etag) {
+                return Err("delete conflict".into());
+            }
+            objects.remove(key);
+            Ok(())
+        })
+    }
+    fn list_page<'a>(
+        &'a self,
+        prefix: &'a str,
+        continuation: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<ObjectPage>> {
+        Box::pin(async move {
+            self.lists.fetch_add(1, Ordering::SeqCst);
+            let count = self.virtual_objects.load(Ordering::SeqCst) as usize;
+            if count != 0 {
+                let start = continuation.map_or(0, |s| s.parse::<usize>().unwrap());
+                let end = (start + 1000).min(count);
+                let folder = if self.virtual_hidden.load(Ordering::SeqCst) {
+                    "namespace/old"
+                } else {
+                    "packs/old"
+                };
+                return Ok(ObjectPage {
+                    objects: (start..end)
+                        .map(|i| ListedObject {
+                            key: format!("unit/{folder}{i}"),
+                            etag: "tag".into(),
+                            size: 1,
+                        })
+                        .collect(),
+                    next: (end < count).then(|| end.to_string()),
+                });
+            }
+            Ok(ObjectPage {
+                objects: self
+                    .objects
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|(k, _)| k.starts_with(prefix))
+                    .map(|(k, v)| ListedObject {
+                        key: k.clone(),
+                        etag: v.etag.clone(),
+                        size: v.bytes.len() as u64,
+                    })
+                    .collect(),
+                next: None,
+            })
+        })
+    }
+}
+async fn setup() -> (Arc<Memory>, NamespaceStore) {
+    let m = Arc::new(Memory::default());
+    let n = NamespaceStore::new(
+        m.clone(),
+        "unit/".into(),
+        [1; 16],
+        SecretKey::from_bytes([2; 32]),
+        encryption::algorithm(1).unwrap(),
+    );
+    n.initialize().await.unwrap();
+    (m, n)
+}
+async fn bytes(store: &dyn ObjectStore, key: &str) -> Option<Vec<u8>> {
+    store.get(key, 1024).await.unwrap().map(|o| o.bytes)
+}
+#[tokio::test]
+async fn multiple_objects_publish_together_and_old_snapshots_remain_coherent() {
+    let (_, n) = setup().await;
+    let old = n.begin().await.unwrap();
+    let t = n.begin().await.unwrap();
+    t.put("unit/parent", vec![1], None).await.unwrap();
+    t.put("unit/child", vec![2], None).await.unwrap();
+    assert!(bytes(&n, "unit/parent").await.is_none());
+    assert!(bytes(&n, "unit/child").await.is_none());
+    assert!(n.commit(&t).await.unwrap());
+    assert_eq!(bytes(&n, "unit/parent").await, Some(vec![1]));
+    assert_eq!(bytes(&n, "unit/child").await, Some(vec![2]));
+    assert!(bytes(old.as_ref(), "unit/parent").await.is_none());
+    assert!(bytes(old.as_ref(), "unit/child").await.is_none());
+    assert_eq!(n.metrics().commits, 1);
+}
+#[tokio::test]
+async fn failed_root_publish_leaves_no_partial_metadata_and_offline_sweep_reclaims_preparations() {
+    let (m, n) = setup().await;
+    let t = n.begin().await.unwrap();
+    t.put("unit/parent", vec![1], None).await.unwrap();
+    t.put("unit/child", vec![2], None).await.unwrap();
+    m.reject_root.store(true, Ordering::SeqCst);
+    assert!(n.commit(&t).await.is_err());
+    assert!(bytes(&n, "unit/parent").await.is_none());
+    assert!(bytes(&n, "unit/child").await.is_none());
+    assert!(n.sweep_versions(&[], None, 100_000).await.unwrap() >= 3);
+    assert_eq!(m.objects.lock().unwrap().len(), 1);
+}
+#[tokio::test]
+async fn lost_root_response_resolves_via_authenticated_commit_receipt() {
+    let (m, n) = setup().await;
+    let t = n.begin().await.unwrap();
+    t.put("unit/a", vec![1], None).await.unwrap();
+    m.lose_root.store(true, Ordering::SeqCst);
+    assert!(n.commit(&t).await.unwrap());
+    assert_eq!(bytes(&n, "unit/a").await, Some(vec![1]));
+}
+#[tokio::test]
+async fn unrelated_root_winner_rebases_but_negative_reads_and_aba_invalidate_transaction() {
+    let (_, n) = setup().await;
+    let a = n.begin().await.unwrap();
+    let b = n.begin().await.unwrap();
+    a.put("unit/a", vec![1], None).await.unwrap();
+    b.put("unit/b", vec![2], None).await.unwrap();
+    assert!(n.commit(&a).await.unwrap());
+    assert!(n.commit(&b).await.unwrap());
+    assert_eq!(n.metrics().rebases, 1);
+    let negative = n.begin().await.unwrap();
+    assert!(bytes(negative.as_ref(), "unit/missing").await.is_none());
+    negative.put("unit/c", vec![3], None).await.unwrap();
+    n.put("unit/missing", vec![4], None).await.unwrap();
+    assert!(!n.commit(&negative).await.unwrap());
+    assert!(bytes(&n, "unit/c").await.is_none());
+    let stale = n.begin().await.unwrap();
+    let first = stale.get("unit/a", 1024).await.unwrap().unwrap();
+    stale.put("unit/c", vec![3], None).await.unwrap();
+    n.put("unit/a", vec![1], Some(&first.etag)).await.unwrap();
+    assert!(!n.commit(&stale).await.unwrap());
+}
+#[tokio::test]
+async fn radix_splits_path_copies_and_deletes_preserve_all_other_values() {
+    let (_, n) = setup().await;
+    let t = n.begin().await.unwrap();
+    for i in 0..180 {
+        t.put(&format!("unit/k{i:04}"), vec![(i % 256) as u8], None)
+            .await
+            .unwrap();
+    }
+    assert!(n.commit(&t).await.unwrap());
+    let old = n.begin().await.unwrap();
+    let t = n.begin().await.unwrap();
+    for i in 0..90 {
+        t.delete(&format!("unit/k{i:04}")).await.unwrap();
+    }
+    assert!(n.commit(&t).await.unwrap());
+    for i in 0..180 {
+        let k = format!("unit/k{i:04}");
+        assert_eq!(
+            bytes(&n, &k).await,
+            if i < 90 {
+                None
+            } else {
+                Some(vec![(i % 256) as u8])
+            }
+        );
+        assert!(bytes(old.as_ref(), &k).await.is_some());
+    }
+    assert!(n.sweep_versions(&[], None, 100_000).await.unwrap() > 90);
+    for i in 90..180 {
+        assert!(bytes(&n, &format!("unit/k{i:04}")).await.is_some());
+    }
+}
+#[tokio::test]
+async fn root_and_page_encryption_bind_filesystem_key_and_physical_name() {
+    let (m, n) = setup().await;
+    n.put("unit/a", vec![1], None).await.unwrap();
+    let wrong = NamespaceStore::new(
+        m.clone(),
+        "unit/".into(),
+        [9; 16],
+        SecretKey::from_bytes([2; 32]),
+        encryption::algorithm(1).unwrap(),
+    );
+    assert!(wrong.begin().await.is_err());
+    {
+        let mut objects = m.objects.lock().unwrap();
+        let root = objects.get_mut("unit/namespace/root").unwrap();
+        let last = root.bytes.len() - 1;
+        root.bytes[last] ^= 1;
+    }
+    assert!(n.begin().await.is_err());
+}
+
+#[tokio::test]
+async fn preflight_rebases_disjoint_work_before_uploading_pages() {
+    let (m, n) = setup().await;
+    let seed = n.begin().await.unwrap();
+    for i in 0..160 {
+        seed.put(&format!("unit/k{i:04}"), vec![0], None)
+            .await
+            .unwrap();
+    }
+    assert!(n.commit(&seed).await.unwrap());
+    let first = "k0000";
+    let second = (1..160)
+        .map(|i| format!("k{i:04}"))
+        .find(|key| {
+            crate::format::namespace::slot(&crate::format::namespace::hash(key), 0)
+                != crate::format::namespace::slot(&crate::format::namespace::hash(first), 0)
+        })
+        .unwrap();
+    let a = n.begin().await.unwrap();
+    let b = n.begin().await.unwrap();
+    let ka = format!("unit/{first}");
+    let kb = format!("unit/{second}");
+    let ea = a.head_etag(&ka).await.unwrap();
+    let eb = b.head_etag(&kb).await.unwrap();
+    a.put(&ka, vec![1], Some(&ea)).await.unwrap();
+    b.put(&kb, vec![2], Some(&eb)).await.unwrap();
+    assert!(n.commit(&a).await.unwrap());
+    let pages = || {
+        m.objects
+            .lock()
+            .unwrap()
+            .keys()
+            .filter(|k| k.contains("/namespace/pages/"))
+            .count()
+    };
+    let before = pages();
+    assert!(n.commit(&b).await.unwrap());
+    // Preflight skips the obsolete root: only the private leaf + current root page.
+    assert_eq!(pages() - before, 2);
+    assert_eq!(bytes(&n, &ka).await, Some(vec![1]));
+    assert_eq!(bytes(&n, &kb).await, Some(vec![2]));
+    assert_eq!(n.metrics().rebases, 1);
+
+    // Force both clients past preflight and preparation before either root PUT.
+    // A real CAS loser must reuse its revision and unchanged private leaf.
+    let a = n.begin().await.unwrap();
+    let b = n.begin().await.unwrap();
+    let ea = a.head_etag(&ka).await.unwrap();
+    let eb = b.head_etag(&kb).await.unwrap();
+    a.put(&ka, vec![3], Some(&ea)).await.unwrap();
+    b.put(&kb, vec![4], Some(&eb)).await.unwrap();
+    *m.root_gate.lock().unwrap() = Some((Arc::new(tokio::sync::Barrier::new(2)), 2));
+    let before = pages();
+    let revisions = || {
+        m.objects
+            .lock()
+            .unwrap()
+            .keys()
+            .filter(|k| k.contains("/namespace/objects/"))
+            .count()
+    };
+    let before_revisions = revisions();
+    let (ra, rb) = tokio::join!(n.commit(&a), n.commit(&b));
+    assert!(ra.unwrap() && rb.unwrap());
+    assert_eq!(
+        pages() - before,
+        5,
+        "two leaf/root pairs plus one rebased root"
+    );
+    assert_eq!(
+        revisions() - before_revisions,
+        2,
+        "no revision reupload after CAS failure"
+    );
+    assert_eq!(n.metrics().cas_conflicts, 1);
+    assert_eq!(bytes(&n, &ka).await, Some(vec![3]));
+    assert_eq!(bytes(&n, &kb).await, Some(vec![4]));
+}
+
+#[tokio::test]
+async fn immutable_cache_reuses_ciphertext_but_refreshes_root_and_honors_limits() {
+    let (m, n) = setup().await;
+    n.put("unit/a", vec![1, 2], None).await.unwrap();
+    let reader = n.with_empty_caches();
+    assert_eq!(bytes(&reader, "unit/a").await, Some(vec![1, 2]));
+    let before = m.gets.load(Ordering::SeqCst);
+    assert_eq!(bytes(&reader, "unit/a").await, Some(vec![1, 2]));
+    assert_eq!(m.gets.load(Ordering::SeqCst) - before, 1, "only root GET");
+    assert!(reader.get("unit/a", 1).await.is_err());
+    let pinned = reader.begin().await.unwrap();
+    let etag = n.head_etag("unit/a").await.unwrap();
+    n.put("unit/a", vec![3], Some(&etag)).await.unwrap();
+    assert_eq!(bytes(&reader, "unit/a").await, Some(vec![3]));
+    assert_eq!(bytes(pinned.as_ref(), "unit/a").await, Some(vec![1, 2]));
+}
+
+#[tokio::test]
+async fn obsolete_read_set_does_not_upload_any_preparations() {
+    let (m, n) = setup().await;
+    n.put("unit/parent", vec![0], None).await.unwrap();
+    let stale = n.begin().await.unwrap();
+    let parent = stale.get("unit/parent", 1024).await.unwrap().unwrap();
+    stale
+        .put("unit/parent", vec![1], Some(&parent.etag))
+        .await
+        .unwrap();
+    stale.put("unit/child", vec![2], None).await.unwrap();
+    n.put("unit/parent", vec![3], Some(&parent.etag))
+        .await
+        .unwrap();
+    let before = m.serial.load(Ordering::SeqCst);
+    assert!(!n.commit(&stale).await.unwrap());
+    assert_eq!(m.serial.load(Ordering::SeqCst), before);
+    assert!(bytes(&n, "unit/child").await.is_none());
+}
+
+#[tokio::test]
+async fn long_preparation_does_not_spend_receipt_history_before_the_first_put() {
+    let (m, n) = setup().await;
+    let long = n.begin().await.unwrap();
+    long.put("unit/long", vec![1], None).await.unwrap();
+    for i in 0..300 {
+        n.put(&format!("unit/unrelated-{i}"), vec![0], None)
+            .await
+            .unwrap();
+    }
+    let winner = n.begin().await.unwrap();
+    winner.put("unit/winner", vec![2], None).await.unwrap();
+    *m.root_gate.lock().unwrap() = Some((Arc::new(tokio::sync::Barrier::new(2)), 2));
+    let (a, b) = tokio::join!(n.commit(&long), n.commit(&winner));
+    assert!(a.unwrap() && b.unwrap());
+    assert_eq!(n.metrics().cas_conflicts, 1);
+    assert_eq!(bytes(&n, "unit/long").await, Some(vec![1]));
+    assert_eq!(bytes(&n, "unit/winner").await, Some(vec![2]));
+}
+
+#[tokio::test]
+async fn an_unresolved_put_still_fails_closed_after_its_receipt_window_expires() {
+    let (m, n) = setup().await;
+    let t = n.begin().await.unwrap();
+    t.put("unit/a", vec![1], None).await.unwrap();
+    // Observations match either 257 competing commits, or an applied request
+    // followed by 256 commits that removed its receipt. Automatic replay is unsafe.
+    let root = crate::format::namespace::Root {
+        generation: 257,
+        tree: None,
+        recent: (1u128..=256).map(u128::to_le_bytes).collect(),
+    };
+    let bytes = crate::format::namespace::seal(
+        &SecretKey::from_bytes([2; 32]),
+        &[1; 16],
+        "unit/namespace/root",
+        &encryption::algorithm(1).unwrap(),
+        &root.encode().unwrap(),
+        true,
+    )
+    .unwrap();
+    *m.root_replacement.lock().unwrap() = Some(bytes);
+    let error = n.commit(&t).await.unwrap_err();
+    assert!(error.to_string().contains("exceeds retained history"));
+    assert_eq!(n.metrics().cas_conflicts, 1);
+    assert_eq!(n.metrics().commits, 0);
+}
+
+#[tokio::test]
+async fn cancelled_temporary_keys_free_write_slots_but_retain_negative_reads() {
+    let (_, n) = setup().await;
+    let t = n.begin().await.unwrap();
+    for i in 0..1500 {
+        let key = format!("unit/temp-{i}");
+        t.put(&key, vec![1], None).await.unwrap();
+        t.delete(&key).await.unwrap();
+    }
+    t.put("unit/result", vec![2], None).await.unwrap();
+    n.put("unit/temp-0", vec![3], None).await.unwrap();
+    assert!(!n.commit(&t).await.unwrap());
+    assert!(bytes(&n, "unit/result").await.is_none());
+    let empty = n.begin().await.unwrap();
+    empty.delete("unit/absent").await.unwrap();
+    let before = n.metrics().commits;
+    assert!(n.commit(&empty).await.unwrap());
+    assert_eq!(
+        n.metrics().commits,
+        before,
+        "a pure no-op does not publish a new root"
+    );
+}
+
+#[tokio::test]
+async fn virtual_inventory_enforces_the_caller_budget_before_reading_all_backend_pages() {
+    let (m, n) = setup().await;
+    m.virtual_objects.store(10_000, Ordering::SeqCst);
+    let t = n.begin().await.unwrap();
+    assert!(t.list_page_limited("unit/", None, 3).await.is_err());
+    assert_eq!(m.lists.load(Ordering::SeqCst), 1);
+    assert!(n.list_page_limited("unit/", None, 3).await.is_err());
+    assert_eq!(m.lists.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn retired_physical_revisions_do_not_consume_the_logical_inventory_budget() {
+    let (m, n) = setup().await;
+    m.virtual_objects.store(101_000, Ordering::SeqCst);
+    m.virtual_hidden.store(true, Ordering::SeqCst);
+    let t = n.begin().await.unwrap();
+    assert!(
+        t.list_page_limited("unit/", None, 3)
+            .await
+            .unwrap()
+            .objects
+            .is_empty()
+    );
+    // This fixture is a flat-only provider. Native S3 prunes the subtree outright.
+    assert_eq!(m.lists.load(Ordering::SeqCst), 101);
+}
+
+#[tokio::test]
+async fn staged_replacements_apply_deletions_before_checking_the_inventory_budget() {
+    let (_, n) = setup().await;
+    n.put("unit/z", vec![1], None).await.unwrap();
+    let t = n.begin().await.unwrap();
+    t.delete("unit/z").await.unwrap();
+    t.put("unit/a", vec![2], None).await.unwrap();
+    let page = t.list_page_limited("unit/", None, 1).await.unwrap();
+    assert_eq!(page.objects.len(), 1);
+    assert_eq!(page.objects[0].key, "unit/a");
+}
+
+#[tokio::test]
+async fn sweep_rejects_a_shared_page_before_listing_or_deleting_candidates() {
+    use crate::format::namespace as wire;
+    let (m, n) = setup().await;
+    let key = (0..100)
+        .map(|i| format!("key{i}"))
+        .find(|key| wire::slot(&wire::hash(key), 0) == 1)
+        .unwrap();
+    let leaf = wire::Page::Leaf(vec![wire::Entry {
+        key,
+        value: wire::Reference {
+            id: [9; 16],
+            len: 1,
+        },
+    }]);
+    let mut references = Vec::new();
+    for (id, page) in [([3; 16], leaf)] {
+        let plain = page.encode().unwrap();
+        let reference = wire::Reference {
+            id,
+            len: plain.len() as u32,
+        };
+        let name = format!(
+            "unit/namespace/pages/{}",
+            uuid::Uuid::from_bytes(id).simple()
+        );
+        let sealed = wire::seal(
+            &SecretKey::from_bytes([2; 32]),
+            &[1; 16],
+            &name,
+            &encryption::algorithm(1).unwrap(),
+            &plain,
+            false,
+        )
+        .unwrap();
+        m.put(&name, sealed, None).await.unwrap();
+        references.push(reference);
+    }
+    let branch = wire::Page::Branch(vec![
+        wire::Child {
+            slot: 0,
+            page: references[0].clone(),
+        },
+        wire::Child {
+            slot: 1,
+            page: references[0].clone(),
+        },
+    ]);
+    let plain = branch.encode().unwrap();
+    let reference = wire::Reference {
+        id: [4; 16],
+        len: plain.len() as u32,
+    };
+    let name = format!(
+        "unit/namespace/pages/{}",
+        uuid::Uuid::from_bytes(reference.id).simple()
+    );
+    let sealed = wire::seal(
+        &SecretKey::from_bytes([2; 32]),
+        &[1; 16],
+        &name,
+        &encryption::algorithm(1).unwrap(),
+        &plain,
+        false,
+    )
+    .unwrap();
+    m.put(&name, sealed, None).await.unwrap();
+    let root = wire::Root {
+        generation: 0,
+        tree: Some(reference),
+        recent: vec![],
+    };
+    let bytes = wire::seal(
+        &SecretKey::from_bytes([2; 32]),
+        &[1; 16],
+        "unit/namespace/root",
+        &encryption::algorithm(1).unwrap(),
+        &root.encode().unwrap(),
+        true,
+    )
+    .unwrap();
+    let etag = m.head_etag("unit/namespace/root").await.unwrap();
+    m.put("unit/namespace/root", bytes, Some(&etag))
+        .await
+        .unwrap();
+    let before = m.objects.lock().unwrap().len();
+    let error = n.sweep_versions(&[], None, 100_000).await.unwrap_err();
+    assert!(error.to_string().contains("repeated page"));
+    assert_eq!(m.lists.load(Ordering::SeqCst), 0);
+    assert_eq!(m.objects.lock().unwrap().len(), before);
+}
+
+#[tokio::test]
+async fn sweep_validates_shared_root_references_and_catalog_root_guard_before_deletion() {
+    let (memory, namespace) = setup().await;
+    namespace.put("unit/key", vec![1], None).await.unwrap();
+    let transaction = namespace.begin().await.unwrap();
+    let mut reference = transaction.capture_tree().unwrap();
+    reference.len += 1;
+    let before = memory.objects.lock().unwrap().len();
+    let error = namespace
+        .sweep_versions(&[reference], None, 100_000)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("reference mismatch"));
+    assert_eq!(memory.objects.lock().unwrap().len(), before);
+    let etag = transaction.root_etag().unwrap();
+    namespace
+        .put(
+            "unit/key",
+            vec![2],
+            Some(&namespace.head_etag("unit/key").await.unwrap()),
+        )
+        .await
+        .unwrap();
+    let before = memory.objects.lock().unwrap().len();
+    let error = namespace
+        .sweep_versions(&[], Some(&etag), 100_000)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("changed before offline sweep"));
+    assert_eq!(memory.objects.lock().unwrap().len(), before);
+}
+
+#[tokio::test]
+async fn sweep_spools_more_than_100k_retired_objects_before_deleting() {
+    let (memory, namespace) = setup().await;
+    namespace.put("unit/live", vec![7], None).await.unwrap();
+    memory.virtual_objects.store(101_005, Ordering::SeqCst);
+    memory.virtual_hidden.store(true, Ordering::SeqCst);
+    assert_eq!(
+        namespace.sweep_versions(&[], None, 100_000).await.unwrap(),
+        101_005
+    );
+    assert_eq!(memory.virtual_deletes.load(Ordering::SeqCst), 101_005);
+    assert_eq!(memory.virtual_objects.load(Ordering::SeqCst), 0);
+    assert_eq!(bytes(&namespace, "unit/live").await, Some(vec![7]));
+}
+
+#[tokio::test]
+async fn full_root_scan_reads_beyond_4096_keys_but_rejects_a_changed_root() {
+    let (_, namespace) = setup().await;
+    for batch in 0..10 {
+        let transaction = namespace.begin().await.unwrap();
+        for index in 0..500 {
+            transaction
+                .put(&format!("unit/key{}", batch * 500 + index), vec![1], None)
+                .await
+                .unwrap();
+        }
+        assert!(namespace.commit(&transaction).await.unwrap());
+    }
+    let transaction = namespace.begin().await.unwrap();
+    transaction.require_unchanged_root();
+    for index in 0..5000 {
+        assert!(
+            transaction
+                .get(&format!("unit/key{index}"), 1)
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+    transaction.put("unit/result", vec![2], None).await.unwrap();
+    namespace
+        .put("unit/concurrent", vec![3], None)
+        .await
+        .unwrap();
+    assert!(!namespace.commit(&transaction).await.unwrap());
+    assert_eq!(bytes(&namespace, "unit/result").await, None);
+    let readonly = namespace.begin().await.unwrap();
+    readonly.require_unchanged_root();
+    namespace
+        .put("unit/second-concurrent", vec![4], None)
+        .await
+        .unwrap();
+    assert!(
+        !namespace.commit(&readonly).await.unwrap(),
+        "even a read-only scan must reject a changed root"
+    );
+    let ordinary = namespace.begin().await.unwrap();
+    for index in 0..4096 {
+        ordinary.get(&format!("unit/key{index}"), 1).await.unwrap();
+    }
+    assert!(
+        ordinary.get("unit/key4096", 1).await.is_err(),
+        "ordinary transactions retain their read-set limit"
+    );
+    for index in 0..1024 {
+        ordinary.delete(&format!("unit/key{index}")).await.unwrap();
+    }
+    assert!(
+        ordinary
+            .delete("unit/key1024")
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("write-set limit")
+    );
+    let prune = namespace.begin().await.unwrap();
+    prune
+        .list_page_limited("unit/", None, 10_000)
+        .await
+        .unwrap();
+    for index in 0..5000 {
+        prune.delete(&format!("unit/key{index}")).await.unwrap();
+    }
+    assert!(namespace.commit(&prune).await.unwrap());
+    assert_eq!(bytes(&namespace, "unit/key4999").await, None);
+    assert_eq!(bytes(&namespace, "unit/concurrent").await, Some(vec![3]));
+    let small = namespace.begin().await.unwrap();
+    small
+        .list_page_limited("unit/no-match", None, 1)
+        .await
+        .unwrap();
+    small.delete("unit/concurrent").await.unwrap();
+    assert!(
+        small
+            .delete("unit/second-concurrent")
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("write-set limit"),
+        "inventory-guarded deletions must respect even a caller budget below 1024"
+    );
+    assert!(namespace.commit(&small).await.unwrap());
+    assert_eq!(
+        bytes(&namespace, "unit/second-concurrent").await,
+        Some(vec![4])
+    );
+}

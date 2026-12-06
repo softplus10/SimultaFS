@@ -3,7 +3,7 @@
 This document fixes the current write/fsync/append/error/close contract. The selected [concurrency and metadata policies](concurrency-and-metadata.md)
 extend this contract. Namespace transactions remain separate work; orphan/inode
 sweeping is provided by the [offline collector](garbage-collection.md).
-Inode v11 stores ownership, permissions and timestamps.
+Inode v12 stores ownership, permissions and timestamps.
 
 ## write
 

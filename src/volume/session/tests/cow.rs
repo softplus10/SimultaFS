@@ -275,7 +275,7 @@ async fn clone_rejects_existing_destinations_and_nonfiles_and_keeps_failed_clone
         })
         .await
         .unwrap();
-    assert!(report.deleted_objects > 0);
+    assert!(report.deleted_objects + report.namespace_versions_deleted > 0);
     assert!(v.lookup(v.root, "source").await.unwrap().is_some());
 }
 

@@ -10,6 +10,7 @@ pub enum Purpose {
     DataRecord,
     SnapshotCatalog,
     FileIndexNaming,
+    Namespace,
 }
 impl Purpose {
     fn label(&self) -> &'static [u8] {
@@ -20,6 +21,7 @@ impl Purpose {
             Self::DataChunk => b"SimultaFS/v1/data-chunk",
             Self::DataRecord => b"SimultaFS/v1/data-record",
             Self::SnapshotCatalog => b"SimultaFS/v1/snapshot-catalog",
+            Self::Namespace => b"SimultaFS/v1/namespace",
             Self::FileIndexNaming => b"SimultaFS/v1/file-index-name",
         }
     }

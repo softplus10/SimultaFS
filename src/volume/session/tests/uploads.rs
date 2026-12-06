@@ -89,12 +89,12 @@ async fn ambiguous_inode_put_with_failed_readback_reports_error_without_cleanup(
             .unwrap()
             .contains_key(&retired[0])
     );
-    // An error does not claim rollback. The server applied the inode, and its
-    // data remains readable; no operation journal or recovery is inferred.
+    // The ambiguous immutable revision upload did not publish the namespace root.
+    // Its old committed inode and data remain visible.
     let latest = volume.load(file.base.body.id).await.unwrap();
-    assert_ne!(latest.etag, baseline);
+    assert_eq!(latest.etag, baseline);
     let mut reader = volume.file(latest, &server.cache).unwrap();
-    assert_eq!(reader.read(0, 7).await.unwrap(), b"applied");
+    assert_eq!(reader.read(0, 7).await.unwrap(), vec![1; 7]);
 }
 
 #[tokio::test]

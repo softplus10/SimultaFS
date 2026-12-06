@@ -94,7 +94,7 @@ already opened file.
 
 ## Persisted metadata and permissions
 
-Inode format **v11** retains encrypted `Metadata` in the inode body:
+Inode format **v12** retains encrypted `Metadata` in the inode body:
 
 ```
 Metadata {
@@ -140,26 +140,12 @@ ACLs, xattrs, application file locks, fallocate, fixed-capacity statfs reporting
 rollback protection and online orphan/inode reclamation are unsupported. An
 [offline collector](garbage-collection.md) inspects and sweeps unreachable objects. Superseded
 committed data packs are reclaimed by exclusive volume-wide offline GC. Namespace operations are
-specified in [directory leases](directory-leases.md).
+specified in [atomic namespace transactions](atomic-namespace.md).
 
-## Compatibility and validation
+## Compatibility and namespace transactions
 
-Header v4, directory payload v1 and data chunks v2 are unchanged. Inode envelopes
-and bodies are v11 so older clients cannot silently ignore file-index state.
-The prototype rejects earlier inode versions; no automatic migration is provided.
-Recreate disposable older test volumes. Opening validates the root inode before
-mounting so unsupported versions fail early.
-
-Unit tests cover disjoint/overlap cases within one chunk, inline merge, append
-ordering, mixed append/overwrite merge, metadata ownership checks, attribute
-preservation and snapshot cache polling. Real MinIO tests and three mounted
-clients verify the same policies and metadata persistence. Local root-run mounted
-checks additionally switch numeric users/groups, validate DAC denial, owner/group
-reporting and supplementary-group chgrp without a cross-client identity lookup.
-
-## Namespace policy update
-
-Rename, rmdir, hard links and symlinks are connected to FUSE, using the rules in
-[directory leases](directory-leases.md). No operation ID or interrupted-operation
-recovery is used. Online orphan/inode reclamation remains deferred. Open snapshots do
-not protect chunks excluded by a successful inode CAS.
+Header v6 and inode v12 reject previous volumes. There is no compatibility path or
+automatic migration. Export with an old client and import into a new, separate volume.
+All metadata publication now uses [one namespace-root CAS](atomic-namespace.md).
+Rename, rmdir, create, link/unlink and private index-page changes commit together;
+file disjoint/overlap and ABA rules above still apply inside that transaction.

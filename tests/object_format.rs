@@ -12,7 +12,6 @@ fn body() -> InodeBody {
         kind: FILE,
         generation: 7,
         metadata: Default::default(),
-        lease: None,
         deleted: false,
         nlink: 1,
 
@@ -203,7 +202,7 @@ fn inode_aad_binds_filesystem_location_and_wrapped_key() {
 }
 
 #[test]
-fn v11_matches_independently_encoded_fixtures_and_rejects_old_versions() {
+fn v12_matches_independently_encoded_fixtures_and_rejects_old_versions() {
     fn hex(s: &str) -> Vec<u8> {
         s.split_whitespace()
             .map(|v| u8::from_str_radix(v, 16).unwrap())
@@ -211,11 +210,11 @@ fn v11_matches_independently_encoded_fixtures_and_rejects_old_versions() {
     }
     assert_eq!(
         body().encode().unwrap(),
-        hex(include_str!("fixtures/inode-inline-v11.hex"))
+        hex(include_str!("fixtures/inode-inline-v12.hex"))
     );
     assert_eq!(
         object().encode().unwrap(),
-        hex(include_str!("fixtures/inode-object-v11.hex"))
+        hex(include_str!("fixtures/inode-object-v12.hex"))
     );
     let b = InodeBody {
         content: InodeContent::Chunks(chunks()),
@@ -223,7 +222,7 @@ fn v11_matches_independently_encoded_fixtures_and_rejects_old_versions() {
     };
     assert_eq!(
         b.encode().unwrap(),
-        hex(include_str!("fixtures/inode-chunks-v11.hex"))
+        hex(include_str!("fixtures/inode-chunks-v12.hex"))
     );
     assert_eq!(
         InodeBody::decode(&hex(include_str!("fixtures/inode-chunks-v7.hex"))),
@@ -236,6 +235,14 @@ fn v11_matches_independently_encoded_fixtures_and_rejects_old_versions() {
     assert_eq!(
         InodeBody::decode(&hex(include_str!("fixtures/inode-chunks-v8.hex"))),
         Err(FormatError::UnsupportedVersion(8))
+    );
+    assert_eq!(
+        InodeBody::decode(&hex(include_str!("fixtures/inode-inline-v11.hex"))),
+        Err(FormatError::UnsupportedVersion(11))
+    );
+    assert_eq!(
+        InodeObject::decode(&hex(include_str!("fixtures/inode-object-v11.hex"))),
+        Err(FormatError::UnsupportedVersion(11))
     );
     for old in [
         include_str!("fixtures/inode-inline-v9.hex"),
@@ -336,24 +343,7 @@ fn metadata_and_pre_epoch_times_roundtrip_and_are_validated() {
 }
 
 #[test]
-fn lease_is_directory_only_and_previous_inode_schema_is_rejected() {
-    use simultafs::format::metadata::Timestamp;
-    let mut b = body();
-    b.lease = Some(DirectoryLease {
-        owner: [8; 16],
-        expires_at: Timestamp {
-            seconds: 123,
-            nanos: 0,
-        },
-    });
-    assert!(b.encode().is_err());
-    b.kind = DIRECTORY;
-    assert_eq!(InodeBody::decode(&b.encode().unwrap()).unwrap(), b);
-    b.lease.as_mut().unwrap().owner = [0; 16];
-    assert!(b.encode().is_err());
-    b.lease.as_mut().unwrap().owner = [1; 16];
-    b.lease.as_mut().unwrap().expires_at.nanos = 1_000_000_000;
-    assert!(InodeBody::decode(&unchecked(b"SMTFSINB", &b)).is_err());
+fn previous_inode_schema_is_rejected() {
     let old = include_str!("fixtures/inode-inline-v4.hex")
         .split_whitespace()
         .map(|v| u8::from_str_radix(v, 16).unwrap())

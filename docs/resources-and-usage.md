@@ -28,6 +28,37 @@ cache and application memory are outside it. OS/container memory limits remain
 separate. Password unlocking uses the separate bounded Argon2 policy before
 these runtime budgets apply. A maximum-sized chunk needs enough memory for its transient buffers.
 
+The shared S3 client also retains a bounded ciphertext metadata cache outside
+the managed plaintext working-memory budget: at most 128 objects, 8 MiB of
+payload, and 256 KiB per object, plus bounded entry/key overhead. Clones of the
+same connection share it. Each reuse sends a conditional GET with the cached
+ETag; only a server `304 Not Modified` permits reuse. Updates, deletions, access
+errors and caller read limits remain observable. Data-pack and range reads,
+and ambiguous-PUT exact-byte readback, bypass this cache. No cache entry has a
+freshness TTL or serves as an offline/error fallback.
+
+The [atomic namespace](atomic-namespace.md) adds a per-volume cache of at most
+128 immutable radix pages (64 KiB encoded each), plus bounded decoded-page overhead,
+and a ciphertext revision LRU of at most 128 entries / 8 MiB / 256 KiB per entry.
+These immutable caches avoid network reads only after an authenticated root has
+selected the revision. Root reads still contact S3; no TTL hides concurrent commits.
+Offline integrity scans start with separate cold namespace caches.
+Each ordinary metadata transaction bounds staging to 32 MiB / 1,024 keys,
+ordinary online read sets to 4,096 keys, and COW memoization to 4,096 entries.
+Offline full-root scans use a root ETag guard instead of storing individual reads. Commit preparation
+can temporarily copy the staged ciphertext. These protocol buffers are outside
+the managed file-working-memory budget; concurrent transactions multiply them.
+Offline inventories are bounded independently. Logical namespace inventory
+collection and sweep mark sets receive the caller object budget (default 100,000).
+Physical inventory prunes the namespace history with delimiter listing. Sweep
+candidates use an anonymous private disk spool, proportional to retired key/ETag
+bytes, with fixed-size I/O buffers and at most four deletion jobs; there is no fixed
+retired-object count ceiling. Set `TMPDIR` to a disk-backed writable directory
+when `/tmp` is tmpfs. Disk-spool failure aborts before namespace deletion, though
+preceding GC phases may have reclaimed other orphans. Copy-based
+subtree restores remain subject to transaction staging limits. Use an OS/container limit
+when a hard process-wide memory ceiling is required.
+
 Spool ranges are charged in 4 KiB units, merging overlaps. Logical sparse size is
 not charged as resident bytes. Reserve space before accepting new data; exhaustion
 returns ENOSPC when no queued work can free space, without discarding previously
@@ -110,3 +141,9 @@ Mounted validation passed 13 mmap scenarios, 1,050 append/fsync generations,
 1,199 directory entries with a 64-inode registry, directory seek and the 1 MiB
 spool limit. Offline GC removed 283 unreachable objects; the indexed file
 checksum and existing mapped/sparse contents were verified again after remount.
+
+Inventory-guarded offline transactions may stage logical deletions up to the caller
+inventory budget, so GC can also prune more than 1,024 unreachable inode/index keys
+in one root CAS. Ordinary writers and metadata-producing restore transactions keep
+the existing staging limits. Root ETag validation remains mandatory for the entire
+prune; prepared COW memoization stays bounded independently.

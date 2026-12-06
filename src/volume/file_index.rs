@@ -393,6 +393,18 @@ impl Volume {
         body: inode::InodeBody,
         expected: Option<&str>,
     ) -> Result<Loaded> {
+        self.transaction(|v| {
+            let body = body.clone();
+            async move { v.publish_file_expected_inner(l, body, expected).await }
+        })
+        .await
+    }
+    async fn publish_file_expected_inner(
+        &self,
+        l: &Loaded,
+        body: inode::InodeBody,
+        expected: Option<&str>,
+    ) -> Result<Loaded> {
         let count = super::pieces(&body).len();
         let range_count: usize = body.mutations.iter().map(|m| m.ranges.len()).sum();
         if l.index.is_none()

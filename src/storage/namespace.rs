@@ -1,0 +1,1468 @@
+//! Immutable ciphertext revisions and a single encrypted namespace CAS register.
+//! Only the root register publishes metadata; object/page uploads are preparatory.
+use super::{
+    BoxFuture, ObjectStore,
+    metadata_cache::MetadataCache,
+    s3::{ConnectionError, ListedObject, ObjectPage, PutResult, StoredObject},
+};
+use crate::{
+    crypto::{self, SecretKey},
+    format::{
+        header::Algorithm,
+        namespace::{self as wire, Child, Entry, Page, Reference, Root},
+    },
+};
+use sha2::Digest;
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+};
+
+const ATTEMPTS: usize = 64;
+const MAX_READS: usize = 4096;
+const MAX_WRITES: usize = 1024;
+const MAX_INVENTORY: usize = 100_000;
+const MAX_STAGED: usize = 32 * 1024 * 1024;
+type Result<T> = std::result::Result<T, ConnectionError>;
+type PageCache = VecDeque<(([u8; 16], u32, Vec<u8>), Page)>;
+type Prepared = BTreeMap<([u8; 16], u32, Vec<u8>, [u8; 32]), Option<Reference>>;
+type Changes = BTreeMap<String, Option<Reference>>;
+#[derive(Default)]
+struct Counters {
+    commits: AtomicU64,
+    cas_conflicts: AtomicU64,
+    read_conflicts: AtomicU64,
+    rebases: AtomicU64,
+}
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Metrics {
+    pub commits: u64,
+    pub cas_conflicts: u64,
+    pub read_conflicts: u64,
+    pub rebases: u64,
+}
+struct Inner {
+    base: Arc<dyn ObjectStore>,
+    prefix: String,
+    fs: [u8; 16],
+    key: SecretKey,
+    suite: Algorithm,
+    metrics: Counters,
+    pages: Mutex<PageCache>,
+    values: Mutex<MetadataCache>,
+}
+#[derive(Clone)]
+pub struct NamespaceStore {
+    inner: Arc<Inner>,
+}
+#[derive(Clone)]
+struct Snapshot {
+    root: Root,
+    etag: String,
+}
+struct Value {
+    object: StoredObject,
+    reference: Reference,
+}
+#[derive(Default)]
+struct Staging {
+    reads: BTreeMap<String, Option<Reference>>,
+    writes: BTreeMap<String, Option<Value>>,
+    bytes: usize,
+    full_scan: bool,
+    delete_budget: usize,
+    data_deletes: BTreeMap<String, Option<String>>,
+    closed: bool,
+}
+pub struct Transaction {
+    owner: NamespaceStore,
+    snapshot: Snapshot,
+    id: [u8; 16],
+    stage: Mutex<Staging>,
+}
+impl Transaction {
+    /// Jitter preparations after contention, without delaying a failed lookup.
+    pub(crate) async fn backoff(&self, cost: std::time::Duration) {
+        let window = (cost.as_millis() as u64).saturating_mul(2).clamp(20, 500);
+        let entropy = u64::from_le_bytes(self.id[..8].try_into().unwrap());
+        tokio::time::sleep(std::time::Duration::from_millis(3 + entropy % window)).await;
+    }
+}
+impl NamespaceStore {
+    pub fn new(
+        base: Arc<dyn ObjectStore>,
+        prefix: String,
+        fs: [u8; 16],
+        key: SecretKey,
+        suite: Algorithm,
+    ) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                base,
+                prefix,
+                fs,
+                key,
+                suite,
+                metrics: Counters::default(),
+                pages: Mutex::default(),
+                values: Mutex::default(),
+            }),
+        }
+    }
+    /// Start offline integrity scans with cold immutable caches.
+    pub fn with_empty_caches(&self) -> Self {
+        Self::new(
+            self.inner.base.clone(),
+            self.inner.prefix.clone(),
+            self.inner.fs,
+            SecretKey::from_bytes(self.inner.key.0),
+            self.inner.suite.clone(),
+        )
+    }
+    #[cfg(test)]
+    pub(crate) async fn physical_name(&self, key: &str) -> Result<String> {
+        let relative = self.relative(key)?;
+        let root = self.snapshot().await?;
+        let reference = self
+            .lookup(&root.root, relative)
+            .await?
+            .ok_or("logical metadata missing")?;
+        Ok(self.value_key(relative, &reference))
+    }
+    pub fn frozen(&self, tree: Reference) -> Arc<dyn ObjectStore> {
+        Arc::new(Frozen {
+            owner: self.clone(),
+            snapshot: Snapshot {
+                root: Root {
+                    generation: 0,
+                    tree: Some(tree),
+                    recent: vec![],
+                },
+                etag: String::new(),
+            },
+        })
+    }
+    pub fn metrics(&self) -> Metrics {
+        let m = &self.inner.metrics;
+        Metrics {
+            commits: m.commits.load(Ordering::Relaxed),
+            cas_conflicts: m.cas_conflicts.load(Ordering::Relaxed),
+            read_conflicts: m.read_conflicts.load(Ordering::Relaxed),
+            rebases: m.rebases.load(Ordering::Relaxed),
+        }
+    }
+    fn root_key(&self) -> String {
+        format!("{}namespace/root", self.inner.prefix)
+    }
+    fn page_key(&self, r: &Reference) -> String {
+        format!(
+            "{}namespace/pages/{}",
+            self.inner.prefix,
+            uuid::Uuid::from_bytes(r.id).simple()
+        )
+    }
+    fn value_key(&self, key: &str, r: &Reference) -> String {
+        format!(
+            "{}namespace/objects/{}.{}",
+            self.inner.prefix,
+            key,
+            uuid::Uuid::from_bytes(r.id).simple()
+        )
+    }
+    fn relative<'a>(&self, key: &'a str) -> Result<&'a str> {
+        let relative = key
+            .strip_prefix(&self.inner.prefix)
+            .ok_or("key outside namespace volume")?;
+        if relative.is_empty() || relative.len() > 1024 || relative.starts_with("namespace/") {
+            return Err("invalid logical metadata key".into());
+        }
+        Ok(relative)
+    }
+    fn direct(&self, key: &str) -> bool {
+        key == format!("{}header", self.inner.prefix)
+            || key.starts_with(&format!("{}packs/", self.inner.prefix))
+    }
+    pub async fn initialize(&self) -> Result<()> {
+        let root = Root {
+            generation: 0,
+            tree: None,
+            recent: vec![],
+        };
+        let bytes = wire::seal(
+            &self.inner.key,
+            &self.inner.fs,
+            &self.root_key(),
+            &self.inner.suite,
+            &root.encode()?,
+            true,
+        )?;
+        match self.inner.base.put(&self.root_key(), bytes, None).await? {
+            PutResult::Applied(_) => Ok(()),
+            PutResult::Conflict => Err("namespace already initialized".into()),
+        }
+    }
+    async fn snapshot(&self) -> Result<Snapshot> {
+        let name = self.root_key();
+        let object = self
+            .inner
+            .base
+            .get(&name, wire::MAX_PAGE + 256)
+            .await?
+            .ok_or("namespace root missing")?;
+        let plain = wire::open(&self.inner.key, &self.inner.fs, &name, &object.bytes, true)?;
+        Ok(Snapshot {
+            root: Root::decode(&plain)?,
+            etag: object.etag,
+        })
+    }
+    pub async fn begin(&self) -> Result<Arc<Transaction>> {
+        Ok(Arc::new(Transaction {
+            owner: self.clone(),
+            snapshot: self.snapshot().await?,
+            id: crypto::random_uuid()?,
+            stage: Mutex::default(),
+        }))
+    }
+    async fn page(&self, r: &Reference, path: &[u8]) -> Result<Page> {
+        let cache_key = (r.id, r.len, path.to_vec());
+        {
+            let mut cache = self.inner.pages.lock().unwrap();
+            if let Some(index) = cache.iter().position(|(key, _)| key == &cache_key) {
+                let entry = cache.remove(index).unwrap();
+                let page = entry.1.clone();
+                cache.push_back(entry);
+                return Ok(page);
+            }
+        }
+        let key = self.page_key(r);
+        let object = self
+            .inner
+            .base
+            .get_immutable(&key, wire::MAX_PAGE + 256)
+            .await?
+            .ok_or("namespace page missing")?;
+        let bytes = wire::open(&self.inner.key, &self.inner.fs, &key, &object.bytes, false)?;
+        if bytes.len() != r.len as usize {
+            return Err("namespace page length mismatch".into());
+        }
+        let page = Page::decode(&bytes, path)?;
+        let mut cache = self.inner.pages.lock().unwrap();
+        cache.retain(|(key, _)| key != &cache_key);
+        if cache.len() >= 128 {
+            cache.pop_front();
+        }
+        cache.push_back((cache_key, page.clone()));
+        Ok(page)
+    }
+    async fn save_page(&self, page: Page, path: &[u8]) -> Result<Reference> {
+        let plain = zeroize::Zeroizing::new(page.encode()?);
+        let reference = Reference {
+            id: crypto::random_uuid()?,
+            len: plain.len() as u32,
+        };
+        let key = self.page_key(&reference);
+        let bytes = wire::seal(
+            &self.inner.key,
+            &self.inner.fs,
+            &key,
+            &self.inner.suite,
+            &plain,
+            false,
+        )?;
+        match self.inner.base.put_immutable(&key, bytes).await? {
+            PutResult::Applied(_) => {
+                let mut cache = self.inner.pages.lock().unwrap();
+                if cache.len() >= 128 {
+                    cache.pop_front();
+                }
+                cache.push_back(((reference.id, reference.len, path.to_vec()), page));
+                Ok(reference)
+            }
+            PutResult::Conflict => Err("immutable namespace page collision".into()),
+        }
+    }
+    async fn lookup(&self, root: &Root, key: &str) -> Result<Option<Reference>> {
+        let mut next = root.tree.clone();
+        let mut path = Vec::new();
+        let hash = wire::hash(key);
+        while let Some(reference) = next {
+            match self.page(&reference, &path).await? {
+                Page::Leaf(entries) => {
+                    return Ok(entries.into_iter().find(|e| e.key == key).map(|e| e.value));
+                }
+                Page::Branch(children) => {
+                    let slot = wire::slot(&hash, path.len());
+                    next = children
+                        .into_iter()
+                        .find(|c| c.slot == slot)
+                        .map(|c| c.page);
+                    path.push(slot);
+                }
+            }
+        }
+        Ok(None)
+    }
+    /// Memoize immutable path copies within this commit. A disjoint winner may
+    /// change the root while leaving our leaf's base revision untouched.
+    fn apply<'a>(
+        &'a self,
+        current: Option<Reference>,
+        path: Vec<u8>,
+        changes: Changes,
+        prepared: &'a mut Prepared,
+    ) -> BoxFuture<'a, Result<Option<Reference>>> {
+        Box::pin(async move {
+            let mut digest = sha2::Sha256::new();
+            for (key, value) in &changes {
+                digest.update((key.len() as u64).to_le_bytes());
+                digest.update(key.as_bytes());
+                match value {
+                    Some(r) => {
+                        digest.update([1]);
+                        digest.update(r.id);
+                        digest.update(r.len.to_le_bytes());
+                    }
+                    None => digest.update([0]),
+                }
+            }
+            let (id, len) = current.as_ref().map_or(([0; 16], 0), |r| (r.id, r.len));
+            let cache_key = (id, len, path.clone(), digest.finalize().into());
+            if let Some(result) = prepared.get(&cache_key) {
+                return Ok(result.clone());
+            }
+            let result = self
+                .apply_uncached(current, path, changes, prepared)
+                .await?;
+            if prepared.len() >= 4096 {
+                prepared.clear();
+            }
+            prepared.insert(cache_key, result.clone());
+            Ok(result)
+        })
+    }
+    fn apply_uncached<'a>(
+        &'a self,
+        current: Option<Reference>,
+        path: Vec<u8>,
+        changes: Changes,
+        prepared: &'a mut Prepared,
+    ) -> BoxFuture<'a, Result<Option<Reference>>> {
+        Box::pin(async move {
+            let page = match &current {
+                Some(r) => self.page(r, &path).await?,
+                None => Page::Leaf(vec![]),
+            };
+            let children = match page {
+                Page::Leaf(entries) => {
+                    let mut entries: BTreeMap<_, _> =
+                        entries.into_iter().map(|e| (e.key, e.value)).collect();
+                    for (key, value) in changes {
+                        match value {
+                            Some(value) => {
+                                entries.insert(key, value);
+                            }
+                            None => {
+                                entries.remove(&key);
+                            }
+                        }
+                    }
+                    if entries.is_empty() {
+                        return Ok(None);
+                    }
+                    if entries.len() <= wire::LEAF_ENTRIES {
+                        return Ok(Some(
+                            self.save_page(
+                                Page::Leaf(
+                                    entries
+                                        .into_iter()
+                                        .map(|(key, value)| Entry { key, value })
+                                        .collect(),
+                                ),
+                                &path,
+                            )
+                            .await?,
+                        ));
+                    }
+                    if path.len() >= wire::MAX_DEPTH {
+                        return Err("namespace hash depth exhausted".into());
+                    }
+                    let mut groups: BTreeMap<u8, Changes> = BTreeMap::new();
+                    for (key, value) in entries {
+                        groups
+                            .entry(wire::slot(&wire::hash(&key), path.len()))
+                            .or_default()
+                            .insert(key, Some(value));
+                    }
+                    let mut children = Vec::new();
+                    for (slot, changes) in groups {
+                        let mut child_path = path.clone();
+                        child_path.push(slot);
+                        if let Some(page) = self.apply(None, child_path, changes, prepared).await? {
+                            children.push(Child { slot, page });
+                        }
+                    }
+                    children
+                }
+                Page::Branch(children) => {
+                    let mut children: BTreeMap<_, _> =
+                        children.into_iter().map(|c| (c.slot, c.page)).collect();
+                    let mut groups: BTreeMap<u8, Changes> = BTreeMap::new();
+                    for (key, value) in changes {
+                        groups
+                            .entry(wire::slot(&wire::hash(&key), path.len()))
+                            .or_default()
+                            .insert(key, value);
+                    }
+                    for (slot, changes) in groups {
+                        let mut child_path = path.clone();
+                        child_path.push(slot);
+                        if let Some(page) = self
+                            .apply(children.remove(&slot), child_path, changes, prepared)
+                            .await?
+                        {
+                            children.insert(slot, page);
+                        }
+                    }
+                    children
+                        .into_iter()
+                        .map(|(slot, page)| Child { slot, page })
+                        .collect()
+                }
+            };
+            if children.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(self.save_page(Page::Branch(children), &path).await?))
+            }
+        })
+    }
+    async fn object(&self, key: &str, r: &Reference, limit: usize) -> Result<Option<StoredObject>> {
+        if r.len as usize > limit {
+            return Err("S3 object exceeds read limit".into());
+        }
+        // The pinned, authenticated root selects an immutable revision. Unlike
+        // namespace/root, this ciphertext needs no conditional GET on reuse.
+        let name = self.value_key(key, r);
+        if let Some(object) = self.inner.values.lock().unwrap().get(&name, limit) {
+            if object.bytes.len() != r.len as usize {
+                return Err("namespace object length mismatch".into());
+            }
+            return Ok(Some((*object).clone()));
+        }
+        let object = self.inner.base.get_immutable(&name, limit).await?;
+        let Some(object) = object else {
+            return Ok(None);
+        };
+        if object.bytes.len() != r.len as usize {
+            return Err("namespace object length mismatch".into());
+        }
+        let etag = r.etag();
+        self.inner
+            .values
+            .lock()
+            .unwrap()
+            .insert(&name, &object.bytes, &etag);
+        Ok(Some(StoredObject {
+            bytes: object.bytes,
+            etag,
+        }))
+    }
+    async fn entries(
+        &self,
+        root: &Root,
+        prefix: &str,
+        limit: usize,
+    ) -> Result<BTreeMap<String, Reference>> {
+        let scan_limit = limit.max(MAX_INVENTORY);
+        let mut entries = BTreeMap::new();
+        let mut todo: Vec<_> = root.tree.clone().into_iter().map(|r| (r, vec![])).collect();
+        let mut visited = BTreeSet::new();
+        let mut scanned = 0usize;
+        while let Some((reference, path)) = todo.pop() {
+            if !visited.insert(reference.id) || visited.len() > scan_limit {
+                return Err("namespace inventory page limit or repeated page".into());
+            }
+            match self.page(&reference, &path).await? {
+                Page::Leaf(values) => {
+                    for entry in values {
+                        scanned += 1;
+                        if scanned > scan_limit {
+                            return Err("namespace inventory object scan limit exceeded".into());
+                        }
+                        if !format!("{}{}", self.inner.prefix, entry.key).starts_with(prefix) {
+                            continue;
+                        }
+                        if entries.len() >= limit {
+                            return Err("namespace inventory object limit exceeded".into());
+                        }
+                        entries.insert(entry.key, entry.value);
+                    }
+                }
+                Page::Branch(children) => {
+                    for c in children {
+                        let mut p = path.clone();
+                        p.push(c.slot);
+                        todo.push((c.page, p));
+                    }
+                }
+            }
+        }
+        Ok(entries)
+    }
+    /// Logical metadata of one immutable tree; reuse a separately listed pack inventory.
+    pub(crate) async fn tree_inventory(
+        &self,
+        tree: &Reference,
+        prefix: &str,
+        limit: usize,
+    ) -> Result<Vec<ListedObject>> {
+        let root = Root {
+            generation: 0,
+            tree: Some(tree.clone()),
+            recent: vec![],
+        };
+        Ok(self
+            .entries(&root, prefix, limit)
+            .await?
+            .into_iter()
+            .map(|(key, value)| ListedObject {
+                key: format!("{}{}", self.inner.prefix, key),
+                etag: value.etag(),
+                size: u64::from(value.len),
+            })
+            .collect())
+    }
+    async fn inventory(
+        &self,
+        snapshot: &Snapshot,
+        prefix: &str,
+        limit: usize,
+    ) -> Result<ObjectPage> {
+        let mut objects: Vec<_> = self
+            .entries(&snapshot.root, prefix, limit)
+            .await?
+            .into_iter()
+            .filter_map(|(key, value)| {
+                let name = format!("{}{}", self.inner.prefix, key);
+                name.starts_with(prefix).then(|| ListedObject {
+                    key: name,
+                    etag: value.etag(),
+                    size: u64::from(value.len),
+                })
+            })
+            .collect();
+        // Delimiter-aware providers never enumerate the retired namespace subtree.
+        // Keep foreign-object accounting by descending every other physical directory.
+        let excluded = format!("{}namespace/", self.inner.prefix);
+        let mut directories = vec![prefix.to_owned()];
+        let mut seen = BTreeSet::from([prefix.to_owned()]);
+        while let Some(directory) = directories.pop() {
+            if directory.starts_with(&excluded) {
+                continue;
+            }
+            let mut token = None;
+            loop {
+                let listing = self
+                    .inner
+                    .base
+                    .list_directory(&directory, token.as_deref())
+                    .await?;
+                for child in listing.prefixes {
+                    if child.starts_with(&excluded) {
+                        continue;
+                    }
+                    if !child.starts_with(&directory)
+                        || child == directory
+                        || seen.len() >= limit.max(MAX_INVENTORY)
+                        || !seen.insert(child.clone())
+                    {
+                        return Err(
+                            "namespace physical inventory directory limit or repeated prefix"
+                                .into(),
+                        );
+                    }
+                    directories.push(child);
+                }
+                for object in listing.page.objects {
+                    if object.key.starts_with(&excluded) {
+                        continue;
+                    }
+                    if !object.key.starts_with(&directory) {
+                        return Err("namespace physical inventory key outside prefix".into());
+                    }
+                    if objects.len() >= limit {
+                        return Err("namespace inventory object limit exceeded".into());
+                    }
+                    objects.push(object);
+                }
+                match listing.page.next {
+                    Some(next) if Some(&next) != token.as_ref() => token = Some(next),
+                    Some(_) => {
+                        return Err(
+                            "namespace physical inventory pagination did not advance".into()
+                        );
+                    }
+                    None => break,
+                }
+            }
+        }
+        objects.sort_by(|a, b| a.key.cmp(&b.key));
+        Ok(ObjectPage {
+            objects,
+            next: None,
+        })
+    }
+    async fn validate_reads(
+        &self,
+        snapshot: &Snapshot,
+        transaction: &Transaction,
+        reads: &BTreeMap<String, Option<Reference>>,
+        full_scan: bool,
+    ) -> Result<bool> {
+        let mut valid = !full_scan || snapshot.etag == transaction.snapshot.etag;
+        if valid && !full_scan {
+            for (key, expected) in reads {
+                if self.lookup(&snapshot.root, key).await? != *expected {
+                    valid = false;
+                    break;
+                }
+            }
+        }
+        if !valid {
+            self.inner
+                .metrics
+                .read_conflicts
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(valid)
+    }
+    /// Publish staged metadata atomically. False means the read set changed and
+    /// the complete high-level operation must rerun against a fresh snapshot.
+    pub async fn commit(&self, transaction: &Transaction) -> Result<bool> {
+        if !Arc::ptr_eq(&self.inner, &transaction.owner.inner) {
+            return Err("transaction belongs to another namespace".into());
+        }
+        let (reads, writes, full_scan, data_deletes) = {
+            let mut s = transaction.stage.lock().unwrap();
+            if s.closed {
+                return Err("namespace transaction already closed".into());
+            }
+            s.closed = true;
+            (
+                s.reads.clone(),
+                s.writes
+                    .iter()
+                    .map(|(k, v)| {
+                        (
+                            k.clone(),
+                            v.as_ref()
+                                .map(|v| (v.reference.clone(), v.object.bytes.clone())),
+                        )
+                    })
+                    .collect::<BTreeMap<_, _>>(),
+                s.full_scan,
+                s.data_deletes.clone(),
+            )
+        };
+        if writes.is_empty() && data_deletes.is_empty() {
+            // Offline read-only scans also need a stable root through completion.
+            if full_scan {
+                return self
+                    .validate_reads(&self.snapshot().await?, transaction, &reads, true)
+                    .await;
+            }
+            return Ok(true);
+        }
+        // Reject already-obsolete preparations before uploading any revision.
+        // This is an optimistic preflight, not a lock: the final root CAS and
+        // post-conflict read validation remain the publication authority.
+        let mut snapshot = self.snapshot().await?;
+        if !self
+            .validate_reads(&snapshot, transaction, &reads, full_scan)
+            .await?
+        {
+            return Ok(false);
+        }
+        if snapshot.etag != transaction.snapshot.etag {
+            self.inner.metrics.rebases.fetch_add(1, Ordering::Relaxed);
+        }
+        let preparation_started = std::time::Instant::now();
+        let mut changes = Changes::new();
+        let mut uploads = tokio::task::JoinSet::new();
+        for (key, value) in writes {
+            match value {
+                Some((reference, bytes)) => {
+                    let name = self.value_key(&key, &reference);
+                    let owner = self.clone();
+                    let etag = reference.etag();
+                    uploads.spawn(async move {
+                        match owner.inner.base.put_immutable(&name, bytes.clone()).await? {
+                            PutResult::Applied(_) => {
+                                owner
+                                    .inner
+                                    .values
+                                    .lock()
+                                    .unwrap()
+                                    .insert(&name, &bytes, &etag);
+                                Ok::<(), ConnectionError>(())
+                            }
+                            PutResult::Conflict => {
+                                Err("immutable namespace value collision".into())
+                            }
+                        }
+                    });
+                    changes.insert(key, Some(reference));
+                    if uploads.len() >= 4 {
+                        uploads.join_next().await.unwrap()??;
+                    }
+                }
+                None => {
+                    changes.insert(key, None);
+                }
+            }
+        }
+        while let Some(result) = uploads.join_next().await {
+            result??;
+        }
+        let mut prepared = Prepared::new();
+        let mut attempted_generation = snapshot.root.generation;
+        for attempt in 0..ATTEMPTS {
+            if attempt > 0 {
+                snapshot = self.snapshot().await?;
+                if snapshot.root.recent.contains(&transaction.id) {
+                    self.inner.metrics.commits.fetch_add(1, Ordering::Relaxed);
+                    self.finish_deletes(&data_deletes).await?;
+                    return Ok(true);
+                }
+                if snapshot
+                    .root
+                    .generation
+                    .saturating_sub(attempted_generation)
+                    > snapshot.root.recent.len() as u64
+                {
+                    return Err("namespace commit outcome exceeds retained history; do not replay automatically".into());
+                }
+                if !self
+                    .validate_reads(&snapshot, transaction, &reads, full_scan)
+                    .await?
+                {
+                    return Ok(false);
+                }
+                // A single collision is common even with two clients. Only
+                // repeated contention justifies waiting; refresh after the wait
+                // so it cannot force a CAS against a root made stale meanwhile.
+                if attempt > 1 {
+                    transaction.backoff(preparation_started.elapsed()).await;
+                    snapshot = self.snapshot().await?;
+                    if !self
+                        .validate_reads(&snapshot, transaction, &reads, full_scan)
+                        .await?
+                    {
+                        return Ok(false);
+                    }
+                }
+                self.inner.metrics.rebases.fetch_add(1, Ordering::Relaxed);
+            }
+            let tree = self
+                .apply(
+                    snapshot.root.tree.clone(),
+                    Vec::new(),
+                    changes.clone(),
+                    &mut prepared,
+                )
+                .await?;
+            let mut recent = vec![transaction.id];
+            recent.extend(
+                snapshot
+                    .root
+                    .recent
+                    .iter()
+                    .copied()
+                    .take(wire::RECENT_COMMITS - 1),
+            );
+            let root = Root {
+                generation: snapshot
+                    .root
+                    .generation
+                    .checked_add(1)
+                    .ok_or("namespace generation overflow")?,
+                tree,
+                recent,
+            };
+            let bytes = wire::seal(
+                &self.inner.key,
+                &self.inner.fs,
+                &self.root_key(),
+                &self.inner.suite,
+                &root.encode()?,
+                true,
+            )?;
+            // An earlier attempt has now been ruled out by the retained receipt
+            // check. Only this CAS can introduce a new ambiguous outcome.
+            attempted_generation = snapshot.root.generation;
+            match self
+                .inner
+                .base
+                .put(&self.root_key(), bytes, Some(&snapshot.etag))
+                .await
+            {
+                Ok(PutResult::Applied(_)) => {
+                    self.inner.metrics.commits.fetch_add(1, Ordering::Relaxed);
+                    self.finish_deletes(&data_deletes).await?;
+                    return Ok(true);
+                }
+                Ok(PutResult::Conflict) => {
+                    self.inner
+                        .metrics
+                        .cas_conflicts
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                Err(error) => {
+                    if self
+                        .snapshot()
+                        .await
+                        .is_ok_and(|s| s.root.recent.contains(&transaction.id))
+                    {
+                        self.inner.metrics.commits.fetch_add(1, Ordering::Relaxed);
+                        self.finish_deletes(&data_deletes).await?;
+                        return Ok(true);
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        Err("namespace CAS retry budget exhausted".into())
+    }
+    async fn finish_deletes(&self, deletes: &BTreeMap<String, Option<String>>) -> Result<()> {
+        for (key, etag) in deletes {
+            match etag {
+                Some(etag) => self.inner.base.delete_checked(key, etag).await?,
+                None => self.inner.base.delete(key).await?,
+            }
+        }
+        Ok(())
+    }
+    async fn put_one(
+        &self,
+        key: &str,
+        bytes: Vec<u8>,
+        expected: Option<&str>,
+    ) -> Result<PutResult> {
+        if self.direct(key) {
+            return self.inner.base.put(key, bytes, expected).await;
+        }
+        let transaction = self.begin().await?;
+        let result = transaction.put(key, bytes, expected).await?;
+        if matches!(result, PutResult::Conflict) {
+            return Ok(result);
+        }
+        if self.commit(&transaction).await? {
+            Ok(result)
+        } else {
+            Ok(PutResult::Conflict)
+        }
+    }
+    pub async fn sweep_versions(
+        &self,
+        roots: &[Reference],
+        expected: Option<&str>,
+        mark_limit: usize,
+    ) -> Result<usize> {
+        if mark_limit == 0 {
+            return Err("namespace sweep mark budget must be positive".into());
+        }
+        let snapshot = self.snapshot().await?;
+        if expected.is_some_and(|etag| etag != snapshot.etag) {
+            return Err("namespace changed before offline sweep".into());
+        }
+        let mut marked = BTreeSet::from([self.root_key()]);
+        let mut trees: Vec<_> = snapshot.root.tree.clone().into_iter().collect();
+        trees.extend_from_slice(roots);
+        let mut visited = BTreeMap::new();
+        let mut marked_values = 0usize;
+        for tree in trees {
+            let mut local = BTreeSet::new();
+            let mut todo = vec![(tree, vec![])];
+            while let Some((r, path)) = todo.pop() {
+                if !local.insert(r.id) {
+                    return Err("namespace sweep repeated page".into());
+                }
+                if let Some((len, previous_path)) = visited.get(&r.id) {
+                    if *len != r.len || previous_path != &path {
+                        return Err("namespace sweep shared page reference mismatch".into());
+                    }
+                    continue;
+                }
+                if visited.len() >= mark_limit {
+                    return Err("namespace sweep page limit exceeded".into());
+                }
+                let page = self.page(&r, &path).await?;
+                visited.insert(r.id, (r.len, path.clone()));
+                marked.insert(self.page_key(&r));
+                match page {
+                    Page::Leaf(entries) => {
+                        for e in entries {
+                            let name = self.value_key(&e.key, &e.value);
+                            if marked.insert(name) {
+                                marked_values += 1;
+                            }
+                            if marked_values > mark_limit {
+                                return Err("namespace sweep object limit exceeded".into());
+                            }
+                        }
+                    }
+                    Page::Branch(children) => {
+                        for c in children {
+                            let mut p = path.clone();
+                            p.push(c.slot);
+                            todo.push((c.page, p));
+                        }
+                    }
+                }
+            }
+        }
+        // Finish the complete inventory on disk before deleting anything.
+        // Offset-based continuation tokens are invalidated by removals mid-scan.
+        let mut token = None;
+        let mut candidates = super::sweep_spool::SweepSpool::new()?;
+        loop {
+            let page = self
+                .inner
+                .base
+                .list_page(
+                    &format!("{}namespace/", self.inner.prefix),
+                    token.as_deref(),
+                )
+                .await?;
+            for object in page.objects {
+                if !marked.contains(&object.key) {
+                    candidates.push(&object)?;
+                }
+            }
+            match page.next {
+                Some(next) if Some(&next) != token.as_ref() => token = Some(next),
+                Some(_) => return Err("namespace sweep pagination did not advance".into()),
+                None => break,
+            }
+        }
+        let mut candidates = candidates.finish()?;
+        let mut deleted = 0;
+        let mut jobs = tokio::task::JoinSet::new();
+        while let Some((key, etag)) = candidates.next()? {
+            let owner = self.clone();
+            let guard = snapshot.etag.clone();
+            jobs.spawn(async move {
+                if owner.inner.base.head_etag(&owner.root_key()).await? != guard {
+                    return Err::<(), ConnectionError>(
+                        "namespace changed during offline sweep".into(),
+                    );
+                }
+                owner.inner.base.delete_checked(&key, &etag).await
+            });
+            if jobs.len() >= 4 {
+                jobs.join_next().await.unwrap()??;
+                deleted += 1;
+            }
+        }
+        while let Some(result) = jobs.join_next().await {
+            result??;
+            deleted += 1;
+        }
+        Ok(deleted)
+    }
+}
+impl Transaction {
+    async fn original(&self, key: &str) -> Result<Option<Reference>> {
+        let value = self.owner.lookup(&self.snapshot.root, key).await?;
+        let mut stage = self.stage.lock().unwrap();
+        if stage.full_scan {
+            return Ok(value);
+        }
+        if !stage.reads.contains_key(key) && stage.reads.len() >= MAX_READS {
+            return Err("namespace read-set limit exceeded".into());
+        }
+        stage
+            .reads
+            .entry(key.into())
+            .or_insert_with(|| value.clone());
+        Ok(value)
+    }
+    async fn current(&self, key: &str) -> Result<Option<Reference>> {
+        {
+            let s = self.stage.lock().unwrap();
+            if let Some(v) = s.writes.get(key) {
+                return Ok(v.as_ref().map(|v| v.reference.clone()));
+            }
+        }
+        self.original(key).await
+    }
+    async fn stage_put(
+        &self,
+        key: &str,
+        bytes: Vec<u8>,
+        expected: Option<&str>,
+    ) -> Result<PutResult> {
+        let key = self.owner.relative(key)?.to_owned();
+        let original = self.original(&key).await?;
+        let mut s = self.stage.lock().unwrap();
+        if s.closed {
+            return Err("namespace transaction already closed".into());
+        }
+        let current = s
+            .writes
+            .get(&key)
+            .map(|v| v.as_ref().map(|v| v.reference.clone()))
+            .unwrap_or(original);
+        if current.as_ref().map(Reference::etag).as_deref() != expected {
+            return Ok(PutResult::Conflict);
+        }
+        let old = s
+            .writes
+            .get(&key)
+            .and_then(|v| v.as_ref())
+            .map_or(0, |v| v.object.bytes.len());
+        if bytes.len() > crate::format::inode::MAX_INODE_SIZE.max(crate::format::header::MAX_SIZE)
+            || s.bytes - old + bytes.len() > MAX_STAGED
+            || (!s.writes.contains_key(&key) && s.writes.len() >= MAX_WRITES)
+        {
+            return Err("namespace staged-write limit exceeded".into());
+        }
+        let reference = Reference {
+            id: crypto::random_uuid()?,
+            len: bytes.len() as u32,
+        };
+        let etag = reference.etag();
+        s.bytes = s.bytes - old + bytes.len();
+        s.writes.insert(
+            key,
+            Some(Value {
+                object: StoredObject {
+                    bytes,
+                    etag: etag.clone(),
+                },
+                reference,
+            }),
+        );
+        Ok(PutResult::Applied(etag))
+    }
+    async fn stage_delete(&self, key: &str, expected: Option<&str>) -> Result<()> {
+        if self.owner.direct(key) {
+            let mut stage = self.stage.lock().unwrap();
+            if stage.closed {
+                return Err("namespace transaction already closed".into());
+            }
+            stage
+                .data_deletes
+                .insert(key.into(), expected.map(str::to_owned));
+            return Ok(());
+        }
+        let key = self.owner.relative(key)?.to_owned();
+        let original = self.original(&key).await?;
+        let mut s = self.stage.lock().unwrap();
+        if s.closed {
+            return Err("namespace transaction already closed".into());
+        }
+        let absent_originally = original.is_none();
+        let current = s
+            .writes
+            .get(&key)
+            .map(|v| v.as_ref().map(|v| v.reference.clone()))
+            .unwrap_or(original);
+        if expected.is_some() && current.as_ref().map(Reference::etag).as_deref() != expected {
+            return Err("namespace delete ETag changed".into());
+        }
+        // Inventory-guarded offline GC may prune more keys than an ordinary
+        // writer, but remains bounded by the caller's verified inventory budget.
+        let delete_limit = if s.full_scan && s.delete_budget > 0 {
+            s.delete_budget
+        } else {
+            MAX_WRITES
+        };
+        if !absent_originally && !s.writes.contains_key(&key) && s.writes.len() >= delete_limit {
+            return Err("namespace write-set limit exceeded".into());
+        }
+        let old = s
+            .writes
+            .get(&key)
+            .and_then(|v| v.as_ref())
+            .map_or(0, |v| v.object.bytes.len());
+        s.bytes -= old;
+        if absent_originally {
+            s.writes.remove(&key);
+        } else {
+            s.writes.insert(key, None);
+        }
+        Ok(())
+    }
+}
+impl ObjectStore for NamespaceStore {
+    fn namespace_store(&self) -> Option<NamespaceStore> {
+        Some(self.clone())
+    }
+    fn get<'a>(
+        &'a self,
+        key: &'a str,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Option<StoredObject>>> {
+        Box::pin(async move {
+            if self.direct(key) {
+                return self.inner.base.get(key, limit).await;
+            }
+            let key = self.relative(key)?;
+            let snapshot = self.snapshot().await?;
+            match self.lookup(&snapshot.root, key).await? {
+                Some(r) => self.object(key, &r, limit).await,
+                None => Ok(None),
+            }
+        })
+    }
+    fn get_data<'a>(
+        &'a self,
+        key: &'a str,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Option<StoredObject>>> {
+        self.inner.base.get_data(key, limit)
+    }
+    fn get_data_range<'a>(
+        &'a self,
+        key: &'a str,
+        offset: u64,
+        len: usize,
+    ) -> BoxFuture<'a, Result<Option<StoredObject>>> {
+        self.inner.base.get_data_range(key, offset, len)
+    }
+    fn put<'a>(
+        &'a self,
+        key: &'a str,
+        bytes: Vec<u8>,
+        expected: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<PutResult>> {
+        Box::pin(self.put_one(key, bytes, expected))
+    }
+    fn put_data<'a>(
+        &'a self,
+        key: &'a str,
+        bytes: Vec<u8>,
+        expected: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<PutResult>> {
+        self.inner.base.put_data(key, bytes, expected)
+    }
+    fn head_etag<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<String>> {
+        Box::pin(async move {
+            if self.direct(key) {
+                return self.inner.base.head_etag(key).await;
+            }
+            let snapshot = self.snapshot().await?;
+            self.lookup(&snapshot.root, self.relative(key)?)
+                .await?
+                .map(|r| r.etag())
+                .ok_or_else(|| "namespace object missing".into())
+        })
+    }
+    fn delete<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            if self.direct(key) {
+                return self.inner.base.delete(key).await;
+            }
+            for _ in 0..ATTEMPTS {
+                let t = self.begin().await?;
+                t.stage_delete(key, None).await?;
+                if self.commit(&t).await? {
+                    return Ok(());
+                }
+            }
+            Err("namespace delete conflict".into())
+        })
+    }
+    fn delete_checked<'a>(&'a self, key: &'a str, etag: &'a str) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            if self.direct(key) {
+                return self.inner.base.delete_checked(key, etag).await;
+            }
+            let t = self.begin().await?;
+            t.stage_delete(key, Some(etag)).await?;
+            if self.commit(&t).await? {
+                Ok(())
+            } else {
+                Err("namespace delete conflict".into())
+            }
+        })
+    }
+    fn list_page<'a>(
+        &'a self,
+        prefix: &'a str,
+        token: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<ObjectPage>> {
+        Box::pin(async move {
+            if token.is_some() {
+                return Err("unexpected namespace listing token".into());
+            }
+            self.inventory(&self.snapshot().await?, prefix, MAX_INVENTORY)
+                .await
+        })
+    }
+    fn list_page_limited<'a>(
+        &'a self,
+        prefix: &'a str,
+        token: Option<&'a str>,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<ObjectPage>> {
+        Box::pin(async move {
+            if token.is_some() {
+                return Err("unexpected namespace listing token".into());
+            }
+            self.inventory(&self.snapshot().await?, prefix, limit).await
+        })
+    }
+}
+impl ObjectStore for Transaction {
+    fn namespace_store(&self) -> Option<NamespaceStore> {
+        Some(self.owner.clone())
+    }
+    fn capture_tree(&self) -> Option<Reference> {
+        self.snapshot.root.tree.clone()
+    }
+    fn require_unchanged_root(&self) {
+        let mut stage = self.stage.lock().unwrap();
+        stage.full_scan = true;
+        stage.reads.clear();
+    }
+    fn root_etag(&self) -> Option<String> {
+        Some(self.snapshot.etag.clone())
+    }
+    fn is_transaction_view(&self) -> bool {
+        true
+    }
+    fn get<'a>(
+        &'a self,
+        key: &'a str,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Option<StoredObject>>> {
+        Box::pin(async move {
+            if self.owner.direct(key) {
+                return self.owner.inner.base.get(key, limit).await;
+            }
+            let relative = self.owner.relative(key)?;
+            {
+                let s = self.stage.lock().unwrap();
+                if let Some(v) = s.writes.get(relative) {
+                    return match v {
+                        Some(v) if v.object.bytes.len() <= limit => Ok(Some(v.object.clone())),
+                        Some(_) => Err("S3 object exceeds read limit".into()),
+                        None => Ok(None),
+                    };
+                }
+            }
+            match self.original(relative).await? {
+                Some(r) => self.owner.object(relative, &r, limit).await,
+                None => Ok(None),
+            }
+        })
+    }
+    fn get_data<'a>(
+        &'a self,
+        key: &'a str,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Option<StoredObject>>> {
+        self.owner.inner.base.get_data(key, limit)
+    }
+    fn get_data_range<'a>(
+        &'a self,
+        key: &'a str,
+        offset: u64,
+        len: usize,
+    ) -> BoxFuture<'a, Result<Option<StoredObject>>> {
+        self.owner.inner.base.get_data_range(key, offset, len)
+    }
+    fn put<'a>(
+        &'a self,
+        key: &'a str,
+        bytes: Vec<u8>,
+        expected: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<PutResult>> {
+        Box::pin(async move {
+            if self.owner.direct(key) {
+                return Err("direct metadata publication inside namespace transaction".into());
+            }
+            self.stage_put(key, bytes, expected).await
+        })
+    }
+    fn put_data<'a>(
+        &'a self,
+        key: &'a str,
+        bytes: Vec<u8>,
+        expected: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<PutResult>> {
+        self.owner.inner.base.put_data(key, bytes, expected)
+    }
+    fn head_etag<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<String>> {
+        Box::pin(async move {
+            if self.owner.direct(key) {
+                return self.owner.inner.base.head_etag(key).await;
+            }
+            self.current(self.owner.relative(key)?)
+                .await?
+                .map(|r| r.etag())
+                .ok_or_else(|| "namespace object missing".into())
+        })
+    }
+    fn delete<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<()>> {
+        Box::pin(self.stage_delete(key, None))
+    }
+    fn delete_checked<'a>(&'a self, key: &'a str, etag: &'a str) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            if self.owner.direct(key) && self.owner.inner.base.head_etag(key).await? != etag {
+                return Err("data ETag changed during offline sweep".into());
+            }
+            self.stage_delete(key, Some(etag)).await
+        })
+    }
+    fn list_page<'a>(
+        &'a self,
+        prefix: &'a str,
+        token: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<ObjectPage>> {
+        Box::pin(self.inventory_limited(prefix, token, MAX_INVENTORY))
+    }
+    fn list_page_limited<'a>(
+        &'a self,
+        prefix: &'a str,
+        token: Option<&'a str>,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<ObjectPage>> {
+        Box::pin(self.inventory_limited(prefix, token, limit))
+    }
+}
+
+impl Transaction {
+    async fn inventory_limited(
+        &self,
+        prefix: &str,
+        token: Option<&str>,
+        limit: usize,
+    ) -> Result<ObjectPage> {
+        if token.is_some() {
+            return Err("unexpected namespace listing token".into());
+        }
+        self.require_unchanged_root();
+        let mut page = self.owner.inventory(&self.snapshot, prefix, limit).await?;
+        let mut s = self.stage.lock().unwrap();
+        s.delete_budget = s.delete_budget.max(limit);
+        // Remove replacements/deletions first: a new key sorting before a
+        // deleted one must not transiently consume an extra inventory slot.
+        page.objects.retain(|object| {
+            !object
+                .key
+                .strip_prefix(&self.owner.inner.prefix)
+                .is_some_and(|relative| s.writes.contains_key(relative))
+        });
+        for (key, value) in &s.writes {
+            let full = format!("{}{}", self.owner.inner.prefix, key);
+            if full.starts_with(prefix)
+                && let Some(v) = value
+            {
+                if page.objects.len() >= limit {
+                    return Err("namespace inventory object limit exceeded".into());
+                }
+                page.objects.push(ListedObject {
+                    key: full,
+                    etag: v.reference.etag(),
+                    size: u64::from(v.reference.len),
+                });
+            }
+        }
+        page.objects.sort_by(|a, b| a.key.cmp(&b.key));
+        Ok(page)
+    }
+}
+
+/// An immutable namespace view: no read-set bound and no write escape, including packs.
+struct Frozen {
+    owner: NamespaceStore,
+    snapshot: Snapshot,
+}
+impl ObjectStore for Frozen {
+    fn is_transaction_view(&self) -> bool {
+        true
+    }
+    fn get<'a>(
+        &'a self,
+        key: &'a str,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Option<StoredObject>>> {
+        Box::pin(async move {
+            if self.owner.direct(key) {
+                return self.owner.inner.base.get(key, limit).await;
+            }
+            let relative = self.owner.relative(key)?;
+            match self.owner.lookup(&self.snapshot.root, relative).await? {
+                Some(r) => self.owner.object(relative, &r, limit).await,
+                None => Ok(None),
+            }
+        })
+    }
+    fn get_data<'a>(
+        &'a self,
+        key: &'a str,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Option<StoredObject>>> {
+        self.owner.inner.base.get_data(key, limit)
+    }
+    fn get_data_range<'a>(
+        &'a self,
+        key: &'a str,
+        offset: u64,
+        len: usize,
+    ) -> BoxFuture<'a, Result<Option<StoredObject>>> {
+        self.owner.inner.base.get_data_range(key, offset, len)
+    }
+    fn head_etag<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<String>> {
+        Box::pin(async move {
+            if self.owner.direct(key) {
+                return self.owner.inner.base.head_etag(key).await;
+            }
+            self.owner
+                .lookup(&self.snapshot.root, self.owner.relative(key)?)
+                .await?
+                .map(|r| r.etag())
+                .ok_or_else(|| "snapshot object missing".into())
+        })
+    }
+    fn put<'a>(
+        &'a self,
+        _key: &'a str,
+        _bytes: Vec<u8>,
+        _expected: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<PutResult>> {
+        Box::pin(async { Err("read-only snapshot".into()) })
+    }
+    fn delete<'a>(&'a self, _key: &'a str) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { Err("read-only snapshot".into()) })
+    }
+    fn delete_checked<'a>(&'a self, _key: &'a str, _etag: &'a str) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { Err("read-only snapshot".into()) })
+    }
+    fn list_page<'a>(
+        &'a self,
+        prefix: &'a str,
+        token: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<ObjectPage>> {
+        self.list_page_limited(prefix, token, MAX_INVENTORY)
+    }
+    fn list_page_limited<'a>(
+        &'a self,
+        prefix: &'a str,
+        token: Option<&'a str>,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<ObjectPage>> {
+        Box::pin(async move {
+            if token.is_some() {
+                return Err("unexpected snapshot listing token".into());
+            }
+            self.owner.inventory(&self.snapshot, prefix, limit).await
+        })
+    }
+}

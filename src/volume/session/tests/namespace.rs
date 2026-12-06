@@ -73,7 +73,7 @@ async fn namespace_links_rename_replacement_symlink_and_deleted_directory() {
 }
 
 #[tokio::test]
-async fn interrupted_rename_leaves_both_names_and_rmdir_never_resurrects() {
+async fn failed_rename_and_rmdir_publish_no_partial_changes() {
     let server = Server::new();
     let (v, _) = server.file_with_single_record_packs(128 * 1024).await;
     v.create_inode(v.root, inode::DIRECTORY, Default::default())
@@ -92,25 +92,21 @@ async fn interrupted_rename_leaves_both_names_and_rmdir_never_resurrects() {
         .body
         .id;
     let source = v.create(a, "source", inode::FILE).await.unwrap();
-    *server.state.deny_put_once.lock().unwrap() = Some((v.inode_name(&a).unwrap(), 2));
+    *server.state.deny_put_once.lock().unwrap() = Some((v.inode_name(&a).unwrap(), 1));
     assert!(v.rename(a, "source", b, "target", false).await.is_err());
     assert_eq!(v.list(a).await.unwrap()[0].id, source.body.id);
-    assert_eq!(v.list(b).await.unwrap()[0].id, source.body.id);
+    assert!(v.list(b).await.unwrap().is_empty());
     v.unlink(a, "source").await.unwrap();
-    v.unlink(b, "target").await.unwrap();
     let empty = v
         .create(v.root, "empty", inode::DIRECTORY)
         .await
         .unwrap()
         .body
         .id;
-    *server.state.deny_put_once.lock().unwrap() = Some((v.inode_name(&v.root).unwrap(), 2));
+    *server.state.deny_put_once.lock().unwrap() = Some((v.inode_name(&v.root).unwrap(), 1));
     assert!(v.rmdir(v.root, "empty").await.is_err());
-    assert!(v.load(empty).await.unwrap().body.deleted);
-    assert!(matches!(
-        v.create(empty, "hidden", inode::FILE).await,
-        Err(Error::Missing)
-    ));
+    assert!(!v.load(empty).await.unwrap().body.deleted);
+    v.create(empty, "visible", inode::FILE).await.unwrap();
 }
 
 #[tokio::test]
@@ -183,4 +179,138 @@ async fn create_racing_rmdir_never_publishes_an_unreachable_child() {
         Err(Error::Exists)
     ));
     assert_eq!(v.load(f.body.id).await.unwrap().body.nlink, 1);
+}
+
+#[tokio::test]
+async fn mkdir_commits_parent_and_child_once() {
+    let server = Server::new();
+    let (v, _) = server.file_with_single_record_packs(128 * 1024).await;
+    v.create_inode(v.root, inode::DIRECTORY, Default::default())
+        .await
+        .unwrap();
+    let namespace = v.store.namespace_store().unwrap();
+    let before = namespace.metrics().commits;
+    let child = v.create(v.root, "parent", inode::DIRECTORY).await.unwrap();
+    assert_eq!(namespace.metrics().commits - before, 1);
+    let before = namespace.metrics().commits;
+    v.create(child.body.id, "nested", inode::DIRECTORY)
+        .await
+        .unwrap();
+    assert_eq!(namespace.metrics().commits - before, 1);
+    let (a, b) = tokio::join!(
+        v.create(child.body.id, "same", inode::DIRECTORY),
+        v.create(child.body.id, "same", inode::DIRECTORY)
+    );
+    assert_eq!(usize::from(a.is_ok()) + usize::from(b.is_ok()), 1);
+    assert_eq!(v.list(child.body.id).await.unwrap().len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cross_directory_rename_is_atomic_to_snapshot_observers() {
+    let server = Server::new();
+    let (v, _) = server.file_with_single_record_packs(128 * 1024).await;
+    v.create_inode(v.root, inode::DIRECTORY, Default::default())
+        .await
+        .unwrap();
+    let left = v
+        .create(v.root, "left", inode::DIRECTORY)
+        .await
+        .unwrap()
+        .body
+        .id;
+    let right = v
+        .create(v.root, "right", inode::DIRECTORY)
+        .await
+        .unwrap()
+        .body
+        .id;
+    let id = v.create(left, "file", inode::FILE).await.unwrap().body.id;
+    let writer = v.clone();
+    let task = tokio::spawn(async move {
+        for _ in 0..12 {
+            writer
+                .rename(left, "file", right, "file", false)
+                .await
+                .unwrap();
+            writer
+                .rename(right, "file", left, "file", false)
+                .await
+                .unwrap();
+        }
+    });
+    for _ in 0..80 {
+        v.transaction(|view| async move {
+            let a = view.lookup(left, "file").await?;
+            let b = view.lookup(right, "file").await?;
+            assert_eq!(usize::from(a.is_some()) + usize::from(b.is_some()), 1);
+            assert_eq!(view.load(id).await?.body.nlink, 1);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn continuous_namespace_writers_do_not_exhaust_retries_with_a_stale_waiting_snapshot() {
+    let server = Server::new();
+    let (v, _) = server.file_with_single_record_packs(128 * 1024).await;
+    v.create_inode(v.root, inode::DIRECTORY, Default::default())
+        .await
+        .unwrap();
+    let a = v
+        .create(v.root, "race-a", inode::DIRECTORY)
+        .await
+        .unwrap()
+        .body
+        .id;
+    let b = v
+        .create(v.root, "race-b", inode::DIRECTORY)
+        .await
+        .unwrap()
+        .body
+        .id;
+    let mut workers = tokio::task::JoinSet::new();
+    let barrier = Arc::new(tokio::sync::Barrier::new(3));
+    for client in 0..3 {
+        let v = Arc::new(v.cold_view());
+        let cache = server.cache.clone();
+        let barrier = barrier.clone();
+        workers.spawn(async move {
+            barrier.wait().await;
+            for iteration in 0..12 {
+                let name = format!("entry-{client}-{iteration}");
+                let loaded = v.create(a, &name, inode::FILE).await.unwrap();
+                let id = loaded.body.id;
+                let mut file = v.file(loaded, &cache).unwrap();
+                file.write(0, &[client as u8; 32]).await.unwrap();
+                file.commit().await.unwrap();
+                let before = v.store.namespace_store().unwrap().metrics();
+                v.rename(a, &name, b, &name, false)
+                    .await
+                    .unwrap_or_else(|e| {
+                        panic!(
+                            "rename {name}: {e:?}; before={before:?}, after={:?}",
+                            v.store.namespace_store().unwrap().metrics()
+                        );
+                    });
+                v.link(id, a, &name).await.unwrap();
+                v.unlink(b, &name).await.unwrap();
+                v.unlink(a, &name).await.unwrap();
+                assert_eq!(v.load(id).await.unwrap().body.nlink, 0);
+            }
+        });
+    }
+    tokio::time::timeout(Duration::from_secs(90), async {
+        while let Some(result) = workers.join_next().await {
+            result.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    assert!(v.list(a).await.unwrap().is_empty());
+    assert!(v.list(b).await.unwrap().is_empty());
+    assert_eq!(v.load(a).await.unwrap().body.nlink, 2);
+    assert_eq!(v.load(b).await.unwrap().body.nlink, 2);
 }

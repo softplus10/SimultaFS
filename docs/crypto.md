@@ -108,7 +108,7 @@ remain referenced. Public algorithm descriptors must be authenticated through AA
 - [HMAC test vectors RFC 4231](https://www.rfc-editor.org/rfc/rfc4231.html)
 - [AES-GCM-SIV RFC 8452](https://www.rfc-editor.org/rfc/rfc8452.html)
 
-File data in inode v11 uses [UUID packs](data-packs.md). Each record retains its
+File data in inode v12 uses [UUID packs](data-packs.md). Each record retains its
 independent data key and stores a fresh nonce in the record header. Record AAD
 binds the stable data ID and physical pack offset, excluding the inode ID.
 The record AAD schema is 2; file and metadata-page HKDF labels are distinct. Metadata pages retain

@@ -14,3 +14,5 @@ pub mod metadata;
 
 pub mod file_index;
 pub mod snapshot;
+
+pub mod namespace;

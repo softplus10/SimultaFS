@@ -96,5 +96,9 @@ pub(super) fn run(args: Args) -> Result<(), ConnectionError> {
         "Deleted: {} objects, {} listed bytes",
         report.deleted_objects, report.deleted_bytes
     );
+    println!(
+        "Retired physical namespace objects deleted: {}",
+        report.namespace_versions_deleted
+    );
     Ok(())
 }
