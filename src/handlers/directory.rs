@@ -21,12 +21,12 @@ impl S3Filesystem {
         reply_entry(reply, None, || {
             let node = self.node(parent)?;
             let name = name.to_str().ok_or(Error::Invalid)?;
-            let entry = self
+            let (entry, loaded) = self
                 .runtime
-                .block_on(self.volume.lookup(node.id, name))?
+                .block_on(self.volume.lookup_with_inode(node.id, name))?
                 .ok_or(Error::Missing)?;
             let ino = self.register(parent, &entry)?;
-            let result = self.getattr_inner(ino);
+            let result = self.loaded_attr(ino, &loaded);
             if result.is_err() {
                 self.forget_node(ino, 1);
             }

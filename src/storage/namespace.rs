@@ -30,6 +30,7 @@ type Result<T> = std::result::Result<T, ConnectionError>;
 type PageCache = VecDeque<(([u8; 16], u32, Vec<u8>), Page)>;
 type Prepared = BTreeMap<([u8; 16], u32, Vec<u8>, [u8; 32]), Option<Reference>>;
 type Changes = BTreeMap<String, Option<Reference>>;
+type PageUploads = tokio::task::JoinSet<Result<()>>;
 #[derive(Default)]
 struct Counters {
     commits: AtomicU64,
@@ -261,7 +262,12 @@ impl NamespaceStore {
         cache.push_back((cache_key, page.clone()));
         Ok(page)
     }
-    async fn save_page(&self, page: Page, path: &[u8]) -> Result<Reference> {
+    async fn save_page(
+        &self,
+        page: Page,
+        path: &[u8],
+        uploads: &mut PageUploads,
+    ) -> Result<Reference> {
         let plain = zeroize::Zeroizing::new(page.encode()?);
         let reference = Reference {
             id: crypto::random_uuid()?,
@@ -276,17 +282,28 @@ impl NamespaceStore {
             &plain,
             false,
         )?;
-        match self.inner.base.put_immutable(&key, bytes).await? {
-            PutResult::Applied(_) => {
-                let mut cache = self.inner.pages.lock().unwrap();
-                if cache.len() >= 128 {
-                    cache.pop_front();
+        let owner = self.clone();
+        let cached_reference = reference.clone();
+        let path = path.to_vec();
+        // Parent pages can name immutable children before their uploads finish.
+        // The mutable root is published only after every page upload succeeds.
+        uploads.spawn(async move {
+            match owner.inner.base.put_immutable(&key, bytes).await? {
+                PutResult::Applied(_) => {
+                    let mut cache = owner.inner.pages.lock().unwrap();
+                    if cache.len() >= 128 {
+                        cache.pop_front();
+                    }
+                    cache.push_back(((cached_reference.id, cached_reference.len, path), page));
+                    Ok(())
                 }
-                cache.push_back(((reference.id, reference.len, path.to_vec()), page));
-                Ok(reference)
+                PutResult::Conflict => Err("immutable namespace page collision".into()),
             }
-            PutResult::Conflict => Err("immutable namespace page collision".into()),
+        });
+        if uploads.len() >= 4 {
+            uploads.join_next().await.unwrap()??;
         }
+        Ok(reference)
     }
     async fn lookup(&self, root: &Root, key: &str) -> Result<Option<Reference>> {
         let mut next = root.tree.clone();
@@ -317,6 +334,7 @@ impl NamespaceStore {
         path: Vec<u8>,
         changes: Changes,
         prepared: &'a mut Prepared,
+        uploads: &'a mut PageUploads,
     ) -> BoxFuture<'a, Result<Option<Reference>>> {
         Box::pin(async move {
             let mut digest = sha2::Sha256::new();
@@ -338,7 +356,7 @@ impl NamespaceStore {
                 return Ok(result.clone());
             }
             let result = self
-                .apply_uncached(current, path, changes, prepared)
+                .apply_uncached(current, path, changes, prepared, uploads)
                 .await?;
             if prepared.len() >= 4096 {
                 prepared.clear();
@@ -353,6 +371,7 @@ impl NamespaceStore {
         path: Vec<u8>,
         changes: Changes,
         prepared: &'a mut Prepared,
+        uploads: &'a mut PageUploads,
     ) -> BoxFuture<'a, Result<Option<Reference>>> {
         Box::pin(async move {
             let page = match &current {
@@ -386,6 +405,7 @@ impl NamespaceStore {
                                         .collect(),
                                 ),
                                 &path,
+                                uploads,
                             )
                             .await?,
                         ));
@@ -404,7 +424,10 @@ impl NamespaceStore {
                     for (slot, changes) in groups {
                         let mut child_path = path.clone();
                         child_path.push(slot);
-                        if let Some(page) = self.apply(None, child_path, changes, prepared).await? {
+                        if let Some(page) = self
+                            .apply(None, child_path, changes, prepared, uploads)
+                            .await?
+                        {
                             children.push(Child { slot, page });
                         }
                     }
@@ -424,7 +447,13 @@ impl NamespaceStore {
                         let mut child_path = path.clone();
                         child_path.push(slot);
                         if let Some(page) = self
-                            .apply(children.remove(&slot), child_path, changes, prepared)
+                            .apply(
+                                children.remove(&slot),
+                                child_path,
+                                changes,
+                                prepared,
+                                uploads,
+                            )
                             .await?
                         {
                             children.insert(slot, page);
@@ -439,7 +468,10 @@ impl NamespaceStore {
             if children.is_empty() {
                 Ok(None)
             } else {
-                Ok(Some(self.save_page(Page::Branch(children), &path).await?))
+                Ok(Some(
+                    self.save_page(Page::Branch(children), &path, uploads)
+                        .await?,
+                ))
             }
         })
     }
@@ -770,14 +802,19 @@ impl NamespaceStore {
                 }
                 self.inner.metrics.rebases.fetch_add(1, Ordering::Relaxed);
             }
+            let mut page_uploads = PageUploads::new();
             let tree = self
                 .apply(
                     snapshot.root.tree.clone(),
                     Vec::new(),
                     changes.clone(),
                     &mut prepared,
+                    &mut page_uploads,
                 )
                 .await?;
+            while let Some(result) = page_uploads.join_next().await {
+                result??;
+            }
             let mut recent = vec![transaction.id];
             recent.extend(
                 snapshot

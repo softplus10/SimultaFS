@@ -628,6 +628,24 @@ impl Volume {
     ) -> Result<Loaded> {
         let baseline = self.load(id).await?;
         let desired = update.apply(&baseline.body.metadata, actor)?;
+        self.transaction(|v| {
+            let baseline = &baseline;
+            let desired = &desired;
+            async move {
+                v.update_metadata_inner(id, update, actor, baseline, desired)
+                    .await
+            }
+        })
+        .await
+    }
+    async fn update_metadata_inner(
+        &self,
+        id: [u8; 16],
+        update: &MetadataUpdate,
+        actor: (u32, u32),
+        baseline: &Loaded,
+        desired: &crate::format::metadata::Metadata,
+    ) -> Result<Loaded> {
         retry_cas(|_| async {
             let mut loaded = match self.load_writable(id).await {
                 Ok(l) => l,
@@ -643,13 +661,13 @@ impl Volume {
             self.hydrate_file(&mut loaded).await?;
             let mut body = loaded.body.clone();
             update.apply(&body.metadata, actor)?;
-            let different = update.different_fields(&desired, &body.metadata);
+            let different = update.different_fields(desired, &body.metadata);
             if body.mutations.iter().any(|m| {
                 m.generation > baseline.body.generation && m.attribute_fields & different != 0
             }) {
                 return Err(Error::Conflict);
             }
-            body.metadata = update.rebase(&baseline.body.metadata, &body.metadata, &desired)?;
+            body.metadata = update.rebase(&baseline.body.metadata, &body.metadata, desired)?;
             body.generation = body.generation.checked_add(1).ok_or(Error::TooLarge)?;
             let generation = body.generation;
             record_mutation(

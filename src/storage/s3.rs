@@ -56,7 +56,7 @@ impl Connection {
         if !(2..=4096).contains(&limit) {
             return Err("S3 request limit must be 2..4096".into());
         }
-        let control = (limit / 8).clamp(1, 4);
+        let control = (limit / 2).clamp(1, 4);
         self.data_requests = Arc::new(Semaphore::new(limit - control));
         self.control_requests = Arc::new(Semaphore::new(control));
         Ok(self)
@@ -585,6 +585,50 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
+
+    #[tokio::test]
+    async fn metadata_requests_overlap_while_data_slots_are_saturated() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let conn = prod_connection(endpoint, Duration::from_secs(5))
+            .with_request_limit(8)
+            .unwrap();
+        let mut data = Vec::new();
+        for _ in 0..4 {
+            data.push(conn.request(true).await.unwrap());
+        }
+        let gate = Arc::new(tokio::sync::Barrier::new(5));
+        let server_gate = gate.clone();
+        let server = tokio::spawn(async move {
+            let mut handlers = tokio::task::JoinSet::new();
+            for _ in 0..4 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let gate = server_gate.clone();
+                handlers.spawn(async move {
+                    let _ = read_http_request(&mut stream).await;
+                    gate.wait().await;
+                    stream.write_all(b"HTTP/1.1 200 OK\r\nETag: \"v1\"\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").await.unwrap();
+                });
+            }
+            while let Some(result) = handlers.join_next().await {
+                result.unwrap();
+            }
+        });
+        let mut readers = tokio::task::JoinSet::new();
+        for i in 0..4 {
+            let c = conn.clone();
+            readers
+                .spawn(async move { c.get(&format!("metadata-{i}"), 10).await.unwrap().unwrap() });
+        }
+        tokio::time::timeout(Duration::from_secs(2), gate.wait())
+            .await
+            .expect("metadata capacity must remain available and parallel");
+        while let Some(result) = readers.join_next().await {
+            assert_eq!(result.unwrap().bytes, b"ok");
+        }
+        server.await.unwrap();
+        drop(data);
+    }
 
     fn prod_connection(endpoint: String, timeout: Duration) -> Connection {
         let partition = aws_sdk_s3::config::retry::RetryPartition::custom(endpoint.clone()).build();

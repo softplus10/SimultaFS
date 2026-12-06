@@ -378,6 +378,21 @@ impl Volume {
 }
 
 impl Volume {
+    /// Look up an entry and its attributes from the same committed root.
+    pub async fn lookup_with_inode(
+        &self,
+        id: [u8; 16],
+        name: &str,
+    ) -> Result<Option<(Entry, Loaded)>> {
+        self.transaction(|v| async move {
+            let Some(entry) = v.lookup_inner(id, name).await? else {
+                return Ok(None);
+            };
+            let loaded = v.load(entry.id).await?;
+            Ok(Some((entry, loaded)))
+        })
+        .await
+    }
     pub async fn lookup(&self, id: [u8; 16], name: &str) -> Result<Option<Entry>> {
         self.transaction(|v| async move { v.lookup_inner(id, name).await })
             .await

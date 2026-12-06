@@ -40,6 +40,7 @@ pub(super) struct State {
     pub(super) missing_gets: AtomicUsize,
     // Logical metadata revisions and data GETs; namespace traversal is measured separately by the HTTP benchmark.
     pub(super) payload_gets: AtomicUsize,
+    pub(super) root_gets: AtomicUsize,
     pub(super) chunk_gets: Mutex<HashMap<String, usize>>,
     pub(super) chunk_put_bytes: AtomicUsize,
     pub(super) pack_puts: AtomicUsize,
@@ -85,6 +86,7 @@ impl Server {
             delete_started: AtomicUsize::new(0),
             missing_gets: AtomicUsize::new(0),
             payload_gets: AtomicUsize::new(0),
+            root_gets: AtomicUsize::new(0),
             chunk_gets: Mutex::new(HashMap::new()),
             chunk_put_bytes: AtomicUsize::new(0),
             pack_puts: AtomicUsize::new(0),
@@ -257,6 +259,9 @@ fn serve(mut stream: TcpStream, s: &State) -> std::io::Result<()> {
     let is_inode = key == inode_key
         || (!relative.is_empty() && key.contains(&format!("/namespace/objects/{relative}.")));
     let is_payload = !is_inode && !key.contains("/namespace/");
+    if method == "GET" && key.ends_with("/namespace/root") {
+        s.root_gets.fetch_add(1, Ordering::SeqCst);
+    }
     if method == "GET" && (!key.contains("/namespace/") || key.contains("/namespace/objects/")) {
         s.payload_gets.fetch_add(1, Ordering::SeqCst);
     }

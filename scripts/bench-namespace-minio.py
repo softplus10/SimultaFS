@@ -281,6 +281,18 @@ def main():
             (m/'moved-directory/moved').unlink()
         with phase('rmdir_empty'):
             (m/'moved-directory').rmdir()
+        source = work/'copy-source'
+        payload = bytes(range(256))*256
+        source.write_bytes(payload)
+        source.chmod(0o640)
+        os.utime(source, (1700000000, 1700000000))
+        with phase('copy2_64k_fsync'):
+            shutil.copy2(source, m/'copied-small')
+            with (m/'copied-small').open('r+b') as stream:
+                os.fsync(stream.fileno())
+        assert (m/'copied-small').read_bytes() == payload
+        assert (m/'copied-small').stat().st_mode & 0o777 == 0o640
+        assert int((m/'copied-small').stat().st_mtime) == 1700000000
         with phase('prepare_listing', setup=True):
             (m/'listing').mkdir()
             for i in range(4):

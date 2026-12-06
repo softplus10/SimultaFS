@@ -25,6 +25,8 @@ struct Memory {
     reject_root: AtomicBool,
     lose_root: AtomicBool,
     root_gate: Mutex<Option<(Arc<tokio::sync::Barrier>, usize)>>,
+    page_gate: Mutex<Option<(Arc<tokio::sync::Barrier>, usize)>>,
+    reject_page: AtomicBool,
 }
 impl ObjectStore for Memory {
     fn get<'a>(
@@ -49,6 +51,26 @@ impl ObjectStore for Memory {
     ) -> BoxFuture<'a, Result<PutResult>> {
         Box::pin(async move {
             let root = key.ends_with("namespace/root");
+            if key.contains("/namespace/pages/") {
+                if self.reject_page.swap(false, Ordering::SeqCst) {
+                    return Err("injected page failure".into());
+                }
+                let gate = {
+                    let mut gate = self.page_gate.lock().unwrap();
+                    gate.as_mut().and_then(|(barrier, left)| {
+                        if *left == 0 {
+                            None
+                        } else {
+                            *left -= 1;
+                            Some(barrier.clone())
+                        }
+                    })
+                };
+                if let Some(gate) = gate {
+                    gate.wait().await;
+                }
+            }
+
             let gate = if root {
                 let mut gate = self.root_gate.lock().unwrap();
                 gate.as_mut().and_then(|(barrier, left)| {
@@ -771,4 +793,65 @@ async fn full_root_scan_reads_beyond_4096_keys_but_rejects_a_changed_root() {
         bytes(&namespace, "unit/second-concurrent").await,
         Some(vec![4])
     );
+}
+
+#[tokio::test]
+async fn page_uploads_overlap_but_root_waits_for_all_children() {
+    let (m, n) = setup().await;
+    let transaction = n.begin().await.unwrap();
+    for i in 0..100 {
+        transaction
+            .put(&format!("unit/p{i:04}"), vec![i as u8], None)
+            .await
+            .unwrap();
+    }
+    let root_before = m.objects.lock().unwrap()["unit/namespace/root"]
+        .bytes
+        .clone();
+    let gate = Arc::new(tokio::sync::Barrier::new(5));
+    *m.page_gate.lock().unwrap() = Some((gate.clone(), 4));
+    let owner = n.clone();
+    let commit = tokio::spawn(async move { owner.commit(&transaction).await });
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if m.page_gate.lock().unwrap().as_ref().unwrap().1 == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("four page uploads must be in flight");
+    assert_eq!(
+        m.objects.lock().unwrap()["unit/namespace/root"].bytes,
+        root_before
+    );
+    gate.wait().await;
+    assert!(commit.await.unwrap().unwrap());
+    for i in 0..100 {
+        assert_eq!(
+            bytes(&n, &format!("unit/p{i:04}")).await,
+            Some(vec![i as u8])
+        );
+    }
+}
+
+#[tokio::test]
+async fn failed_page_upload_never_publishes_a_dangling_root() {
+    let (m, n) = setup().await;
+    let transaction = n.begin().await.unwrap();
+    transaction
+        .put("unit/failure", vec![1], None)
+        .await
+        .unwrap();
+    let root_before = m.objects.lock().unwrap()["unit/namespace/root"]
+        .bytes
+        .clone();
+    m.reject_page.store(true, Ordering::SeqCst);
+    assert!(n.commit(&transaction).await.is_err());
+    assert_eq!(
+        m.objects.lock().unwrap()["unit/namespace/root"].bytes,
+        root_before
+    );
+    assert_eq!(bytes(&n, "unit/failure").await, None);
 }
