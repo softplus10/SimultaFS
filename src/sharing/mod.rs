@@ -1,8 +1,9 @@
 //! Optional UUID capability shares. The server never receives decryption keys.
+pub mod client;
 pub mod server;
 
 use crate::{
-    crypto::{self, SecretKey, encryption},
+    crypto::{self, SecretKey, encryption, kdf},
     storage::s3::ConnectionError,
 };
 use serde::{Deserialize, Serialize};
@@ -72,7 +73,8 @@ pub fn seal_manifest(
     let mut bytes = Zeroizing::new(serde_json::to_vec(manifest)?);
     let suite = suite()?;
     let nonce = encryption::nonce(&suite)?;
-    encryption::encrypt_in_place(&suite, key, &nonce, &manifest_aad(id), &mut bytes)?;
+    let key = manifest_key(id, key)?;
+    encryption::encrypt_in_place(&suite, &key, &nonce, &manifest_aad(id), &mut bytes)?;
     let mut out = nonce;
     out.extend_from_slice(&bytes);
     if out.len() > MAX_MANIFEST {
@@ -87,7 +89,7 @@ pub fn open_manifest(id: &str, key: &SecretKey, bytes: &[u8]) -> Result<Manifest
     let mut plaintext = Zeroizing::new(bytes[24..].to_vec());
     encryption::decrypt_in_place(
         &suite()?,
-        key,
+        &manifest_key(id, key)?,
         &bytes[..24],
         &manifest_aad(id),
         &mut plaintext,
@@ -95,6 +97,18 @@ pub fn open_manifest(id: &str, key: &SecretKey, bytes: &[u8]) -> Result<Manifest
     let manifest: Manifest = serde_json::from_slice(&plaintext)?;
     manifest.validate()?;
     Ok(manifest)
+}
+/// UUID bytes salt the share's KDF; records use the `DataRecord` purpose.
+pub fn share_salt(id: &str) -> Result<[u8; 16], ConnectionError> {
+    Ok(*uuid::Uuid::parse_str(id)?.as_bytes())
+}
+/// The manifest uses its own subkey, never the raw ticket key.
+fn manifest_key(id: &str, key: &SecretKey) -> Result<SecretKey, ConnectionError> {
+    Ok(kdf::derive(
+        key,
+        &share_salt(id)?,
+        kdf::Purpose::ShareManifest,
+    )?)
 }
 fn manifest_aad(id: &str) -> Vec<u8> {
     format!("SimultaFS/share/v1/{id}/manifest").into_bytes()

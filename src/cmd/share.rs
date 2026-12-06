@@ -1,18 +1,14 @@
 use super::{
     args::{KeyArgs, S3Args, connection, prepare_private_cache_dir},
-    clone::{components, resolve},
+    clone::components,
     password_input,
 };
 use clap::{Args as ClapArgs, Subcommand};
 use simultafs::{
-    crypto::{self, SecretKey, objects},
-    format::data_chunk::RecordContext,
-    sharing::{
-        self, Grant, MAX_MANIFEST, MAX_PACKS, Manifest, PACK_SIZE, Pack, RECORD_SIZE, Registration,
-        Ticket,
-    },
-    storage::s3::{ConnectionError, PutResult},
-    volume::{Volume, WriterPolicy},
+    format::inode,
+    sharing::{self, Ticket, client},
+    storage::{ObjectStore, s3::ConnectionError},
+    volume::{CommittedView, Volume, WriterPolicy},
 };
 use std::{
     fs::OpenOptions,
@@ -65,22 +61,7 @@ pub(super) struct Args {
 #[derive(Subcommand)]
 enum Command {
     /// Upload a committed regular file as a UUID bundle and save its private recipient ticket.
-    Create {
-        source: String,
-        #[command(flatten)]
-        key: KeyArgs,
-        #[arg(long)]
-        server: String,
-        #[command(flatten)]
-        admin: AdminArgs,
-        #[arg(long)]
-        ticket: PathBuf,
-        #[arg(long)]
-        cache_dir: PathBuf,
-        /// S3 namespace outside the live volume prefix, matching share-server.
-        #[arg(long, default_value = "simultafs-shares/")]
-        share_prefix: String,
-    },
+    Create(Box<CreateArgs>),
     /// Fetch permitted record ranges over HTTP and decrypt locally without S3 credentials.
     Get {
         #[arg(long)]
@@ -96,6 +77,23 @@ enum Command {
         #[command(flatten)]
         admin: AdminArgs,
     },
+}
+#[derive(ClapArgs)]
+struct CreateArgs {
+    source: String,
+    #[command(flatten)]
+    key: KeyArgs,
+    #[arg(long)]
+    server: String,
+    #[command(flatten)]
+    admin: AdminArgs,
+    #[arg(long)]
+    ticket: PathBuf,
+    #[arg(long)]
+    cache_dir: PathBuf,
+    /// S3 namespace outside the live volume prefix, matching share-server.
+    #[arg(long, default_value = "simultafs-shares/")]
+    share_prefix: String,
 }
 fn read_local(path: &Path, limit: usize) -> Result<Vec<u8>, ConnectionError> {
     let mut bytes = Vec::new();
@@ -129,228 +127,106 @@ pub(super) fn serve(args: ServerArgs) -> Result<(), ConnectionError> {
         Ok(())
     })
 }
+/// Resolve a path inside one pinned tree; symlinks are not followed.
+async fn resolve(view: &CommittedView, parts: &[&str]) -> Result<[u8; 16], ConnectionError> {
+    let mut id = view.root();
+    for (index, part) in parts.iter().enumerate() {
+        let entry = view
+            .lookup(id, part)
+            .await?
+            .ok_or("share source does not exist")?;
+        if index + 1 < parts.len() && entry.kind != inode::DIRECTORY {
+            return Err(
+                "share source parent must be a directory; symlinks are not followed".into(),
+            );
+        }
+        id = entry.id;
+    }
+    Ok(id)
+}
+async fn create(args: CreateArgs) -> Result<(), ConnectionError> {
+    let CreateArgs {
+        source,
+        key,
+        server,
+        admin,
+        ticket,
+        cache_dir,
+        share_prefix,
+    } = args;
+    let server = sharing::server_url(&server)?;
+    let admin = admin.token()?;
+    let parts = components(&source)?;
+    client::check_prefix(&share_prefix, &key.prefix)?;
+    let cache_dir = prepare_private_cache_dir(&cache_dir)?;
+    let password = password_input::read(key.password_file.as_deref(), "Volume password: ", false)?;
+    let store = Arc::new(connection(key.s3)?);
+    let volume = Volume::open(
+        store.clone() as Arc<dyn ObjectStore>,
+        key.prefix,
+        &password,
+        key.slot.map(|s| *s.as_bytes()),
+        WriterPolicy::default(),
+    )
+    .await?;
+    // Read path and bytes from one committed tree: concurrent writers cannot tear the copy.
+    let view = volume.pin_committed().await?;
+    let file = resolve(&view, &parts).await?;
+    let mut ticket_file = new_private(&ticket)?;
+    let mut uploaded = Vec::new();
+    let mut registered = None;
+    let result = async {
+        let prepared = client::prepare(
+            &view,
+            file,
+            &cache_dir,
+            store.as_ref(),
+            &share_prefix,
+            &mut uploaded,
+        )
+        .await?;
+        client::register(&server, &admin, &prepared).await?;
+        registered = Some(prepared.id.clone());
+        let encoded = Zeroizing::new(serde_json::to_vec(&prepared.ticket(&server))?);
+        ticket_file.write_all(&encoded)?;
+        ticket_file.sync_all()?;
+        Ok::<_, ConnectionError>(prepared.id.clone())
+    }
+    .await;
+    let id = match result {
+        Ok(id) => id,
+        Err(error) => {
+            if let Some(id) = registered
+                && let Err(cleanup) = client::revoke(&server, &admin, &id).await
+            {
+                log::warn!("share revocation during cleanup failed: {cleanup}");
+            }
+            drop(ticket_file);
+            let _ = std::fs::remove_file(&ticket);
+            for object in uploaded {
+                if let Err(cleanup) = store.delete(&object).await {
+                    log::warn!("share cleanup failed: {cleanup}");
+                }
+            }
+            return Err(error);
+        }
+    };
+    println!("Created share {id}; recipient ticket: {}", ticket.display());
+    Ok(())
+}
 pub(super) fn run(args: Args) -> Result<(), ConnectionError> {
     tokio::runtime::Runtime::new()?.block_on(async {
         match args.command {
-            Command::Create {
-                source,
-                key,
-                server,
-                admin,
-                ticket,
-                cache_dir,
-                share_prefix,
-            } => {
-                let server = sharing::server_url(&server)?;
-                let admin = admin.token()?;
-                let parts = components(&source)?;
-                if share_prefix.is_empty()
-                    || !share_prefix.ends_with('/')
-                    || share_prefix.len() > 800
-                    || share_prefix.starts_with(&key.prefix)
-                {
-                    return Err(
-                        "share prefix must end in / and be outside the volume prefix".into(),
-                    );
-                }
-                let cache_dir = prepare_private_cache_dir(&cache_dir)?;
-                let password =
-                    password_input::read(key.password_file.as_deref(), "Volume password: ", false)?;
-                let store = Arc::new(connection(key.s3)?);
-                let volume = Volume::open(
-                    store.clone() as Arc<dyn simultafs::storage::ObjectStore>,
-                    key.prefix,
-                    &password,
-                    key.slot.map(|s| *s.as_bytes()),
-                    WriterPolicy::default(),
-                )
-                .await?;
-                let source = resolve(&volume, &parts).await?;
-                let loaded = volume.load(source).await?;
-                if loaded.body.kind != simultafs::format::inode::FILE {
-                    return Err("only regular files can be shared".into());
-                }
-                let etag = loaded.etag.clone();
-                let mut input = volume.file(loaded, &cache_dir)?;
-                if input.size.div_ceil(RECORD_SIZE as u64) > MAX_PACKS as u64 {
-                    return Err("file exceeds share record limit".into());
-                }
-                let id = sharing::new_id()?;
-                let raw_key = Zeroizing::new(crypto::random_array::<32>()?);
-                let secret = SecretKey::from_bytes(*raw_key);
-                let mut ticket_file = new_private(&ticket)?;
-                let mut uploaded = Vec::new();
-                let mut registered = false;
-                let result = async {
-                    let suite = sharing::suite()?;
-                    let fs = *uuid::Uuid::parse_str(&id)?.as_bytes();
-                    let mut manifest = Manifest {
-                        version: 1,
-                        size: input.size,
-                        packs: vec![],
-                    };
-                    let mut grants = Vec::new();
-                    let mut position = 0;
-                    while position < manifest.size {
-                        let pack = sharing::new_id()?;
-                        let name = sharing::record_name(&id, &pack);
-                        let mut bytes = Vec::new();
-                        let mut plaintext_size = 0;
-                        while position < manifest.size && plaintext_size < PACK_SIZE {
-                            let count = (manifest.size - position).min(RECORD_SIZE as u64) as usize;
-                            let plaintext = Zeroizing::new(input.read(position, count).await?);
-                            if plaintext.len() != count {
-                                return Err("source changed while sharing".into());
-                            }
-                            let offset = u32::try_from(bytes.len())?;
-                            let context = RecordContext {
-                                filesystem_id: &fs,
-                                data_id: &fs,
-                                object_key: &name,
-                                offset,
-                            };
-                            let record =
-                                objects::seal_record(&secret, &context, &suite, &plaintext)?;
-                            grants.push(Grant {
-                                pack: pack.clone(),
-                                offset,
-                                len: record.len() as u32,
-                            });
-                            manifest.packs.push(Pack {
-                                id: pack.clone(),
-                                offset,
-                                len: count as u32,
-                            });
-                            bytes.extend_from_slice(&record);
-                            position += count as u64;
-                            plaintext_size += count;
-                        }
-                        let object = sharing::pack_key(&share_prefix, &id, &pack);
-                        match store.put_data(&object, bytes, None).await? {
-                            PutResult::Applied(_) => uploaded.push(object),
-                            PutResult::Conflict => return Err("share pack UUID collision".into()),
-                        }
-                    }
-                    if volume.inode_etag(source).await? != etag {
-                        return Err("source changed while sharing".into());
-                    }
-                    let registration = Registration {
-                        manifest: sharing::seal_manifest(&id, &secret, &manifest)?,
-                        packs: grants,
-                    };
-                    let client = sharing::http_client()?;
-                    let response = client
-                        .post(format!("{server}/v1/shares/{id}"))
-                        .bearer_auth(&*admin)
-                        .json(&registration)
-                        .send()
-                        .await?;
-                    if response.status() != reqwest::StatusCode::CREATED {
-                        return Err(format!(
-                            "share registration failed: HTTP {}",
-                            response.status()
-                        )
-                        .into());
-                    }
-                    registered = true;
-                    let ticket_data = Ticket {
-                        version: 1,
-                        server: server.clone(),
-                        id: id.clone(),
-                        key: *raw_key,
-                    };
-                    let encoded = Zeroizing::new(serde_json::to_vec(&ticket_data)?);
-                    ticket_file.write_all(&encoded)?;
-                    ticket_file.sync_all()?;
-                    Ok::<_, ConnectionError>(())
-                }
-                .await;
-                if result.is_err() {
-                    if registered {
-                        if let Ok(client) = sharing::http_client() {
-                            let _ = client
-                                .delete(format!("{server}/v1/shares/{id}"))
-                                .bearer_auth(&*admin)
-                                .send()
-                                .await;
-                        }
-                    }
-                    drop(ticket_file);
-                    let _ = std::fs::remove_file(&ticket);
-                    for object in uploaded {
-                        if let Err(error) = store.delete(&object).await {
-                            log::warn!("share cleanup failed: {error}");
-                        }
-                    }
-                }
-                result?;
-                println!("Created share {id}; recipient ticket: {}", ticket.display());
-                Ok(())
-            }
+            Command::Create(args) => create(*args).await,
             Command::Get { ticket, output } => {
                 let encoded = Zeroizing::new(read_local(&ticket, 16 * 1024)?);
                 let ticket: Ticket = serde_json::from_slice(&encoded)?;
-                if ticket.version != 1 || !sharing::canonical_id(&ticket.id) {
-                    return Err("invalid share ticket".into());
-                }
-                let server = sharing::server_url(&ticket.server)?;
-                let secret = SecretKey::from_bytes(ticket.key);
-                let client = sharing::http_client()?;
-                let url = format!("{server}/v1/shares/{}", ticket.id);
-                let encrypted =
-                    sharing::read_response(client.get(&url).send().await?, MAX_MANIFEST).await?;
-                let manifest = sharing::open_manifest(&ticket.id, &secret, &encrypted)?;
-                let mut out = new_private(&output)?;
-                let result = async {
-                    let fs = *uuid::Uuid::parse_str(&ticket.id)?.as_bytes();
-                    let suite = sharing::suite()?;
-                    for pack in manifest.packs {
-                        let count = pack.len as usize + 40;
-                        let response = client
-                            .get(format!("{url}/packs/{}", pack.id))
-                            .query(&[("offset", pack.offset), ("len", count as u32)])
-                            .send()
-                            .await?;
-                        let bytes = sharing::read_response(response, count).await?;
-                        let name = sharing::record_name(&ticket.id, &pack.id);
-                        let context = RecordContext {
-                            filesystem_id: &fs,
-                            data_id: &fs,
-                            object_key: &name,
-                            offset: pack.offset,
-                        };
-                        let plaintext =
-                            objects::open_record(&secret, &context, &suite, pack.len, &bytes)?;
-                        out.write_all(&plaintext)?;
-                    }
-                    out.sync_all()?;
-                    Ok::<_, ConnectionError>(())
-                }
-                .await;
-                if result.is_err() {
-                    drop(out);
-                    let _ = std::fs::remove_file(&output);
-                }
-                result?;
+                client::receive(&ticket, &output).await?;
                 println!("Received share into {}", output.display());
                 Ok(())
             }
             Command::Revoke { id, server, admin } => {
-                if !sharing::canonical_id(&id) {
-                    return Err("invalid share UUID".into());
-                }
-                let server = sharing::server_url(&server)?;
-                let token = admin.token()?;
-                let response = sharing::http_client()?
-                    .delete(format!("{server}/v1/shares/{id}"))
-                    .bearer_auth(&*token)
-                    .send()
-                    .await?;
-                if response.status() != reqwest::StatusCode::NO_CONTENT {
-                    return Err(
-                        format!("share revocation failed: HTTP {}", response.status()).into(),
-                    );
-                }
+                client::revoke(&server, &admin.token()?, &id).await?;
                 println!("Revoked share {id}");
                 Ok(())
             }

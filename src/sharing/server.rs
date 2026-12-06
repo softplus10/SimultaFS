@@ -6,8 +6,10 @@ use crate::storage::{ObjectStore, s3::ConnectionError};
 use axum::{
     Json, Router,
     body::Bytes,
-    extract::{DefaultBodyLimit, Path, Query, State},
-    http::{HeaderMap, StatusCode},
+    extract::{DefaultBodyLimit, Path, Query, Request, State},
+    http::{HeaderMap, Method, StatusCode},
+    middleware::{self, Next},
+    response::Response,
     routing::{get, post},
 };
 use rusqlite::{Connection, OptionalExtension, params};
@@ -74,6 +76,8 @@ impl Server {
             )
             .route("/v1/shares/{id}/packs/{pack}", get(pack))
             .layer(DefaultBodyLimit::max(MAX_MANIFEST * 5 + MAX_PACKS * 120))
+            // Runs before any handler extractor, so unauthenticated bodies are never read.
+            .layer(middleware::from_fn_with_state(self.clone(), admin_gate))
             .layer(axum::middleware::map_response(
                 |mut response: axum::response::Response| async move {
                     response
@@ -89,13 +93,34 @@ fn internal(error: impl std::fmt::Display) -> StatusCode {
     log::error!("share server: {error}");
     StatusCode::INTERNAL_SERVER_ERROR
 }
+async fn admin_gate(
+    State(server): State<Arc<Server>>,
+    request: Request,
+    next: Next,
+) -> ApiResult<Response> {
+    if !matches!(*request.method(), Method::GET | Method::HEAD) {
+        server.authorize(request.headers())?;
+    }
+    Ok(next.run(request).await)
+}
+/// SQLite is synchronous: keep it, and the connection mutex, off async workers.
+async fn with_db<T: Send + 'static>(
+    server: &Arc<Server>,
+    work: impl FnOnce(&mut Connection) -> rusqlite::Result<T> + Send + 'static,
+) -> ApiResult<T> {
+    let server = server.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut db = server.db.lock().map_err(internal)?;
+        work(&mut db).map_err(internal)
+    })
+    .await
+    .map_err(internal)?
+}
 async fn register(
     State(server): State<Arc<Server>>,
     Path(id): Path<String>,
-    headers: HeaderMap,
     Json(input): Json<Registration>,
 ) -> ApiResult<StatusCode> {
-    server.authorize(&headers)?;
     if !canonical_id(&id)
         || input.manifest.len() < 40
         || input.manifest.len() > MAX_MANIFEST
@@ -109,49 +134,66 @@ async fn register(
     {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let mut db = server.db.lock().map_err(internal)?;
-    let tx = db.transaction().map_err(internal)?;
-    if tx
-        .query_row("SELECT 1 FROM shares WHERE id=?1", [&id], |_| Ok(()))
-        .optional()
-        .map_err(internal)?
-        .is_some()
-    {
-        return Err(StatusCode::CONFLICT);
-    }
-    tx.execute(
-        "INSERT INTO shares VALUES (?1, ?2)",
-        params![id, input.manifest],
-    )
-    .map_err(internal)?;
-    for pack in input.packs {
+    let created = with_db(&server, move |db| {
+        let tx = db.transaction()?;
+        if tx
+            .query_row("SELECT 1 FROM shares WHERE id=?1", [&id], |_| Ok(()))
+            .optional()?
+            .is_some()
+        {
+            return Ok(false);
+        }
         tx.execute(
-            "INSERT OR IGNORE INTO packs VALUES (?1, ?2, ?3, ?4)",
-            params![id, pack.pack, pack.offset, pack.len],
-        )
-        .map_err(internal)?;
+            "INSERT INTO shares VALUES (?1, ?2)",
+            params![id, input.manifest],
+        )?;
+        {
+            let mut insert =
+                tx.prepare_cached("INSERT OR IGNORE INTO packs VALUES (?1, ?2, ?3, ?4)")?;
+            for pack in input.packs {
+                insert.execute(params![id, pack.pack, pack.offset, pack.len])?;
+            }
+        }
+        tx.commit()?;
+        Ok(true)
+    })
+    .await?;
+    if created {
+        Ok(StatusCode::CREATED)
+    } else {
+        Err(StatusCode::CONFLICT)
     }
-    tx.commit().map_err(internal)?;
-    Ok(StatusCode::CREATED)
 }
 async fn manifest(State(server): State<Arc<Server>>, Path(id): Path<String>) -> ApiResult<Bytes> {
     if !canonical_id(&id) {
         return Err(StatusCode::NOT_FOUND);
     }
-    let db = server.db.lock().map_err(internal)?;
-    let bytes: Vec<u8> = db
-        .query_row("SELECT manifest FROM shares WHERE id=?1", [&id], |row| {
+    let bytes: Option<Vec<u8>> = with_db(&server, move |db| {
+        db.query_row("SELECT manifest FROM shares WHERE id=?1", [&id], |row| {
             row.get(0)
         })
         .optional()
-        .map_err(internal)?
-        .ok_or(StatusCode::NOT_FOUND)?;
-    Ok(bytes.into())
+    })
+    .await?;
+    Ok(bytes.ok_or(StatusCode::NOT_FOUND)?.into())
 }
 #[derive(serde::Deserialize)]
 struct Range {
     offset: u32,
     len: u32,
+}
+async fn granted(server: &Arc<Server>, id: &str, pack: &str, range: &Range) -> ApiResult<()> {
+    let (id, pack, offset, len) = (id.to_owned(), pack.to_owned(), range.offset, range.len);
+    with_db(server, move |db| {
+        db.query_row(
+            "SELECT 1 FROM packs WHERE share_id=?1 AND pack_id=?2 AND offset=?3 AND len=?4",
+            params![id, pack, offset, len],
+            |_| Ok(()),
+        )
+        .optional()
+    })
+    .await?
+    .ok_or(StatusCode::NOT_FOUND)
 }
 async fn pack(
     State(server): State<Arc<Server>>,
@@ -161,17 +203,7 @@ async fn pack(
     if !canonical_id(&id) || !canonical_id(&pack) {
         return Err(StatusCode::NOT_FOUND);
     }
-    {
-        let db = server.db.lock().map_err(internal)?;
-        db.query_row(
-            "SELECT 1 FROM packs WHERE share_id=?1 AND pack_id=?2 AND offset=?3 AND len=?4",
-            params![id, pack, range.offset, range.len],
-            |_| Ok(()),
-        )
-        .optional()
-        .map_err(internal)?
-        .ok_or(StatusCode::NOT_FOUND)?;
-    }
+    granted(&server, &id, &pack, &range).await?;
     let object = server
         .store
         .get_data_range(
@@ -186,32 +218,20 @@ async fn pack(
         })?
         .ok_or(StatusCode::NOT_FOUND)?;
     // Recheck after S3 I/O so revocations during the fetch take effect.
-    {
-        let db = server.db.lock().map_err(internal)?;
-        db.query_row(
-            "SELECT 1 FROM packs WHERE share_id=?1 AND pack_id=?2 AND offset=?3 AND len=?4",
-            params![id, pack, range.offset, range.len],
-            |_| Ok(()),
-        )
-        .optional()
-        .map_err(internal)?
-        .ok_or(StatusCode::NOT_FOUND)?;
-    }
+    granted(&server, &id, &pack, &range).await?;
     Ok(object.bytes.into())
 }
 async fn revoke(
     State(server): State<Arc<Server>>,
     Path(id): Path<String>,
-    headers: HeaderMap,
 ) -> ApiResult<StatusCode> {
-    server.authorize(&headers)?;
     if !canonical_id(&id) {
         return Err(StatusCode::NOT_FOUND);
     }
-    let db = server.db.lock().map_err(internal)?;
-    let changed = db
-        .execute("DELETE FROM shares WHERE id=?1", [&id])
-        .map_err(internal)?;
+    let changed = with_db(&server, move |db| {
+        db.execute("DELETE FROM shares WHERE id=?1", [&id])
+    })
+    .await?;
     if changed == 0 {
         Err(StatusCode::NOT_FOUND)
     } else {

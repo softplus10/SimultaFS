@@ -218,6 +218,10 @@ impl NamespaceStore {
             etag: object.etag,
         })
     }
+    /// The tree published by the latest root; readers pin it with `frozen`.
+    pub async fn committed_tree(&self) -> Result<Option<Reference>> {
+        Ok(self.snapshot().await?.root.tree)
+    }
     pub async fn begin(&self) -> Result<Arc<Transaction>> {
         Ok(Arc::new(Transaction {
             owner: self.clone(),

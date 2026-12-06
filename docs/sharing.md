@@ -67,8 +67,10 @@ those bytes with a fresh share key into 4 MiB packs of independently authenticat
 128 KiB records. This keeps source history and other files out of a grant, even
 when the original volume packs contain several files or partially visible
 records. Inline and sparse files work too; sparse holes are materialized as zeros.
-Directories and symlinks are currently unsupported. The source inode ETag must
-still match at the end of publishing; concurrent changes fail the operation.
+Directories and symlinks are currently unsupported. Publishing resolves the path and
+reads the bytes from one pinned, committed namespace tree, so concurrent writers
+can neither tear the copy nor make publishing fail; their later commits are
+simply not part of the share.
 
 The encrypted manifest specifies record order, pack UUIDs, ciphertext offsets,
 and plaintext lengths. SQLite stores its ciphertext and an explicit allowlist of
@@ -88,13 +90,15 @@ Version 1 endpoints:
 | DELETE | `/v1/shares/{uuid}` | Admin bearer token; revoke manifest and all range grants |
 
 Unknown or revoked UUIDs and unauthorized ranges return 404. Responses use
-`Cache-Control: no-store`. Manifest encryption binds the share UUID; record AEAD
-binds the share UUID, pack identity, and physical offset. Metadata and data use
-different encryption domains. No decryption key is transmitted to the server.
+`Cache-Control: no-store`. Manifest encryption uses an HKDF subkey of the ticket key
+and binds the share UUID; record AEAD uses a separate `DataRecord` subkey and
+binds the share UUID, pack identity, and physical offset. The admin bearer token
+is checked before a POST or DELETE body is read. No decryption key is transmitted to the server.
 
 `--share-prefix` defaults to `simultafs-shares/` on both publishing and serving.
 Keep it outside every live volume prefix so volume GC cannot remove shared
-objects. Publishing refuses a prefix under its source volume. Revocation removes
+objects. Publishing refuses a prefix that overlaps its source volume prefix in either
+direction. Revocation removes
 SQLite grants but retains S3 ciphertext. Failed publication attempts clean up
 uploaded packs where possible; process interruption can leave orphan packs.
 Automatic share storage cleanup and expiry are not implemented. Each share is

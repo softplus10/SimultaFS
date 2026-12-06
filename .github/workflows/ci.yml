@@ -8,6 +8,17 @@ permissions:
   contents: read
 
 jobs:
+  sharing:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - run: cargo clippy --locked --features sharing --all-targets -- -D warnings
+      - run: cargo test --locked --features sharing --lib --bins
+      - run: cargo check --locked --no-default-features
+
   check:
     runs-on: ubuntu-latest
     steps:
