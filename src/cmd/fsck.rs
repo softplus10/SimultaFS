@@ -76,13 +76,12 @@ pub(super) fn run(args: Args) -> Result<(), ConnectionError> {
         report.listed_objects, report.checked_inodes
     );
     println!(
-        "Issues found: {} (deleted-dir entries: {}, missing entries: {}, kind mismatches: {}, duplicate dir links: {}, stale leases: {}, nlink mismatches: {}, unrepairable: {})",
+        "Issues found: {} (deleted-dir entries: {}, missing entries: {}, kind mismatches: {}, duplicate dir links: {}, nlink mismatches: {}, unrepairable: {})",
         report.issues_found(),
         report.deleted_dir_entries,
         report.missing_entries,
         report.kind_mismatch_entries,
         report.duplicate_dir_links,
-        report.stale_leases,
         report.nlink_mismatches,
         report.unrepairable_issues.len(),
     );

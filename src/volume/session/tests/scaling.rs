@@ -20,7 +20,7 @@ async fn inherited_create_reuses_parent_read_and_keeps_setgid_rules() {
     )
     .await
     .unwrap();
-    let before = server.state.get_requests.load(Ordering::SeqCst);
+    let before = server.state.payload_gets.load(Ordering::SeqCst);
     let file = v
         .create_inheriting_metadata(
             v.root,
@@ -33,7 +33,7 @@ async fn inherited_create_reuses_parent_read_and_keeps_setgid_rules() {
     assert_eq!(file.body.metadata.gid, 42);
     assert_eq!(file.body.metadata.uid, 11);
     assert_eq!(file.body.metadata.mode, 0o640);
-    assert_eq!(server.state.get_requests.load(Ordering::SeqCst) - before, 2);
+    assert_eq!(server.state.payload_gets.load(Ordering::SeqCst) - before, 2);
     let directory = v
         .create_inheriting_metadata(
             v.root,
@@ -168,26 +168,26 @@ async fn large_extent_and_version_trees_read_by_path_copy_edits_and_survive_gc()
     let loaded = v.load(id).await.unwrap();
     assert!(matches!(loaded.body.content, InodeContent::Indexed(_)));
     assert!(loaded.body.encode().unwrap().len() < 4096);
-    let before = server.state.get_requests.load(Ordering::SeqCst);
+    let before = server.state.payload_gets.load(Ordering::SeqCst);
     let mut f = v.file(loaded, &server.cache).unwrap();
     assert_eq!(
         f.read(1234 * 128 + 7, 6).await.unwrap(),
         vec![(1234 % 251) as u8; 6]
     );
-    assert!(server.state.get_requests.load(Ordering::SeqCst) - before <= 5);
-    let read_requests = server.state.get_requests.load(Ordering::SeqCst);
+    assert!(server.state.payload_gets.load(Ordering::SeqCst) - before <= 5);
+    let read_requests = server.state.payload_gets.load(Ordering::SeqCst);
     f.commit().await.unwrap();
     assert_eq!(
-        server.state.get_requests.load(Ordering::SeqCst),
+        server.state.payload_gets.load(Ordering::SeqCst),
         read_requests
     );
     f.prepare().await.unwrap();
     assert!(f.base.body.mutations.len() > 4096);
     let old_pages = v.index_page_names(&f.base).unwrap();
-    let puts = server.state.started.load(Ordering::SeqCst);
+    let puts = server.state.metadata_puts.load(Ordering::SeqCst);
     f.write(2000 * 128 + 3, b"changed").await.unwrap();
     f.commit().await.unwrap();
-    assert!(server.state.started.load(Ordering::SeqCst) - puts < 14);
+    assert!(server.state.metadata_puts.load(Ordering::SeqCst) - puts < 14);
     let pages = v.index_page_names(&f.base).unwrap();
     assert!(old_pages.iter().filter(|p| pages.contains(p)).count() > old_pages.len() - 10);
     drop(f);
@@ -289,7 +289,6 @@ async fn directory_batches_are_bounded() {
     v.create_inode(v.root, inode::DIRECTORY, Default::default())
         .await
         .unwrap();
-    let mut lease = v.acquire_directory_lease(v.root).await.unwrap();
     let directory = crate::format::directory::Directory {
         entries: (0..4100)
             .map(|i| Entry {
@@ -299,18 +298,15 @@ async fn directory_batches_are_bounded() {
             })
             .collect(),
     };
-    v.write_leased_directory(&mut lease, &directory)
-        .await
-        .unwrap();
-    v.release_directory_lease(lease).await.unwrap();
-    let before = server.state.get_requests.load(Ordering::SeqCst);
+    v.replace_directory(v.root, &directory).await.unwrap();
+    let before = server.state.payload_gets.load(Ordering::SeqCst);
     let batch = v
         .directory_after(v.root, Some("item-03000"), 64)
         .await
         .unwrap();
     assert_eq!(batch.len(), 64);
     assert_eq!(batch[0].name, "item-03001");
-    assert!(server.state.get_requests.load(Ordering::SeqCst) - before < 9);
+    assert!(server.state.payload_gets.load(Ordering::SeqCst) - before < 9);
 }
 
 #[tokio::test]
@@ -337,7 +333,7 @@ async fn shared_request_budget_leaves_control_capacity_and_releases_failed_put_p
     });
     tokio::time::timeout(
         Duration::from_secs(2),
-        c.head_etag(&v.inode_name(&[4; 16]).unwrap()),
+        c.head_etag(&v.physical_name(&v.inode_name(&[4; 16]).unwrap()).await),
     )
     .await
     .unwrap()
@@ -369,6 +365,7 @@ async fn indexed_missing_pages_and_failed_inode_publication_preserve_the_previou
     let key = v
         .file_page_name(&loaded, &root.versions.as_ref().unwrap().child)
         .unwrap();
+    let key = v.physical_name(&key).await;
     let page = server.state.objects.lock().unwrap().remove(&key).unwrap();
     let mut cold = v.file(loaded, &server.cache).unwrap();
     assert_eq!(cold.read(0, 3).await.unwrap(), vec![0; 3]);
@@ -381,7 +378,10 @@ async fn indexed_missing_pages_and_failed_inode_publication_preserve_the_previou
     drop(cold);
     let mut f = v.file(v.load(id).await.unwrap(), &server.cache).unwrap();
     f.prepare().await.unwrap();
-    let pages = v.index_page_names(&f.base).unwrap();
+    let mut pages = v.index_page_names(&f.base).unwrap();
+    for key in &mut pages {
+        *key = v.physical_name(key).await;
+    }
     *server.state.inode.lock().unwrap() = v.inode_name(&id).unwrap();
     f.write(0, b"local!").await.unwrap();
     server.state.deny_inode.store(true, Ordering::SeqCst);
@@ -395,13 +395,15 @@ async fn indexed_missing_pages_and_failed_inode_publication_preserve_the_previou
     f.commit().await.unwrap();
     drop(f);
     let inspected = v.collect_garbage(GcOptions::default()).await.unwrap();
-    assert!(inspected.unreferenced_objects > 0);
-    v.collect_garbage(GcOptions {
-        delete: true,
-        ..Default::default()
-    })
-    .await
-    .unwrap();
+    assert_eq!(inspected.unreferenced_objects, 0); // Failed metadata preparations never entered the logical map.
+    let swept = v
+        .collect_garbage(GcOptions {
+            delete: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(swept.namespace_versions_deleted > 0);
     let mut f = v.file(v.load(id).await.unwrap(), &server.cache).unwrap();
     assert_eq!(f.read(0, 6).await.unwrap(), b"local!");
 }

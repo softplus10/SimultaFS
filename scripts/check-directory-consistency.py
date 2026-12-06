@@ -101,9 +101,22 @@ try:
     time.sleep(1.1)
     assert not (second/'shared/renamed').exists()
     print('Cross-client file rename and cached deletion passed', flush=True)
+    (first/'shared/left/nested').mkdir()
+    (first/'shared/left').rename(first/'shared/right/moved')
+    time.sleep(1.1)
+    assert not (second/'shared/left').exists()
+    assert (second/'shared/right/moved/nested').is_dir()
+    assert (second/'shared').stat().st_nlink == 4
+    assert (second/'shared/right').stat().st_nlink == 3
+    (first/'shared/right/moved/nested').rmdir()
+    (first/'shared/right/moved').rmdir()
+    time.sleep(1.1)
+    assert not (second/'shared/right/moved').exists()
+    assert (second/'shared/right').stat().st_nlink == 2
+    print('Cross-directory directory rename and rmdir preserve topology and nlink', flush=True)
     (work/'result.json').write_text(json.dumps(dict(verified=True, prefix=prefix,
         clients=2, creation_refresh=True, content_refresh=True, same_name_one_winner=True,
-        disjoint_mkdir=True, nlink=True, file_rename_refresh=True, deletion_refresh=True), indent=2)+'\n')
+        disjoint_mkdir=True, nlink=True, file_rename_refresh=True, deletion_refresh=True, cross_directory_rename=True, rmdir=True), indent=2)+'\n')
 finally:
     for mount, process in zip(mounts, processes):
         if os.path.ismount(mount):

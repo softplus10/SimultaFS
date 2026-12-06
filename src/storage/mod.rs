@@ -1,5 +1,6 @@
 //! Object storage backends and provider-neutral `ObjectStore` abstraction.
 mod metadata_cache;
+pub mod namespace;
 pub mod s3;
 
 use s3::{Connection, ConnectionError, ObjectPage, PutResult, StoredObject};
@@ -9,6 +10,12 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// Provider-neutral conditional object store used by `volume`.
 pub trait ObjectStore: Send + Sync {
+    fn namespace_store(&self) -> Option<namespace::NamespaceStore> {
+        None
+    }
+    fn is_transaction_view(&self) -> bool {
+        false
+    }
     fn get<'a>(
         &'a self,
         key: &'a str,
@@ -137,3 +144,6 @@ impl From<Connection> for Arc<dyn ObjectStore> {
         Arc::new(connection)
     }
 }
+
+#[cfg(test)]
+mod namespace_tests;

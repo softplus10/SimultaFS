@@ -25,7 +25,7 @@ fn sweep() -> GcOptions {
     }
 }
 fn orphan(server: &Server) -> String {
-    let key = format!("unit/{}", "a".repeat(64));
+    let key = format!("unit/packs/{}", "a".repeat(32));
     server
         .state
         .objects
@@ -73,11 +73,9 @@ async fn offline_gc_marks_indexed_pages_hardlinks_sparse_files_and_preserves_for
         id: link.body.id,
         kind: inode::SYMLINK,
     });
-    let mut lease = v.acquire_directory_lease(v.root).await.unwrap();
-    v.write_leased_directory(&mut lease, &Directory { entries })
+    v.replace_directory(v.root, &Directory { entries })
         .await
         .unwrap();
-    v.release_directory_lease(lease).await.unwrap();
     let root = v.load(v.root).await.unwrap();
     let pages = v.directory_pages(&root).await.unwrap().1;
     assert!(!pages.is_empty());
@@ -99,6 +97,10 @@ async fn offline_gc_marks_indexed_pages_hardlinks_sparse_files_and_preserves_for
         .await
         .unwrap()
         .1;
+    let mut pages = pages;
+    for key in &mut pages {
+        *key = v.physical_name(key).await;
+    }
     let before = {
         let mut objects = server.state.objects.lock().unwrap();
         objects.insert("unit/notes.txt".into(), (vec![1], "\"foreign\"".into()));
@@ -165,7 +167,7 @@ async fn offline_gc_aborts_before_deletion_on_inventory_limit_missing_references
         .insert(chunk.clone(), (vec![0], original.1.clone()));
     assert!(v.collect_garbage(sweep()).await.is_err());
     server.state.objects.lock().unwrap().insert(chunk, original);
-    let root_key = v.inode_name(&v.root).unwrap();
+    let root_key = v.physical_name(&v.inode_name(&v.root).unwrap()).await;
     let original = server
         .state
         .objects

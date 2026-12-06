@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Bounded protocol model, independent of the production volume implementation.
 
+Historical design model predating header v5; not a current namespace regression.
 Models linearizable per-inode reads/CAS and durable immutable revisions/pages.
 It checks protocol races, not S3 transport, cryptography, or the full file merger.
 Run with Python's standard library; no volume or credentials are used.

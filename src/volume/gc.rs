@@ -10,6 +10,7 @@ use crate::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
+#[derive(Clone, Copy)]
 pub struct GcOptions {
     pub delete: bool,
     /// Bound inventory/mark memory; exceeding the limit aborts before deletion.
@@ -38,6 +39,8 @@ pub struct GcReport {
     pub unreferenced_objects: usize,
     pub unreferenced_bytes: u64,
     pub deleted_objects: usize,
+    /// Retired physical namespace pages/revisions reclaimed only by offline sweep.
+    pub namespace_versions_deleted: usize,
     pub deleted_bytes: u64,
 }
 pub(super) type Inventory = BTreeMap<String, ListedObject>;
@@ -189,7 +192,7 @@ impl Volume {
     /// All clients, including unlinked open files/mappings and upload workers,
     /// MUST be stopped for the entire scan/sweep. ETags detect some violations,
     /// but cannot turn this protocol into an online collector.
-    pub async fn collect_garbage(&self, options: GcOptions) -> Result<GcReport> {
+    async fn collect_garbage_inner(&self, options: GcOptions) -> Result<GcReport> {
         let header_key = format!("{}header", self.prefix);
         let stored = self
             .store
@@ -279,6 +282,20 @@ impl Volume {
                 add(&mut report.deleted_bytes, result??)?;
                 report.deleted_objects += 1;
             }
+        }
+        Ok(report)
+    }
+}
+
+impl Volume {
+    pub async fn collect_garbage(&self, options: GcOptions) -> Result<GcReport> {
+        let mut report = self
+            .transaction(|v| async move { v.collect_garbage_inner(options).await })
+            .await?;
+        if options.delete
+            && let Some(namespace) = self.store.namespace_store()
+        {
+            report.namespace_versions_deleted = namespace.sweep_versions().await?;
         }
         Ok(report)
     }

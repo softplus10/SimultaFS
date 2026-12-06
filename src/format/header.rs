@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 const MAGIC: &[u8; 8] = b"SMTFSHDR";
 const CONFIG_MAGIC: &[u8; 8] = b"SMTFSCFG";
 /// Version 4 uses a root inode ID and removes global data encryption defaults.
-pub const VERSION: u16 = 4;
+pub const VERSION: u16 = 5;
 pub const MAX_SIZE: usize = 1024 * 1024;
 pub const MAX_KEYSLOTS: usize = 64;
 pub const MAX_PARAMETERS: usize = 4096;

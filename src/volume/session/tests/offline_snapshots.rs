@@ -101,7 +101,7 @@ async fn saved_data_survives_live_overwrite_unlink_gc_and_reopen_for_both_suites
         assert!(reopened.list_snapshots().await.unwrap().is_empty());
         let report = sweep(&reopened).await;
         assert_eq!(report.snapshots, 0);
-        assert!(report.deleted_objects > 0);
+        assert!(report.deleted_objects + report.namespace_versions_deleted > 0);
         assert!(
             !server
                 .state
@@ -285,17 +285,16 @@ async fn failed_catalog_publication_leaves_only_collectable_orphans() {
             .lock()
             .unwrap()
             .keys()
-            .any(|k| k.starts_with("unit/snapshots/") && !k.ends_with("catalog"))
+            .any(|k| k.starts_with("unit/namespace/objects/snapshots/") && !k.ends_with("catalog"))
     );
     let report = sweep(&v).await;
-    assert!(report.deleted_objects > 0);
+    assert!(report.deleted_objects + report.namespace_versions_deleted > 0);
     assert!(
-        server
-            .state
-            .objects
-            .lock()
+        v.store
+            .get(&v.snapshot_catalog_name(), crate::format::header::MAX_SIZE)
+            .await
             .unwrap()
-            .contains_key(&v.snapshot_catalog_name())
+            .is_some()
     );
     assert_eq!(report.snapshots, 0);
 }
@@ -313,7 +312,10 @@ async fn failed_restore_entry_publication_keeps_snapshot_and_current_namespace()
     );
     assert!(v.lookup(v.root, "failed").await.unwrap().is_none());
     assert_eq!(v.list_snapshots().await.unwrap(), [info]);
-    assert!(sweep(&v).await.deleted_objects > 0);
+    {
+        let report = sweep(&v).await;
+        assert!(report.deleted_objects + report.namespace_versions_deleted > 0);
+    }
 }
 
 #[tokio::test]
@@ -321,7 +323,7 @@ async fn missing_or_corrupt_catalog_and_missing_snapshot_inode_abort_gc_before_d
     let server = Server::new();
     let v = volume(&server, 1).await;
     let info = v.create_snapshot("saved", offline()).await.unwrap();
-    let key = v.snapshot_catalog_name();
+    let key = v.physical_name(&v.snapshot_catalog_name()).await;
     let catalog = server.state.objects.lock().unwrap().remove(&key).unwrap();
     let deletes = server.state.delete_started.load(Ordering::SeqCst);
     assert!(
@@ -349,12 +351,8 @@ async fn missing_or_corrupt_catalog_and_missing_snapshot_inode_abort_gc_before_d
     );
     server.state.objects.lock().unwrap().insert(key, catalog);
     let view = v.snapshot_volume(&info);
-    server
-        .state
-        .objects
-        .lock()
-        .unwrap()
-        .remove(&view.inode_name(&view.root).unwrap());
+    let key = v.physical_name(&view.inode_name(&view.root).unwrap()).await;
+    server.state.objects.lock().unwrap().remove(&key);
     assert!(
         v.collect_garbage(GcOptions {
             delete: true,
@@ -382,13 +380,10 @@ async fn catalog_ciphertext_cannot_be_moved_to_another_volume_or_prefix() {
     )
     .await
     .unwrap();
-    let data = server.state.objects.lock().unwrap()[&a.snapshot_catalog_name()].clone();
-    server
-        .state
-        .objects
-        .lock()
-        .unwrap()
-        .insert(b.snapshot_catalog_name(), data);
+    let a_key = a.physical_name(&a.snapshot_catalog_name()).await;
+    let b_key = b.physical_name(&b.snapshot_catalog_name()).await;
+    let data = server.state.objects.lock().unwrap()[&a_key].clone();
+    server.state.objects.lock().unwrap().insert(b_key, data);
     assert!(b.list_snapshots().await.is_err());
 }
 
@@ -458,18 +453,17 @@ async fn source_etag_change_during_copy_prevents_snapshot_publication() {
     wait_for(|| server.state.started.load(Ordering::SeqCst) > started).await;
     // Deliberately violate offline operation after scanning but during metadata
     // upload. Even equal contents with a changed ETag must abort this capture.
-    server
-        .state
-        .objects
-        .lock()
-        .unwrap()
-        .get_mut(&v.inode_name(&v.root).unwrap())
-        .unwrap()
-        .1 = "\"changed-during-copy\"".into();
+    let loaded = v.load(v.root).await.unwrap();
+    let mut body = loaded.body.clone();
+    body.generation += 1;
+    v.publish(&loaded, &body, Some(&loaded.etag)).await.unwrap();
     server.release();
     assert!(matches!(task.await.unwrap(), Err(Error::Conflict)));
     assert!(v.list_snapshots().await.unwrap().is_empty());
-    assert!(sweep(&v).await.deleted_objects > 0);
+    {
+        let report = sweep(&v).await;
+        assert!(report.deleted_objects + report.namespace_versions_deleted > 0);
+    }
 }
 
 #[tokio::test]

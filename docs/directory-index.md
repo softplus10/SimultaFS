@@ -4,7 +4,7 @@ Small directories retain the existing `SMTFSDIR` v1 sorted inline payload, at
 most 1,024 entries and 64 KiB encoded. An edit exceeding either bound promotes
 the directory to an immutable B+tree. Names remain UTF-8 and 1–255 bytes.
 
-The directory inode still uses inode v11 with Inline content. A `SMTFSDIR` v2
+The directory inode still uses inode v12 with Inline content. A `SMTFSDIR` v2
 root descriptor replaces the v1 payload for indexed directories:
 
 ```
@@ -36,44 +36,19 @@ affected leaf and its ancestor path into new immutable objects; overfull pages
 split. Empty pages are pruned and a root with one remaining child collapses.
 Deletion does not eagerly redistribute or merge partially populated pages.
 
-After all new pages have uploaded, one ETag-conditional directory inode PUT
-publishes the root. Only a confirmed successful CAS permits deleting excluded
-pages. A stale writer retries against the latest root instead of restoring an
-old page reference. A 404 while reading a superseded tree reloads the inode and
-retries, bounded to 16 attempts. A missing page still referenced by an unchanged
-current inode is an I/O error.
-
-Namespace operations retain their existing inode-local lease rules. Batched
-edits, including same-directory rename/replacement, stage path copies and publish
-them with one exact lease ETag CAS. Cross-directory rename still publishes the
-destination first and is not atomic across parents. Ancestry checks still visit
-the affected directory subtree under the topology lease.
+New pages and directory inode revisions are staged in the same [namespace
+transaction](atomic-namespace.md). A single namespace-root CAS publishes every
+parent and link-count change, including cross-directory rename. Retired physical
+metadata remains available until exclusive offline GC.
 
 Full directory listing remains O(number of pages). FUSE directory handles use
 bounded name cursors and read at most 128 entries per batch; the bulk Volume::list
-API still materializes the entry list for callers that request it. The bulk `write_leased_directory` API rebuilds an index;
+API still materializes the entry list for callers that request it. A bulk directory replacement rebuilds an index;
 ordinary namespace callbacks use path edits. There is no interrupted-operation
 recovery or online orphan sweep. Unpublished pages and failed cleanup can leak
 objects; an [offline collector](garbage-collection.md) can reclaim them.
 
 ## Compatibility
 
-Header v4, inode v11, inline directory v1 and data chunk v2 remain unchanged.
-New clients read existing inline volumes and promote directories when necessary.
-Older clients reject directory v2 payloads; do not mix them with indexed writers.
-File extents and mutation history use a separate [file index](file-index.md).
-
-## Validation
-
-Loopback tests build a 4,100-entry height-two tree, bound lookup request count,
-split a full leaf/branch without rewriting the whole directory, and check failed
-page upload/publication, stale CAS, empty-leaf pruning and root collapse. Indexed
-namespace tests cover rename within/across parents, hard links, subdirectories
-and concurrent creates. Codec tests reject invalid bounds, ordering, truncation
-and trailing bytes.
-
-The real MinIO/FUSE runner creates 1,200 files through three mounts, checks
-boundary lookups, listing, rename and unlink, then replaces the password while
-mounts are active. The old password is rejected and a new-password remount reads
-the indexed directory. Password tests also verify unchanged file objects and
-master/naming keys, preserved existing mounts and one winner for competing changes.
+Header v5/inode v12 require a fresh volume. Directory payload v1/v2 and file-index
+payloads retain their encodings inside the new immutable namespace storage.

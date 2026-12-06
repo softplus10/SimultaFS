@@ -167,7 +167,7 @@ impl Volume {
             suite: self.suite.clone(),
             writer: self.writer,
             resources: self.resources.clone(),
-            packs: super::packs::PackWriter::default(),
+            packs: Arc::default(),
         })
     }
 
@@ -234,7 +234,6 @@ impl Volume {
             );
             let mut body = source.body;
             body.id = ids[&id];
-            body.lease = None;
             let mut loaded = Loaded {
                 body,
                 object_extensions: source.object_extensions,
@@ -261,7 +260,7 @@ impl Volume {
         self.check_tree_etags(tree).await
     }
 
-    pub async fn create_snapshot(
+    async fn create_snapshot_inner(
         &self,
         name: &str,
         options: SnapshotOptions,
@@ -308,7 +307,7 @@ impl Volume {
         Ok(info)
     }
 
-    pub async fn delete_snapshot(&self, id: [u8; 16], options: SnapshotOptions) -> Result<()> {
+    async fn delete_snapshot_inner(&self, id: [u8; 16], options: SnapshotOptions) -> Result<()> {
         options.check()?;
         self.validate_snapshot_header().await?;
         let LoadedCatalog {
@@ -328,7 +327,7 @@ impl Volume {
 
     /// Restore the complete saved tree under one new directory, with fresh inode
     /// IDs/keys and private index pages. Preserve saved metadata and hard links.
-    pub async fn restore_snapshot(
+    async fn restore_snapshot_inner(
         &self,
         id: [u8; 16],
         parent: [u8; 16],
@@ -374,5 +373,38 @@ impl Volume {
         )
         .await?;
         Ok(loaded)
+    }
+}
+
+impl Volume {
+    pub async fn create_snapshot(
+        &self,
+        name: &str,
+        options: SnapshotOptions,
+    ) -> Result<SnapshotInfo> {
+        self.transaction_once(|v| async move { v.create_snapshot_inner(name, options).await })
+            .await
+    }
+}
+
+impl Volume {
+    pub async fn delete_snapshot(&self, id: [u8; 16], options: SnapshotOptions) -> Result<()> {
+        self.transaction_once(|v| async move { v.delete_snapshot_inner(id, options).await })
+            .await
+    }
+}
+
+impl Volume {
+    pub async fn restore_snapshot(
+        &self,
+        id: [u8; 16],
+        parent: [u8; 16],
+        name: &str,
+        options: SnapshotOptions,
+    ) -> Result<Loaded> {
+        self.transaction(
+            |v| async move { v.restore_snapshot_inner(id, parent, name, options).await },
+        )
+        .await
     }
 }

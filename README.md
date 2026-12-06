@@ -133,7 +133,7 @@ compatibility and shares an SDK HTTP connection pool across clones.
 
 The [directory/Drive request profile](docs/benchmarks/directory-drive-2026-12-06.md)
 records actual S3 and Drive request counts and timings, conditional metadata
-revalidation, and final-directory-CAS lease release.
+revalidation. The new [atomic namespace](docs/atomic-namespace.md) supersedes its lease protocol.
 
 ```sh
 cargo fmt --all -- --check
@@ -154,9 +154,9 @@ compatibility requires running `s3 check` with that provider's endpoint and cred
 
 ## Object formats and encryption
 
-- [Header v4](docs/header-format.md): password keyslots, protected root inode ID
+- [Header v5](docs/header-format.md): password keyslots, protected root inode ID
   and filesystem-wide inode naming configuration.
-- [Inode v11/UUID data packs](docs/object-format.md): wrapped per-inode key, common
+- [Inode v12/UUID data packs](docs/object-format.md): wrapped per-inode key, common
   inode/data encryption profile, inline data or partial-record slice extents.
   UUID-named packs contain independent nonce/ciphertext/tag records; private
   metadata pages retain keyed allocation/index names.
@@ -179,17 +179,18 @@ not received a security audit.
 
 ### Storage format stability
 
-The current wire formats are frozen as the baseline SimultaFS storage schema:
+The current storage schema intentionally breaks compatibility with previous volumes:
 
-- Header `SMTFSHDR` / `SMTFSCFG` v4 ([header-format.md](docs/header-format.md))
-- Inode `SMTFSINO` / `SMTFSINB` v11 and data-chunk / pack-record v2 ([object-format.md](docs/object-format.md), [data-packs.md](docs/data-packs.md))
+- Header `SMTFSHDR` / `SMTFSCFG` v5 ([header-format.md](docs/header-format.md))
+- Inode `SMTFSINO` / `SMTFSINB` v12 and data-chunk / pack-record v2 ([object-format.md](docs/object-format.md), [data-packs.md](docs/data-packs.md))
 - Directory payload `SMTFSDIR` v1/v2 and directory page `SMTFSDPG` v1 ([directory-index.md](docs/directory-index.md))
+- Namespace root/radix pages v1 ([atomic-namespace.md](docs/atomic-namespace.md))
 - File index page `SMTFSFPG` v4 ([file-index.md](docs/file-index.md))
 - Snapshot catalog `SMTFSSCT` / `SMTFSSCO` v2 ([offline-snapshots.md](docs/offline-snapshots.md))
 
 Filenames are fixed as UTF-8 (1–255 bytes) and inode kinds are fixed to regular
 files, directories and symlinks (no FIFO/socket/device `mknod` kinds). Earlier
-pre-freeze experimental versions (header v1–v3, inode v1–v10, file-index v1–v3,
+pre-freeze experimental versions (header v1–v4, inode v1–v11, file-index v1–v3,
 snapshot catalog v1) remain rejected. Future format additions should prefer
 forward-compatible `Extension` records, new algorithm IDs, versioned frames or
 separate reserved object namespaces, and any breaking version bump requires a
@@ -257,22 +258,22 @@ disk I/O. Results measure CPU/allocation costs, not NAS throughput.
 
 - Per-file inodes and independent encrypted data chunks.
 - Inline data in inode objects for small files.
-- Immutable chunk uploads followed by an ETag-conditional inode PUT.
+- Immutable data/metadata uploads followed by one atomic namespace root CAS.
 - Metadata conflict detection, merge, and retry.
 - Client-side encryption of object names and contents.
 
 Rename, rmdir, hard links, symlinks and object-free sparse ranges are implemented.
 Whole-file [COW clones](docs/copy-on-write.md) use `simultafs clone SOURCE DESTINATION`
 within one volume, reusing committed data records with private inode keys/index pages.
-Cross-directory rename is destination-first rather than atomic across directories.
-Master-key lifecycle workflows and online orphan/inode reclamation remain separate work. Interrupted
-namespace operations are intentionally not recovered.
+Cross-directory rename, mkdir and link-count changes commit atomically through the
+[namespace root CAS](docs/atomic-namespace.md). Header v5/inode v12 are a breaking
+format change: recreate a fresh volume or export/import with separate old/new clients.
+Online orphan reclamation remains separate work.
 
 ## License
 
 [The Unlicense](LICENSE). Dependencies retain their respective licenses.
 
-[Directory leases](docs/directory-leases.md) store an expiring holder in the encrypted
-inode and fence updates with its ETag. There is no operation ID or interrupted-operation
-recovery. FUSE namespace callbacks use these leases; directory topology changes
-also take the root inode lease to serialize ancestry checks.
+[Atomic namespace transactions](docs/atomic-namespace.md) replace all directory
+leases with immutable metadata path copies and one root CAS. The existing file
+byte-range merge policy remains in force.

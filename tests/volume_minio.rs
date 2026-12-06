@@ -404,74 +404,6 @@ async fn three_clients_merge_disjoint_slices_and_validate_reader_snapshot() {
     std::fs::remove_dir(cache).unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires a disposable real S3/MinIO bucket"]
-async fn directory_lease_excludes_other_clients_until_release() {
-    let c = connection();
-    let prefix = prefix();
-    let a = Volume::format(
-        c.clone(),
-        prefix.clone(),
-        b"lease test",
-        WriterPolicy {
-            chunk_size: 128 * 1024,
-            parallelism: 4,
-            ..WriterPolicy::default()
-        },
-    )
-    .await
-    .unwrap();
-    let b = Volume::open(
-        c.clone(),
-        prefix.clone(),
-        b"lease test",
-        None,
-        WriterPolicy {
-            chunk_size: 128 * 1024,
-            parallelism: 4,
-            ..WriterPolicy::default()
-        },
-    )
-    .await
-    .unwrap();
-    let other = Volume::open(
-        c,
-        prefix,
-        b"lease test",
-        None,
-        WriterPolicy {
-            chunk_size: 128 * 1024,
-            parallelism: 4,
-            ..WriterPolicy::default()
-        },
-    )
-    .await
-    .unwrap();
-    let (left, right) = tokio::join!(
-        a.acquire_directory_lease(a.root),
-        b.acquire_directory_lease(b.root)
-    );
-    assert_eq!(usize::from(left.is_ok()) + usize::from(right.is_ok()), 1);
-    let mut holder = left.or(right).unwrap();
-    assert!(matches!(
-        other.create(other.root, "blocked", inode::FILE).await,
-        Err(Error::Conflict)
-    ));
-    a.renew_directory_lease(&mut holder, Duration::from_secs(30))
-        .await
-        .unwrap();
-    a.write_leased_directory(&mut holder, &Directory::default())
-        .await
-        .unwrap();
-    b.release_directory_lease(holder).await.unwrap();
-    other
-        .create(other.root, "after-release", inode::FILE)
-        .await
-        .unwrap();
-    assert_eq!(a.list(a.root).await.unwrap()[0].name, "after-release");
-    assert!(b.load(b.root).await.unwrap().body.lease.is_none());
-}
-
 #[test]
 #[ignore = "requires a disposable real S3/MinIO bucket"]
 fn key_administration_cli_roundtrip_and_private_header_backups() {
@@ -687,4 +619,39 @@ fn key_administration_cli_roundtrip_and_private_header_backups() {
     );
     success(call("header-backup", &["--output", "restored.backup"]));
     assert_eq!(fs::read(directory.join("restored.backup")).unwrap(), backup);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a disposable real S3/MinIO bucket"]
+async fn atomic_namespace_independent_clients_keep_all_creates_and_prevent_move_cycles() {
+    let prefix = prefix();
+    let writer = WriterPolicy::default();
+    let a = Volume::format(connection(), prefix.clone(), b"atomic namespace", writer)
+        .await
+        .unwrap();
+    let b = Volume::open(connection(), prefix, b"atomic namespace", None, writer)
+        .await
+        .unwrap();
+    let (left, right) = tokio::join!(
+        a.create(a.root, "left", inode::DIRECTORY),
+        b.create(b.root, "right", inode::DIRECTORY)
+    );
+    let left = left.unwrap().body.id;
+    let right = right.unwrap().body.id;
+    assert_eq!(a.list(a.root).await.unwrap().len(), 2);
+    assert_eq!(b.load(b.root).await.unwrap().body.nlink, 4);
+    let (x, y) = tokio::join!(
+        a.rename(a.root, "left", right, "left", false),
+        b.rename(b.root, "right", left, "right", false)
+    );
+    assert_eq!(usize::from(x.is_ok()) + usize::from(y.is_ok()), 1);
+    assert_eq!(a.list(a.root).await.unwrap().len(), 1);
+    assert_eq!(b.list(b.root).await.unwrap().len(), 1);
+    assert_eq!(a.load(a.root).await.unwrap().body.nlink, 3);
+    let (x, y) = tokio::join!(
+        a.create(a.root, "same", inode::DIRECTORY),
+        b.create(b.root, "same", inode::DIRECTORY)
+    );
+    assert_eq!(usize::from(x.is_ok()) + usize::from(y.is_ok()), 1);
+    assert_eq!(a.list(a.root).await.unwrap(), b.list(b.root).await.unwrap());
 }

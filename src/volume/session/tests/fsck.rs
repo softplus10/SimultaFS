@@ -195,7 +195,7 @@ async fn interrupted_cross_dir_rename_dag_blocks_gc_until_fsck_repair_removes_du
 }
 
 #[tokio::test]
-async fn fsck_repairs_drifted_nlinks_stale_leases_and_missing_entries_preserving_indexed_files() {
+async fn repairs_directory_and_indexed_file_nlinks() {
     let server = Server::new();
     let (v, indexed_id) = super::scaling::large(&server).await;
 
@@ -245,9 +245,6 @@ async fn fsck_repairs_drifted_nlinks_stale_leases_and_missing_entries_preserving
         .await
         .unwrap();
 
-    // Leave a stale directory lease on root.
-    let _leaked_lease = v.acquire_directory_lease(v.root).await.unwrap();
-
     let report = v
         .fsck(FsckOptions {
             offline: true,
@@ -257,15 +254,12 @@ async fn fsck_repairs_drifted_nlinks_stale_leases_and_missing_entries_preserving
         .await
         .unwrap();
     assert_eq!(report.missing_entries, 1);
-    assert_eq!(report.stale_leases, 1);
     assert_eq!(report.nlink_mismatches, 1);
     assert_eq!(report.repaired_directories, 1);
     assert_eq!(report.repaired_inodes, 1);
     assert!(report.unrepairable_issues.is_empty());
 
     assert!(v.lookup(v.root, "ghost").await.unwrap().is_none());
-    let root_after = v.load(v.root).await.unwrap();
-    assert!(root_after.body.lease.is_none());
     let big_after = v.load(indexed_id).await.unwrap();
     // `scaling::large` links the file once, plus `big-1` and `big-2` = 3 links.
     assert_eq!(big_after.body.nlink, 3);
@@ -343,7 +337,7 @@ async fn unreadable_inode_preserves_parent_nlink() {
     let server = Server::new();
     let v = make_volume(&server).await;
     let sub = v.create(v.root, "sub", DIRECTORY).await.unwrap();
-    let key = v.inode_name(&sub.body.id).unwrap();
+    let key = v.physical_name(&v.inode_name(&sub.body.id).unwrap()).await;
     server
         .state
         .objects
@@ -426,40 +420,6 @@ async fn kind_mismatches_preserve_files_and_subtrees_through_gc() {
 }
 
 #[tokio::test]
-async fn online_check_ignores_active_leases_but_reports_expired_leases() {
-    let server = Server::new();
-    let v = make_volume(&server).await;
-    let sub = v.create(v.root, "sub", DIRECTORY).await.unwrap();
-    // Cover both the root and child-directory lease paths.
-    let _root_lease = v.acquire_directory_lease(v.root).await.unwrap();
-    let _sub_lease = v.acquire_directory_lease(sub.body.id).await.unwrap();
-    let before = server.state.objects.lock().unwrap().clone();
-    assert!(v.fsck(FsckOptions::default()).await.unwrap().is_clean());
-    let offline = v
-        .fsck(FsckOptions {
-            offline: true,
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-    assert_eq!(offline.stale_leases, 2);
-    assert_eq!(*server.state.objects.lock().unwrap(), before);
-    for id in [v.root, sub.body.id] {
-        let loaded = v.load(id).await.unwrap();
-        let mut body = loaded.body.clone();
-        body.lease.as_mut().unwrap().expires_at = crate::format::metadata::Timestamp::default();
-        body.generation += 1;
-        v.publish_raw(&loaded, &body, Some(&loaded.etag))
-            .await
-            .unwrap();
-    }
-    assert_eq!(
-        v.fsck(FsckOptions::default()).await.unwrap().stale_leases,
-        2
-    );
-}
-
-#[tokio::test]
 async fn unreadable_directory_preserves_directory_and_file_nlinks() {
     let server = Server::new();
     let v = make_volume(&server).await;
@@ -476,7 +436,6 @@ async fn unreadable_directory_preserves_directory_and_file_nlinks() {
     assert_eq!(v.load(file.body.id).await.unwrap().body.nlink, 2);
     assert_eq!(v.load(sub.body.id).await.unwrap().body.nlink, 3);
     // Independently safe lease repair still writes metadata in this run.
-    let _lease = v.acquire_directory_lease(v.root).await.unwrap();
     let report = v
         .fsck(FsckOptions {
             offline: true,
@@ -488,8 +447,7 @@ async fn unreadable_directory_preserves_directory_and_file_nlinks() {
     assert!(!report.unrepairable_issues.is_empty());
     assert_eq!(report.nlink_mismatches, 0);
     assert_eq!(report.repaired_inodes, 0);
-    assert_eq!(report.repaired_directories, 1);
-    assert!(v.load(v.root).await.unwrap().body.lease.is_none());
+    assert_eq!(report.repaired_directories, 0);
     assert_eq!(v.load(file.body.id).await.unwrap().body.nlink, 2);
     assert_eq!(v.load(sub.body.id).await.unwrap().body.nlink, 3);
 }

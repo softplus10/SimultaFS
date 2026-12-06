@@ -1,4 +1,4 @@
-# Header format v4
+# Header format v5
 
 Frozen baseline header schema; pre-freeze experimental versions v1–v3 are rejected.
 The stable locator is the S3 object key `header` (under a caller-selected prefix).

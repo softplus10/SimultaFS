@@ -1,6 +1,8 @@
 # Directory operations through rclone / Google Drive
 
-Measured on 2026-12-06 (Asia/Tokyo). Baseline: `9bce271`; candidate: this PR.
+Measured on 2026-12-06 (Asia/Tokyo). Baseline: `9bce271`; candidate: `4f726db` (the earlier lease-based optimization).
+These are historical results; current format/publication uses
+[atomic namespace transactions](../atomic-namespace.md).
 The [aggregate JSON](directory-drive-2026-12-06.json) contains every measured
 phase, S3 status count, Drive method count and request latency summary.
 

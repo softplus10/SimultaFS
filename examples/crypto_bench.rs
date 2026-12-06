@@ -76,7 +76,6 @@ fn main() {
         kind: FILE,
         generation: 1,
         metadata: Default::default(),
-        lease: None,
         deleted: false,
         nlink: 1,
 

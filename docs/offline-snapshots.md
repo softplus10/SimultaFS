@@ -97,10 +97,10 @@ Names and summaries are encrypted; ciphertext is bounded to the existing metadat
 limit. Duplicate names/IDs, invalid timestamps, nil IDs and zero inode counts fail
 validation before a catalog can be published.
 
-Saved trees retain inode v11, file-index page v4, directory payload v1/v2 and
+Saved trees retain inode v12, file-index page v4, directory payload v1/v2 and
 metadata chunk v2. Each saved inode receives a fresh metadata key. Existing body
 IDs are retained within the snapshot namespace, so hard links keep their identity.
-Operational directory leases are cleared. File mutation history and POSIX metadata
+File mutation history and POSIX metadata
 are preserved. Private index pages are rebuilt rather than retaining live pages
 that normal writers can delete. Inode/page AEAD binds the actual snapshot object
 key; encrypted objects are resealed, never byte-copied to another S3 key.
@@ -126,19 +126,13 @@ cryptographic primitive is introduced.
 4. Authenticate the completed saved tree and validate its references/summaries;
    recheck original ETags, then publish the catalog entry with one exact CAS.
 
-The catalog entry is the completion marker. Before that CAS, private metadata is
-unreachable and collectible. Concurrent administrators can cause EAGAIN/conflict;
-catalog changes are not silently rebased or overwritten. A timeout can still have
-an uncertain publication result: list snapshots before retrying a failed operation.
-
-ETag checks detect some violations of offline operation; they do not establish an
-online snapshot protocol or freeze clients. Namespace operations retain their
-existing destination-first rename and separate nlink update semantics. Capturing
-an already interrupted namespace operation does not repair it.
+The catalog and copied tree commit together through the [namespace root
+CAS](atomic-namespace.md). Concurrent metadata changes abort an offline scan;
+large scans can hit the transaction's bounded read/write sets. Failed preparations
+are reclaimed by offline namespace GC. All clients must remain stopped.
 
 Restore scans/authenticates the saved tree, copies it under fresh live inode IDs,
-remaps directory entries once per original inode and checks source ETags. It
-attaches the new root with one destination-parent CAS only after the copies finish.
+remaps directory entries once per original inode and checks source ETags. The copied metadata and destination attachment publish together with one namespace-root CAS.
 Failures can leave unreachable objects for GC. Existing destination names are
 never overwritten, and no live volume-root switch is performed.
 

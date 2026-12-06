@@ -1,6 +1,5 @@
-//! Conditional namespace edits. Cross-directory rename is destination-first;
-//! interrupted changes are intentionally not recovered.
-use super::{Error, Lease, Loaded, Result, Volume, cas_backoff, retry_cas};
+//! Atomic namespace edits over one immutable root snapshot.
+use super::{Error, Loaded, Result, Volume, cas_backoff, retry_cas};
 use crate::{
     crypto,
     format::{
@@ -22,69 +21,22 @@ pub(super) fn validate_name(name: &str) -> Result<()> {
     .encode()?;
     Ok(())
 }
-fn guard(leases: &mut [Lease], id: [u8; 16]) -> Result<&mut Lease> {
-    leases
-        .iter_mut()
-        .find(|l| l.inode().body.id == id)
-        .ok_or(Error::Invalid)
-}
-fn check(leases: &[Lease]) -> Result<()> {
-    for l in leases {
-        l.check_owner_time()?;
-    }
-    Ok(())
-}
 impl Volume {
-    async fn lock_directories(
+    pub(super) async fn edit_entry(
         &self,
-        ids: impl IntoIterator<Item = [u8; 16]>,
-    ) -> Result<Vec<Lease>> {
-        let ids: BTreeSet<_> = ids.into_iter().collect();
-        retry_cas(|attempt| {
-            let ids = &ids;
-            async move {
-                let mut held = Vec::new();
-                let mut failure = None;
-                for id in ids {
-                    match self.acquire_directory_lease(*id).await {
-                        Ok(l) => held.push(l),
-                        Err(e) => {
-                            failure = Some(e);
-                            break;
-                        }
-                    }
-                }
-                if failure.is_none() {
-                    return Ok(Some(held));
-                }
-                for l in held.into_iter().rev() {
-                    let _ = self.release_directory_lease(l).await;
-                }
-                match failure.unwrap() {
-                    Error::Conflict => {
-                        cas_backoff(attempt).await;
-                        Ok(None)
-                    }
-                    e => Err(e),
-                }
-            }
+        parent: [u8; 16],
+        name: &str,
+        expected: Option<Entry>,
+        next: Option<Entry>,
+    ) -> Result<()> {
+        self.transaction(|v| {
+            let expected = expected.clone();
+            let next = next.clone();
+            async move { v.edit_entry_inner(parent, name, expected, next).await }
         })
         .await
     }
-    async fn unlock_directories(&self, held: Vec<Lease>, result: Result<()>) -> Result<()> {
-        let mut failure = None;
-        for l in held.into_iter().rev() {
-            if let Err(e) = self.release_directory_lease(l).await {
-                failure.get_or_insert(e);
-            }
-        }
-        result?;
-        if let Some(e) = failure {
-            return Err(e);
-        }
-        Ok(())
-    }
-    pub(super) async fn edit_entry(
+    async fn edit_entry_inner(
         &self,
         parent: [u8; 16],
         name: &str,
@@ -160,7 +112,7 @@ impl Volume {
         )
         .await
     }
-    pub async fn create_with_metadata(
+    async fn create_with_metadata_inner(
         &self,
         parent: [u8; 16],
         name: &str,
@@ -175,7 +127,7 @@ impl Volume {
     }
     /// Apply POSIX setgid inheritance and reuse that parent read for lookup.
     /// The caller supplies the requested metadata after applying its umask.
-    pub async fn create_inheriting_metadata(
+    async fn create_inheriting_metadata_inner(
         &self,
         parent: [u8; 16],
         name: &str,
@@ -228,23 +180,10 @@ impl Volume {
             id: loaded.body.id,
             kind,
         };
-        if kind == inode::DIRECTORY {
-            let mut held = self.lock_directories([self.root, parent]).await?;
-            let index = held
-                .iter()
-                .position(|l| l.inode().body.id == parent)
-                .ok_or(Error::Invalid)?;
-            let parent_lease = held.remove(index);
-            let result = self
-                .finish_directory_edit(parent_lease, &[(name, None, Some(e))])
-                .await;
-            self.unlock_directories(held, result).await?;
-        } else {
-            self.edit_entry(parent, name, None, Some(e)).await?;
-        }
+        self.edit_entry(parent, name, None, Some(e)).await?;
         Ok(loaded)
     }
-    pub async fn symlink(
+    async fn symlink_inner(
         &self,
         parent: [u8; 16],
         name: &str,
@@ -297,7 +236,7 @@ impl Volume {
         })
         .await
     }
-    pub async fn link(&self, id: [u8; 16], parent: [u8; 16], name: &str) -> Result<Loaded> {
+    async fn link_inner(&self, id: [u8; 16], parent: [u8; 16], name: &str) -> Result<Loaded> {
         validate_name(name)?;
         let l = self.load(id).await?;
         if l.body.kind == inode::DIRECTORY {
@@ -325,7 +264,7 @@ impl Volume {
         }
         self.load(id).await
     }
-    pub async fn unlink(&self, parent: [u8; 16], name: &str) -> Result<()> {
+    async fn unlink_inner(&self, parent: [u8; 16], name: &str) -> Result<()> {
         let e = self.lookup(parent, name).await?.ok_or(Error::Missing)?;
         if e.kind == inode::DIRECTORY {
             return Err(Error::IsDirectory);
@@ -334,29 +273,27 @@ impl Volume {
         self.change_links(e.id, -1).await?;
         Ok(())
     }
-    pub async fn rmdir(&self, parent: [u8; 16], name: &str) -> Result<()> {
+    async fn rmdir_inner(&self, parent: [u8; 16], name: &str) -> Result<()> {
         validate_name(name)?;
         let e = self.lookup(parent, name).await?.ok_or(Error::Missing)?;
         if e.kind != inode::DIRECTORY {
             return Err(Error::NotDirectory);
         }
-        let mut held = self.lock_directories([self.root, parent, e.id]).await?;
-        let result = async {
-            if self
-                .lookup_loaded(guard(&mut held, parent)?.inode(), name)
-                .await?
-                != Some(e.clone())
-            {
-                return Err(Error::Conflict);
-            }
-            check(&held)?;
-            self.retire_directory(guard(&mut held, e.id)?).await?;
-            check(&held)?;
-            self.edit_leased_directory(guard(&mut held, parent)?, &[(name, Some(e), None)])
-                .await
+        let loaded = self.load_writable(e.id).await?;
+        self.retire_directory(&loaded).await?;
+        self.edit_entry(parent, name, Some(e), None).await
+    }
+    async fn retire_directory(&self, loaded: &Loaded) -> Result<()> {
+        if !self.directory_is_empty(loaded)? {
+            return Err(Error::NotEmpty);
         }
-        .await;
-        self.unlock_directories(held, result).await
+        let mut body = loaded.body.clone();
+        body.deleted = true;
+        body.nlink = 0;
+        body.generation = body.generation.checked_add(1).ok_or(Error::TooLarge)?;
+        body.metadata.ctime = Timestamp::now();
+        self.publish(loaded, &body, Some(&loaded.etag)).await?;
+        Ok(())
     }
     async fn directory_tree(&self, root: [u8; 16]) -> Result<BTreeSet<[u8; 16]>> {
         let mut todo = vec![root];
@@ -390,7 +327,7 @@ impl Volume {
             .await?;
         Ok(())
     }
-    pub async fn rename_entry(
+    async fn rename_entry_inner(
         &self,
         parent: [u8; 16],
         name: &str,
@@ -427,97 +364,124 @@ impl Volume {
         if tree.contains(&new_parent) {
             return Err(Error::Invalid);
         }
-        let mut ids = vec![parent, new_parent];
-        if topology {
-            ids.push(self.root);
-            ids.extend(tree.iter().copied());
-        }
         if let Some(t) = &target
             && t.kind == inode::DIRECTORY
         {
-            ids.push(t.id);
+            self.retire_directory(&self.load_writable(t.id).await?)
+                .await?;
         }
-        let mut held = self.lock_directories(ids).await?;
-        let result = async {
-            if self
-                .lookup_loaded(guard(&mut held, parent)?.inode(), name)
-                .await?
-                != Some(source.clone())
-                || self
-                    .lookup_loaded(guard(&mut held, new_parent)?.inode(), new_name)
-                    .await?
-                    != target
-            {
-                return Err(Error::Conflict);
-            }
-            if topology {
-                let current_tree = self.directory_tree(source.id).await?;
-                if current_tree.contains(&new_parent) {
-                    return Err(Error::Invalid);
-                }
-                if current_tree != tree {
-                    return Err(Error::Conflict);
-                }
-            }
-            check(&held)?;
-            if let Some(t) = &target
-                && t.kind == inode::DIRECTORY
-                && !self.directory_is_empty(guard(&mut held, t.id)?.inode())?
-            {
-                return Err(Error::NotEmpty);
-            }
-            let moved = Entry {
-                name: new_name.into(),
-                ..source.clone()
-            };
-            if parent == new_parent {
-                check(&held)?;
-                self.edit_leased_directory(
-                    guard(&mut held, parent)?,
-                    &[
-                        (name, Some(source.clone()), None),
-                        (new_name, target.clone(), Some(moved)),
-                    ],
-                )
-                .await?;
-            } else {
-                check(&held)?;
-                self.edit_leased_directory(
-                    guard(&mut held, new_parent)?,
-                    &[(new_name, target.clone(), Some(moved))],
-                )
-                .await?;
-                check(&held)?;
-                self.edit_leased_directory(
-                    guard(&mut held, parent)?,
-                    &[(name, Some(source.clone()), None)],
-                )
-                .await?;
-            }
-            if let Some(t) = &target
-                && t.kind == inode::DIRECTORY
-            {
-                check(&held)?;
-                self.retire_directory(guard(&mut held, t.id)?).await?;
-            }
-            if source.kind != inode::DIRECTORY {
-                self.change_links(source.id, 0).await?;
-            } else {
-                check(&held)?;
-                self.touch_directory(guard(&mut held, source.id)?).await?;
-            }
-            if let Some(t) = &target
-                && t.kind != inode::DIRECTORY
-            {
-                self.change_links(t.id, -1).await?;
-            }
-            Ok(())
+        let moved = Entry {
+            name: new_name.into(),
+            ..source.clone()
+        };
+        self.edit_entry(parent, name, Some(source.clone()), None)
+            .await?;
+        self.edit_entry(new_parent, new_name, target.clone(), Some(moved))
+            .await?;
+        self.change_links(source.id, 0).await?;
+        if let Some(t) = &target
+            && t.kind != inode::DIRECTORY
+        {
+            self.change_links(t.id, -1).await?;
         }
-        .await;
-        self.unlock_directories(held, result).await?;
         Ok(Entry {
             name: new_name.into(),
             ..source
         })
+    }
+}
+
+impl Volume {
+    pub async fn create_with_metadata(
+        &self,
+        parent: [u8; 16],
+        name: &str,
+        kind: u8,
+        metadata: Metadata,
+    ) -> Result<Loaded> {
+        self.transaction(|v| {
+            let metadata = metadata.clone();
+            async move {
+                v.create_with_metadata_inner(parent, name, kind, metadata.clone())
+                    .await
+            }
+        })
+        .await
+    }
+}
+
+impl Volume {
+    pub async fn create_inheriting_metadata(
+        &self,
+        parent: [u8; 16],
+        name: &str,
+        kind: u8,
+        metadata: Metadata,
+    ) -> Result<Loaded> {
+        self.transaction(|v| {
+            let metadata = metadata.clone();
+            async move {
+                v.create_inheriting_metadata_inner(parent, name, kind, metadata.clone())
+                    .await
+            }
+        })
+        .await
+    }
+}
+
+impl Volume {
+    pub async fn symlink(
+        &self,
+        parent: [u8; 16],
+        name: &str,
+        target: &[u8],
+        metadata: Metadata,
+    ) -> Result<Loaded> {
+        self.transaction(|v| {
+            let metadata = metadata.clone();
+            async move {
+                v.symlink_inner(parent, name, target, metadata.clone())
+                    .await
+            }
+        })
+        .await
+    }
+}
+
+impl Volume {
+    pub async fn link(&self, id: [u8; 16], parent: [u8; 16], name: &str) -> Result<Loaded> {
+        self.transaction(|v| async move { v.link_inner(id, parent, name).await })
+            .await
+    }
+}
+
+impl Volume {
+    pub async fn unlink(&self, parent: [u8; 16], name: &str) -> Result<()> {
+        self.transaction(|v| async move { v.unlink_inner(parent, name).await })
+            .await
+    }
+}
+
+impl Volume {
+    pub async fn rmdir(&self, parent: [u8; 16], name: &str) -> Result<()> {
+        self.transaction(|v| async move { v.rmdir_inner(parent, name).await })
+            .await
+    }
+}
+
+impl Volume {
+    pub async fn rename_entry(
+        &self,
+        parent: [u8; 16],
+        name: &str,
+        new_parent: [u8; 16],
+        new_name: &str,
+        no_replace: bool,
+    ) -> Result<Entry> {
+        self.transaction(|v| async move {
+            v.rename_entry_inner(parent, name, new_parent, new_name, no_replace)
+                .await
+        })
+        .await
     }
 }

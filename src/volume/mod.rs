@@ -134,10 +134,10 @@ pub mod resources;
 pub use fsck::{FsckOptions, FsckReport};
 pub use gc::{GcOptions, GcReport};
 mod cow;
-mod lease;
+
 mod metadata;
 mod namespace;
-pub use lease::Lease;
+
 pub mod inode_cache;
 mod offline_snapshots;
 mod packs;
@@ -162,7 +162,7 @@ pub struct Volume {
     suite: Algorithm,
     pub writer: WriterPolicy,
     pub resources: Arc<resources::Resources>,
-    packs: packs::PackWriter,
+    packs: Arc<packs::PackWriter>,
 }
 #[derive(Clone)]
 pub struct Loaded {
@@ -184,6 +184,95 @@ fn pieces(body: &InodeBody) -> Vec<Piece> {
 }
 
 impl Volume {
+    /// Every operation observes one root and publishes its entire write set with one CAS.
+    pub(super) async fn transaction<T, F, Fut>(&self, operation: F) -> Result<T>
+    where
+        F: Fn(Arc<Self>) -> Fut,
+        Fut: std::future::Future<Output = Result<T>>,
+    {
+        if self.store.is_transaction_view() {
+            return operation(Arc::new(self.view(self.store.clone()))).await;
+        }
+        let namespace = self.store.namespace_store().ok_or(Error::Invalid)?;
+        for attempt in 0..CAS_ATTEMPTS {
+            let transaction = namespace.begin().await?;
+            let view = Arc::new(self.view(transaction.clone()));
+            let result = operation(view).await?;
+            if namespace.commit(&transaction).await? {
+                return Ok(result);
+            }
+            cas_backoff(attempt).await;
+        }
+        Err(Error::Conflict)
+    }
+    /// Offline administration fails on any concurrent metadata change; it never reruns a scan.
+    pub(super) async fn transaction_once<T, F, Fut>(&self, operation: F) -> Result<T>
+    where
+        F: Fn(Arc<Self>) -> Fut,
+        Fut: std::future::Future<Output = Result<T>>,
+    {
+        if self.store.is_transaction_view() {
+            return operation(Arc::new(self.view(self.store.clone()))).await;
+        }
+        let namespace = self.store.namespace_store().ok_or(Error::Invalid)?;
+        let transaction = namespace.begin().await?;
+        let result = operation(Arc::new(self.view(transaction.clone()))).await?;
+        if namespace.commit(&transaction).await? {
+            Ok(result)
+        } else {
+            Err(Error::Conflict)
+        }
+    }
+    #[cfg(test)]
+    async fn physical_name(&self, key: &str) -> String {
+        self.store
+            .namespace_store()
+            .unwrap()
+            .physical_name(key)
+            .await
+            .unwrap()
+    }
+    fn view(&self, store: Arc<dyn ObjectStore>) -> Self {
+        Self {
+            fs_id: self.fs_id,
+            root: self.root,
+            store,
+            prefix: self.prefix.clone(),
+            data_prefix: self.data_prefix.clone(),
+            master: SecretKey::from_bytes(self.master.0),
+            names: self.names.clone(),
+            suite: self.suite.clone(),
+            writer: self.writer,
+            resources: self.resources.clone(),
+            packs: self.packs.clone(),
+        }
+    }
+    pub(super) async fn load_writable(&self, id: [u8; 16]) -> Result<Loaded> {
+        let loaded = self.load(id).await?;
+        if loaded.body.deleted {
+            return Err(Error::Missing);
+        }
+        Ok(loaded)
+    }
+    #[cfg(test)]
+    async fn replace_directory(&self, id: [u8; 16], directory: &Directory) -> Result<()> {
+        self.transaction(|v| async move {
+            let loaded = v.load_writable(id).await?;
+            let (content, retired) = v.prepare_directory(&loaded, directory).await?;
+            let mut body = loaded.body.clone();
+            body.content = content;
+            body.nlink = 2 + directory
+                .entries
+                .iter()
+                .filter(|e| e.kind == inode::DIRECTORY)
+                .count() as u32;
+            body.generation += 1;
+            v.publish(&loaded, &body, Some(&loaded.etag)).await?;
+            v.delete_objects(retired).await;
+            Ok(())
+        })
+        .await
+    }
     pub(super) async fn delete_objects(&self, names: impl IntoIterator<Item = String>) {
         let mut jobs = tokio::task::JoinSet::new();
         let mut names = names.into_iter();
@@ -263,6 +352,19 @@ impl Volume {
             &suite,
             &kdf::argon2id::Parameters::recommended()?,
         )?;
+        let namespace = crate::storage::namespace::NamespaceStore::new(
+            store,
+            prefix.clone(),
+            header.filesystem_id,
+            kdf::derive(
+                &unlocked.master_key,
+                &header.filesystem_id,
+                kdf::Purpose::Namespace,
+            )?,
+            header.protected.algorithm.clone(),
+        );
+        namespace.initialize().await?;
+        let store: Arc<dyn ObjectStore> = Arc::new(namespace);
         let volume = Arc::new(Self {
             fs_id: header.filesystem_id,
             root,
@@ -274,7 +376,7 @@ impl Volume {
             suite,
             writer,
             resources: Arc::new(resources::Resources::default()),
-            packs: packs::PackWriter::default(),
+            packs: Arc::default(),
         });
         volume
             .create_inode(root, inode::DIRECTORY, metadata)
@@ -318,6 +420,19 @@ impl Volume {
         Self::validate_policy(&prefix, writer)?;
         let id = keys::select_slot(&header, slot)?;
         let unlocked = objects::unlock_header(&header, password, &id)?;
+        let namespace = crate::storage::namespace::NamespaceStore::new(
+            store,
+            prefix.clone(),
+            header.filesystem_id,
+            kdf::derive(
+                &unlocked.master_key,
+                &header.filesystem_id,
+                kdf::Purpose::Namespace,
+            )?,
+            header.protected.algorithm.clone(),
+        );
+
+        let store: Arc<dyn ObjectStore> = Arc::new(namespace);
         let volume = Arc::new(Self {
             fs_id: header.filesystem_id,
             root: unlocked.config.root_inode,
@@ -329,7 +444,7 @@ impl Volume {
             suite: header.protected.algorithm,
             writer,
             resources: Arc::new(resources::Resources::default()),
-            packs: packs::PackWriter::default(),
+            packs: Arc::default(),
         });
         volume.load(volume.root).await?;
         volume.read_snapshot_catalog().await?;
@@ -393,10 +508,6 @@ impl Volume {
         body: &InodeBody,
         expected: Option<&str>,
     ) -> Result<String> {
-        // Lease holders write through Lease; ordinary callers cannot bypass it.
-        if body.lease.is_some() || loaded.body.lease.is_some() {
-            return Err(Error::Conflict);
-        }
         self.publish_raw(loaded, body, expected).await
     }
     async fn publish_raw(
@@ -447,7 +558,6 @@ impl Volume {
                 kind,
                 generation: 0,
                 metadata,
-                lease: None,
                 deleted: false,
                 nlink: if kind == inode::DIRECTORY { 2 } else { 1 },
 
@@ -481,6 +591,10 @@ impl Volume {
         Err(Error::Conflict)
     }
     pub async fn list(&self, id: [u8; 16]) -> Result<Vec<Entry>> {
+        self.transaction(|v| async move { v.list_inner(id).await })
+            .await
+    }
+    async fn list_inner(&self, id: [u8; 16]) -> Result<Vec<Entry>> {
         self.read_consistent(id, |loaded| async move {
             Ok(self.directory(&loaded).await?.entries)
         })

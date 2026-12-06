@@ -1,9 +1,9 @@
 //! Offline namespace consistency checker and repairer.
 //!
-//! Detects and repairs interrupted namespace operations that block offline GC
+//! Detects and repairs invalid namespace state that blocks offline GC
 //! and snapshots (dangling references to deleted directories, doubly-linked
 //! directories from interrupted cross-directory renames, missing/mismatched
-//! directory entries, stale directory leases, and drifted link counts).
+//! directory entries and drifted link counts).
 //! Never deletes data packs; run offline GC after repair to reclaim orphans.
 use super::{Error, Loaded, Result, Volume, gc::Inventory, pieces};
 use crate::{
@@ -14,10 +14,7 @@ use crate::{
         inode::{self, InodeContent},
     },
 };
-use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
-    time::SystemTime,
-};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 #[derive(Clone, Copy, Debug)]
 pub struct FsckOptions {
@@ -46,7 +43,6 @@ pub struct FsckReport {
     pub missing_entries: usize,
     pub kind_mismatch_entries: usize,
     pub duplicate_dir_links: usize,
-    pub stale_leases: usize,
     pub nlink_mismatches: usize,
     pub unrepairable_issues: Vec<String>,
     pub repaired_directories: usize,
@@ -58,7 +54,6 @@ impl FsckReport {
             + self.missing_entries
             + self.kind_mismatch_entries
             + self.duplicate_dir_links
-            + self.stale_leases
             + self.nlink_mismatches
     }
     pub fn issues_found(&self) -> usize {
@@ -161,8 +156,8 @@ impl Volume {
     }
 
     /// Inspect live namespace consistency and optionally repair broken entries,
-    /// stale leases, and drifted link counts while all clients are stopped.
-    pub async fn fsck(&self, options: FsckOptions) -> Result<FsckReport> {
+    /// drifted link counts while all clients are stopped.
+    async fn fsck_inner(&self, options: FsckOptions) -> Result<FsckReport> {
         if options.max_objects == 0 || (options.repair && !options.offline) {
             return Err(Error::Invalid);
         }
@@ -185,17 +180,6 @@ impl Volume {
         {
             return Err(Error::Conflict);
         }
-        let now = SystemTime::now();
-        let has_stale_lease = |loaded: &Loaded| -> Result<bool> {
-            match &loaded.body.lease {
-                Some(lease) => Ok(options.offline || super::lease::can_take_over(lease, now)?),
-                None => Ok(false),
-            }
-        };
-        if has_stale_lease(&root_loaded)? {
-            report.stale_leases += 1;
-        }
-
         let mut traversal_complete = true;
         let mut visited_dirs = BTreeSet::from([self.root]);
         let mut queue = VecDeque::from([self.root]);
@@ -296,9 +280,6 @@ impl Volume {
                             continue;
                         }
                         if let Some(child) = loaded_child {
-                            if has_stale_lease(&child)? {
-                                report.stale_leases += 1;
-                            }
                             dir_inodes.insert(entry.id, child);
                         }
                         subdir_count = subdir_count.checked_add(1).ok_or(Error::TooLarge)?;
@@ -372,8 +353,7 @@ impl Volume {
         for (&dir_id, loaded) in &dir_inodes {
             let new_dir = dir_repairs.get(&dir_id);
             let new_nlink = dir_nlink_fixes.get(&dir_id).copied();
-            let clear_lease = loaded.body.lease.is_some();
-            if new_dir.is_none() && new_nlink.is_none() && !clear_lease {
+            if new_dir.is_none() && new_nlink.is_none() {
                 continue;
             }
             let mut body = loaded.body.clone();
@@ -387,7 +367,6 @@ impl Volume {
             if let Some(nlink) = new_nlink {
                 body.nlink = nlink;
             }
-            body.lease = None;
             body.generation = body.generation.checked_add(1).ok_or(Error::TooLarge)?;
             self.publish_raw(loaded, &body, Some(&loaded.etag)).await?;
             if !retired.is_empty() {
@@ -406,5 +385,12 @@ impl Volume {
         }
 
         Ok(report)
+    }
+}
+
+impl Volume {
+    pub async fn fsck(&self, options: FsckOptions) -> Result<FsckReport> {
+        self.transaction_once(|v| async move { v.fsck_inner(options).await })
+            .await
     }
 }

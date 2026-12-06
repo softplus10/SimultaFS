@@ -1,17 +1,17 @@
+Current format uses [atomic namespace publication](atomic-namespace.md), so crashes
+do not produce partial rename/rmdir/link states. The checks below remain useful for
+corruption, manual edits and validation. Repairs commit together through the root CAS.
+
 # Offline namespace check and repair (`fsck`)
 
 `simultafs fsck` inspects a volume's live namespace tree and can repair
-interrupted namespace operations while all clients are stopped.
+invalid namespace state while all clients are stopped.
 
-Because SimultaFS does not use a cross-object transaction journal, a crash or
-network failure during `rmdir`, cross-directory `rename`, `link`, or `unlink`
-can leave:
+The checker detects corruption or manually introduced invalid states:
 
-- a parent directory entry pointing to a retired (`deleted = true`) directory
-- a directory referenced from two parents after a destination-first cross-directory `rename`
-- a directory entry pointing to a missing or mismatched-kind inode
-- an expired/leftover directory lease on an inode
-- a drifted `nlink` count on files, symlinks, or directories
+- references to retired or missing directories/inodes
+- duplicate directory parents or mismatched entry kinds
+- drifted link counts
 
 Without repair, dangling deleted-directory references and doubly-linked
 directories cause [offline GC](garbage-collection.md) and
@@ -25,11 +25,8 @@ Read-only consistency check (modifies nothing; exits non-zero if any issue is fo
 simultafs fsck --prefix test/ --password-file /private/password
 ```
 
-Read-only checks can abort with an ETag conflict if objects change during the
-scan. Definitive results require stopping all writers; read-only mode does not
-provide a consistent online snapshot. Without `--offline`, only expired leases
-(including the clock margin) are reported as stale. With `--offline`, all remaining
-leases are treated as leftovers, even if their expiration time has not passed.
+Read-only checks observe one immutable metadata-root snapshot. Definitive pack
+integrity checks and all repairs require stopping writers and collectors.
 
 Offline repair (stop ALL mounts, mappings, uploaders, GC, and snapshot jobs first):
 
@@ -49,7 +46,7 @@ simultafs gc --prefix test/ --password-file /private/password --offline --delete
   canonical path is kept and the duplicate reference is removed.
 - **Incomplete traversal**: If a directory payload or inode cannot be read,
   `fsck` reports the failure and skips all link-count checks and repairs for that
-  run. Independently verified namespace and lease repairs may still proceed.
+  run. Independently verified namespace repairs may still proceed.
   File index or data-pack errors alone do not prevent link-count repair when the
   namespace traversal is complete. Resolve the reported errors and re-run `fsck`
   to check link counts.

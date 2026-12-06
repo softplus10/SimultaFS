@@ -7,7 +7,6 @@ mod fixture;
 mod fsck;
 mod garbage_collection;
 mod keys;
-mod leases;
 mod namespace;
 mod offline_snapshots;
 mod packs;
