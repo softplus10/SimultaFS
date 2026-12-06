@@ -84,10 +84,10 @@ complete read set (including negative reads and full-inventory roots). Known-sta
 operations retry without uploading anything. An unrelated winner can be rebased
 before the first upload. Races after preflight are still fenced by root CAS;
 read-set validation and prepared-subtree reuse remain necessary after a failed
-CAS. Rebasable losers wait a transaction-specific jitter interval based on
+CAS. After repeated contention (two failures), rebasable losers wait a transaction-specific jitter interval based on
 preparation cost, bounded to 3–502 ms, then refresh and validate again. A changed
 read set returns immediately: lookup errors such as EEXIST do not wait. Online
-operation retries stage their changes, then jitter before preflight so work made
+operation retries after two failures stage their changes, then jitter before preflight so work made
 stale while waiting is rejected without an upload. This reduces synchronized
 collision waves while preserving the root CAS as the sole publication point.
 

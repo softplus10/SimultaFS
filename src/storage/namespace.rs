@@ -644,16 +644,18 @@ impl NamespaceStore {
                 {
                     return Ok(false);
                 }
-                // Changed read sets return immediately (e.g. EEXIST on replay).
-                // Only work that can still rebase waits, then refreshes again so
-                // the sleep itself does not force publication against an old root.
-                transaction.backoff(preparation_started.elapsed()).await;
-                snapshot = self.snapshot().await?;
-                if !self
-                    .validate_reads(&snapshot, transaction, &reads, full_scan)
-                    .await?
-                {
-                    return Ok(false);
+                // A single collision is common even with two clients. Only
+                // repeated contention justifies waiting; refresh after the wait
+                // so it cannot force a CAS against a root made stale meanwhile.
+                if attempt > 1 {
+                    transaction.backoff(preparation_started.elapsed()).await;
+                    snapshot = self.snapshot().await?;
+                    if !self
+                        .validate_reads(&snapshot, transaction, &reads, full_scan)
+                        .await?
+                    {
+                        return Ok(false);
+                    }
                 }
                 self.inner.metrics.rebases.fetch_add(1, Ordering::Relaxed);
             }

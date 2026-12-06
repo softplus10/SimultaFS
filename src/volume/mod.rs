@@ -201,7 +201,7 @@ impl Volume {
             let result = operation(view).await?;
             // Resolve failures such as EEXIST before waiting. Delay successful
             // retry preparations before preflight, so stale ones upload nothing.
-            if attempt > 0 {
+            if attempt > 1 {
                 transaction.backoff(retry_cost).await;
             }
             let started = std::time::Instant::now();
