@@ -20,6 +20,7 @@ async fn inherited_create_reuses_parent_read_and_keeps_setgid_rules() {
     )
     .await
     .unwrap();
+    let v = Arc::new(v.cold_view());
     let before = server.state.payload_gets.load(Ordering::SeqCst);
     let file = v
         .create_inheriting_metadata(
@@ -33,7 +34,7 @@ async fn inherited_create_reuses_parent_read_and_keeps_setgid_rules() {
     assert_eq!(file.body.metadata.gid, 42);
     assert_eq!(file.body.metadata.uid, 11);
     assert_eq!(file.body.metadata.mode, 0o640);
-    assert_eq!(server.state.payload_gets.load(Ordering::SeqCst) - before, 2);
+    assert_eq!(server.state.payload_gets.load(Ordering::SeqCst) - before, 1);
     let directory = v
         .create_inheriting_metadata(
             v.root,
@@ -367,6 +368,7 @@ async fn indexed_missing_pages_and_failed_inode_publication_preserve_the_previou
         .unwrap();
     let key = v.physical_name(&key).await;
     let page = server.state.objects.lock().unwrap().remove(&key).unwrap();
+    let v = Arc::new(v.cold_view());
     let mut cold = v.file(loaded, &server.cache).unwrap();
     assert_eq!(cold.read(0, 3).await.unwrap(), vec![0; 3]);
     assert!(matches!(

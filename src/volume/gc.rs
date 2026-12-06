@@ -290,7 +290,7 @@ impl Volume {
 impl Volume {
     pub async fn collect_garbage(&self, options: GcOptions) -> Result<GcReport> {
         let mut report = self
-            .transaction(|v| async move { v.collect_garbage_inner(options).await })
+            .transaction_once(|v| async move { v.collect_garbage_inner(options).await })
             .await?;
         if options.delete
             && let Some(namespace) = self.store.namespace_store()

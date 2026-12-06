@@ -214,7 +214,11 @@ impl Volume {
         if self.store.is_transaction_view() {
             return operation(Arc::new(self.view(self.store.clone()))).await;
         }
-        let namespace = self.store.namespace_store().ok_or(Error::Invalid)?;
+        let namespace = self
+            .store
+            .namespace_store()
+            .ok_or(Error::Invalid)?
+            .with_empty_caches();
         let transaction = namespace.begin().await?;
         let result = operation(Arc::new(self.view(transaction.clone()))).await?;
         if namespace.commit(&transaction).await? {
@@ -222,6 +226,12 @@ impl Volume {
         } else {
             Err(Error::Conflict)
         }
+    }
+    #[cfg(test)]
+    fn cold_view(&self) -> Self {
+        self.view(Arc::new(
+            self.store.namespace_store().unwrap().with_empty_caches(),
+        ))
     }
     #[cfg(test)]
     async fn physical_name(&self, key: &str) -> String {

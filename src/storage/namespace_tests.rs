@@ -16,8 +16,10 @@ type Result<T> = std::result::Result<T, ConnectionError>;
 struct Memory {
     objects: Mutex<BTreeMap<String, StoredObject>>,
     serial: AtomicU64,
+    gets: AtomicU64,
     reject_root: AtomicBool,
     lose_root: AtomicBool,
+    root_gate: Mutex<Option<(Arc<tokio::sync::Barrier>, usize)>>,
 }
 impl ObjectStore for Memory {
     fn get<'a>(
@@ -26,6 +28,7 @@ impl ObjectStore for Memory {
         limit: usize,
     ) -> BoxFuture<'a, Result<Option<StoredObject>>> {
         Box::pin(async move {
+            self.gets.fetch_add(1, Ordering::SeqCst);
             let value = self.objects.lock().unwrap().get(key).cloned();
             if value.as_ref().is_some_and(|v| v.bytes.len() > limit) {
                 return Err("read limit".into());
@@ -41,6 +44,22 @@ impl ObjectStore for Memory {
     ) -> BoxFuture<'a, Result<PutResult>> {
         Box::pin(async move {
             let root = key.ends_with("namespace/root");
+            let gate = if root {
+                let mut gate = self.root_gate.lock().unwrap();
+                gate.as_mut().and_then(|(barrier, left)| {
+                    if *left == 0 {
+                        None
+                    } else {
+                        *left -= 1;
+                        Some(barrier.clone())
+                    }
+                })
+            } else {
+                None
+            };
+            if let Some(gate) = gate {
+                gate.wait().await;
+            }
             if root && self.reject_root.swap(false, Ordering::SeqCst) {
                 return Err("injected root failure".into());
             }
@@ -250,7 +269,7 @@ async fn root_and_page_encryption_bind_filesystem_key_and_physical_name() {
 }
 
 #[tokio::test]
-async fn disjoint_rebase_reuses_prepared_leaf_without_losing_the_winner() {
+async fn preflight_rebases_disjoint_work_before_uploading_pages() {
     let (m, n) = setup().await;
     let seed = n.begin().await.unwrap();
     for i in 0..160 {
@@ -286,9 +305,81 @@ async fn disjoint_rebase_reuses_prepared_leaf_without_losing_the_winner() {
     };
     let before = pages();
     assert!(n.commit(&b).await.unwrap());
-    // First attempt: private leaf + root page. Rebase: root page only.
-    assert_eq!(pages() - before, 3);
+    // Preflight skips the obsolete root: only the private leaf + current root page.
+    assert_eq!(pages() - before, 2);
     assert_eq!(bytes(&n, &ka).await, Some(vec![1]));
     assert_eq!(bytes(&n, &kb).await, Some(vec![2]));
     assert_eq!(n.metrics().rebases, 1);
+
+    // Force both clients past preflight and preparation before either root PUT.
+    // A real CAS loser must reuse its revision and unchanged private leaf.
+    let a = n.begin().await.unwrap();
+    let b = n.begin().await.unwrap();
+    let ea = a.head_etag(&ka).await.unwrap();
+    let eb = b.head_etag(&kb).await.unwrap();
+    a.put(&ka, vec![3], Some(&ea)).await.unwrap();
+    b.put(&kb, vec![4], Some(&eb)).await.unwrap();
+    *m.root_gate.lock().unwrap() = Some((Arc::new(tokio::sync::Barrier::new(2)), 2));
+    let before = pages();
+    let revisions = || {
+        m.objects
+            .lock()
+            .unwrap()
+            .keys()
+            .filter(|k| k.contains("/namespace/objects/"))
+            .count()
+    };
+    let before_revisions = revisions();
+    let (ra, rb) = tokio::join!(n.commit(&a), n.commit(&b));
+    assert!(ra.unwrap() && rb.unwrap());
+    assert_eq!(
+        pages() - before,
+        5,
+        "two leaf/root pairs plus one rebased root"
+    );
+    assert_eq!(
+        revisions() - before_revisions,
+        2,
+        "no revision reupload after CAS failure"
+    );
+    assert_eq!(n.metrics().cas_conflicts, 1);
+    assert_eq!(bytes(&n, &ka).await, Some(vec![3]));
+    assert_eq!(bytes(&n, &kb).await, Some(vec![4]));
+}
+
+#[tokio::test]
+async fn immutable_cache_reuses_ciphertext_but_refreshes_root_and_honors_limits() {
+    let (m, n) = setup().await;
+    n.put("unit/a", vec![1, 2], None).await.unwrap();
+    let reader = n.with_empty_caches();
+    assert_eq!(bytes(&reader, "unit/a").await, Some(vec![1, 2]));
+    let before = m.gets.load(Ordering::SeqCst);
+    assert_eq!(bytes(&reader, "unit/a").await, Some(vec![1, 2]));
+    assert_eq!(m.gets.load(Ordering::SeqCst) - before, 1, "only root GET");
+    assert!(reader.get("unit/a", 1).await.is_err());
+    let pinned = reader.begin().await.unwrap();
+    let etag = n.head_etag("unit/a").await.unwrap();
+    n.put("unit/a", vec![3], Some(&etag)).await.unwrap();
+    assert_eq!(bytes(&reader, "unit/a").await, Some(vec![3]));
+    assert_eq!(bytes(pinned.as_ref(), "unit/a").await, Some(vec![1, 2]));
+}
+
+#[tokio::test]
+async fn obsolete_read_set_does_not_upload_any_preparations() {
+    let (m, n) = setup().await;
+    n.put("unit/parent", vec![0], None).await.unwrap();
+    let stale = n.begin().await.unwrap();
+    let parent = stale.get("unit/parent", 1024).await.unwrap().unwrap();
+    stale
+        .put("unit/parent", vec![1], Some(&parent.etag))
+        .await
+        .unwrap();
+    stale.put("unit/child", vec![2], None).await.unwrap();
+    n.put("unit/parent", vec![3], Some(&parent.etag))
+        .await
+        .unwrap();
+    let before = m.serial.load(Ordering::SeqCst);
+    assert!(!n.commit(&stale).await.unwrap());
+    assert_eq!(m.serial.load(Ordering::SeqCst), before);
+    assert!(bytes(&n, "unit/child").await.is_none());
 }

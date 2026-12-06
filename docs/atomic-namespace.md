@@ -13,7 +13,9 @@ conditional S3 endpoint. The existing Drive volume is not converted by this chan
 2. Read metadata through the root's immutable radix map. Record every observed
    revision, including missing keys. Stage inode, directory-page, file-index,
    snapshot-catalog and link-count changes in memory. Data packs upload first.
-3. Upload immutable encrypted metadata revisions and copy the affected radix paths.
+3. Fetch the latest root and validate the read set before uploading. Reject stale
+   work without preparatory writes; otherwise upload immutable encrypted metadata
+   revisions and copy the affected radix paths.
 4. Publish the entire operation with one `If-Match` PUT of the encrypted root.
    This CAS is the operation's linearization point. Preparatory uploads are never
    namespace commits. No inode or root-directory lease is acquired.
@@ -70,7 +72,20 @@ Bounds: 32 entries per leaf, 16 children, 64 nibble levels, 64 KiB per page,
 16 KiB per root, 4,096 read keys, 1,024 staged writes and 32 MiB staged ciphertext
 per transaction. The per-commit COW memo holds at most 4,096 entries. Offline inventories are bounded to 100,000 entries/pages. Large administrative operations can hit these bounds and fail
 without publication. The per-volume immutable page cache retains at most 128 pages;
-it does not use a TTL and never substitutes a cached mutable root without checking S3.
+it uses LRU eviction and never substitutes a cached mutable root without checking S3.
+A separate immutable ciphertext revision LRU retains at most 128 entries / 8 MiB,
+with a 256 KiB per-entry limit. Revision identity and declared length are checked;
+negative results and errors are not cached. Old pinned transactions keep their
+revision identity, while new operations always fetch the current root. Offline
+GC/fsck/snapshot scans start with cold namespace caches.
+
+Before uploading preparations, commit fetches the latest root and validates the
+complete read set (including negative reads and full-inventory roots). Known-stale
+operations retry without uploading anything. An unrelated winner can be rebased
+before the first upload. Races after preflight are still fenced by root CAS;
+read-set validation and prepared-subtree reuse remain necessary after a failed
+CAS. Losers wait a transaction-specific jitter interval based on preparation
+cost, bounded to 3–502 ms, to reduce synchronized collision waves.
 
 ## Failure and reclamation
 

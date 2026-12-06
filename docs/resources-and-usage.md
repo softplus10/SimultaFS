@@ -38,7 +38,11 @@ and ambiguous-PUT exact-byte readback, bypass this cache. No cache entry has a
 freshness TTL or serves as an offline/error fallback.
 
 The [atomic namespace](atomic-namespace.md) adds a per-volume cache of at most
-128 immutable radix pages (64 KiB encoded each), plus bounded decoded-page overhead.
+128 immutable radix pages (64 KiB encoded each), plus bounded decoded-page overhead,
+and a ciphertext revision LRU of at most 128 entries / 8 MiB / 256 KiB per entry.
+These immutable caches avoid network reads only after an authenticated root has
+selected the revision. Root reads still contact S3; no TTL hides concurrent commits.
+Offline integrity scans start with separate cold namespace caches.
 Each transaction separately bounds ciphertext staging to 32 MiB / 1,024 writes,
 its read set to 4,096 keys, and COW memoization to 4,096 entries. Commit preparation
 can temporarily copy the staged ciphertext. These protocol buffers are outside

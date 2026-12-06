@@ -384,7 +384,7 @@ async fn catalog_ciphertext_cannot_be_moved_to_another_volume_or_prefix() {
     let b_key = b.physical_name(&b.snapshot_catalog_name()).await;
     let data = server.state.objects.lock().unwrap()[&a_key].clone();
     server.state.objects.lock().unwrap().insert(b_key, data);
-    assert!(b.list_snapshots().await.is_err());
+    assert!(b.cold_view().list_snapshots().await.is_err());
 }
 
 #[tokio::test]

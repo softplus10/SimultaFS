@@ -2,6 +2,7 @@
 //! Only the root register publishes metadata; object/page uploads are preparatory.
 use super::{
     BoxFuture, ObjectStore,
+    metadata_cache::MetadataCache,
     s3::{ConnectionError, ListedObject, ObjectPage, PutResult, StoredObject},
 };
 use crate::{
@@ -13,7 +14,7 @@ use crate::{
 };
 use sha2::Digest;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
@@ -26,7 +27,7 @@ const MAX_WRITES: usize = 1024;
 const MAX_INVENTORY: usize = 100_000;
 const MAX_STAGED: usize = 32 * 1024 * 1024;
 type Result<T> = std::result::Result<T, ConnectionError>;
-type PageCache = BTreeMap<([u8; 16], u32, Vec<u8>), Page>;
+type PageCache = VecDeque<(([u8; 16], u32, Vec<u8>), Page)>;
 type Prepared = BTreeMap<([u8; 16], u32, Vec<u8>, [u8; 32]), Option<Reference>>;
 type Changes = BTreeMap<String, Option<Reference>>;
 #[derive(Default)]
@@ -51,6 +52,7 @@ struct Inner {
     suite: Algorithm,
     metrics: Counters,
     pages: Mutex<PageCache>,
+    values: Mutex<MetadataCache>,
 }
 #[derive(Clone)]
 pub struct NamespaceStore {
@@ -97,8 +99,19 @@ impl NamespaceStore {
                 suite,
                 metrics: Counters::default(),
                 pages: Mutex::default(),
+                values: Mutex::default(),
             }),
         }
+    }
+    /// Start offline integrity scans with cold immutable caches.
+    pub fn with_empty_caches(&self) -> Self {
+        Self::new(
+            self.inner.base.clone(),
+            self.inner.prefix.clone(),
+            self.inner.fs,
+            SecretKey::from_bytes(self.inner.key.0),
+            self.inner.suite.clone(),
+        )
     }
     #[cfg(test)]
     pub(crate) async fn physical_name(&self, key: &str) -> Result<String> {
@@ -193,8 +206,14 @@ impl NamespaceStore {
     }
     async fn page(&self, r: &Reference, path: &[u8]) -> Result<Page> {
         let cache_key = (r.id, r.len, path.to_vec());
-        if let Some(page) = self.inner.pages.lock().unwrap().get(&cache_key).cloned() {
-            return Ok(page);
+        {
+            let mut cache = self.inner.pages.lock().unwrap();
+            if let Some(index) = cache.iter().position(|(key, _)| key == &cache_key) {
+                let entry = cache.remove(index).unwrap();
+                let page = entry.1.clone();
+                cache.push_back(entry);
+                return Ok(page);
+            }
         }
         let key = self.page_key(r);
         let object = self
@@ -210,9 +229,9 @@ impl NamespaceStore {
         let page = Page::decode(&bytes, path)?;
         let mut cache = self.inner.pages.lock().unwrap();
         if cache.len() >= 128 {
-            cache.pop_first();
+            cache.pop_front();
         }
-        cache.insert(cache_key, page.clone());
+        cache.push_back((cache_key, page.clone()));
         Ok(page)
     }
     async fn save_page(&self, page: Page, path: &[u8]) -> Result<Reference> {
@@ -234,9 +253,9 @@ impl NamespaceStore {
             PutResult::Applied(_) => {
                 let mut cache = self.inner.pages.lock().unwrap();
                 if cache.len() >= 128 {
-                    cache.pop_first();
+                    cache.pop_front();
                 }
-                cache.insert((reference.id, reference.len, path.to_vec()), page);
+                cache.push_back(((reference.id, reference.len, path.to_vec()), page));
                 Ok(reference)
             }
             PutResult::Conflict => Err("immutable namespace page collision".into()),
@@ -401,16 +420,31 @@ impl NamespaceStore {
         if r.len as usize > limit {
             return Err("S3 object exceeds read limit".into());
         }
-        let object = self.inner.base.get(&self.value_key(key, r), limit).await?;
+        // The pinned, authenticated root selects an immutable revision. Unlike
+        // namespace/root, this ciphertext needs no conditional GET on reuse.
+        let name = self.value_key(key, r);
+        if let Some(object) = self.inner.values.lock().unwrap().get(&name, limit) {
+            if object.bytes.len() != r.len as usize {
+                return Err("namespace object length mismatch".into());
+            }
+            return Ok(Some((*object).clone()));
+        }
+        let object = self.inner.base.get(&name, limit).await?;
         let Some(object) = object else {
             return Ok(None);
         };
         if object.bytes.len() != r.len as usize {
             return Err("namespace object length mismatch".into());
         }
+        let etag = r.etag();
+        self.inner
+            .values
+            .lock()
+            .unwrap()
+            .insert(&name, &object.bytes, &etag);
         Ok(Some(StoredObject {
             bytes: object.bytes,
-            etag: r.etag(),
+            etag,
         }))
     }
     async fn entries(&self, root: &Root) -> Result<BTreeMap<String, Reference>> {
@@ -473,6 +507,30 @@ impl NamespaceStore {
             next: None,
         })
     }
+    async fn validate_reads(
+        &self,
+        snapshot: &Snapshot,
+        transaction: &Transaction,
+        reads: &BTreeMap<String, Option<Reference>>,
+        full_scan: bool,
+    ) -> Result<bool> {
+        let mut valid = !full_scan || snapshot.etag == transaction.snapshot.etag;
+        if valid {
+            for (key, expected) in reads {
+                if self.lookup(&snapshot.root, key).await? != *expected {
+                    valid = false;
+                    break;
+                }
+            }
+        }
+        if !valid {
+            self.inner
+                .metrics
+                .read_conflicts
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(valid)
+    }
     /// Publish staged metadata atomically. False means the read set changed and
     /// the complete high-level operation must rerun against a fresh snapshot.
     pub async fn commit(&self, transaction: &Transaction) -> Result<bool> {
@@ -504,16 +562,39 @@ impl NamespaceStore {
         if writes.is_empty() && data_deletes.is_empty() {
             return Ok(true);
         }
+        // Reject already-obsolete preparations before uploading any revision.
+        // This is an optimistic preflight, not a lock: the final root CAS and
+        // post-conflict read validation remain the publication authority.
+        let mut snapshot = self.snapshot().await?;
+        if !self
+            .validate_reads(&snapshot, transaction, &reads, full_scan)
+            .await?
+        {
+            return Ok(false);
+        }
+        if snapshot.etag != transaction.snapshot.etag {
+            self.inner.metrics.rebases.fetch_add(1, Ordering::Relaxed);
+        }
+        let preparation_started = std::time::Instant::now();
         let mut changes = Changes::new();
         let mut uploads = tokio::task::JoinSet::new();
         for (key, value) in writes {
             match value {
                 Some((reference, bytes)) => {
                     let name = self.value_key(&key, &reference);
-                    let base = self.inner.base.clone();
+                    let owner = self.clone();
+                    let etag = reference.etag();
                     uploads.spawn(async move {
-                        match base.put(&name, bytes, None).await? {
-                            PutResult::Applied(_) => Ok::<(), ConnectionError>(()),
+                        match owner.inner.base.put(&name, bytes.clone(), None).await? {
+                            PutResult::Applied(_) => {
+                                owner
+                                    .inner
+                                    .values
+                                    .lock()
+                                    .unwrap()
+                                    .insert(&name, &bytes, &etag);
+                                Ok::<(), ConnectionError>(())
+                            }
                             PutResult::Conflict => {
                                 Err("immutable namespace value collision".into())
                             }
@@ -533,7 +614,6 @@ impl NamespaceStore {
             result??;
         }
         let mut prepared = Prepared::new();
-        let mut snapshot = transaction.snapshot.clone();
         for attempt in 0..ATTEMPTS {
             if attempt > 0 {
                 snapshot = self.snapshot().await?;
@@ -550,21 +630,11 @@ impl NamespaceStore {
                 {
                     return Err("namespace commit outcome exceeds retained history; do not replay automatically".into());
                 }
-                if full_scan && snapshot.etag != transaction.snapshot.etag {
-                    self.inner
-                        .metrics
-                        .read_conflicts
-                        .fetch_add(1, Ordering::Relaxed);
+                if !self
+                    .validate_reads(&snapshot, transaction, &reads, full_scan)
+                    .await?
+                {
                     return Ok(false);
-                }
-                for (key, expected) in &reads {
-                    if self.lookup(&snapshot.root, key).await? != *expected {
-                        self.inner
-                            .metrics
-                            .read_conflicts
-                            .fetch_add(1, Ordering::Relaxed);
-                        return Ok(false);
-                    }
                 }
                 self.inner.metrics.rebases.fetch_add(1, Ordering::Relaxed);
             }
@@ -632,10 +702,15 @@ impl NamespaceStore {
                     return Err(error);
                 }
             }
-            tokio::time::sleep(std::time::Duration::from_millis(
-                ((attempt as u64 + 1) * 7) % 71 + 3,
-            ))
-            .await;
+            // Desynchronize losing clients using transaction-local entropy and
+            // observed preparation cost. Identical short sleeps recreate the
+            // same collision wave, especially on fsync/remote-backed stores.
+            let window = (preparation_started.elapsed().as_millis() as u64)
+                .saturating_mul(2)
+                .clamp(20, 500);
+            let entropy = u64::from_le_bytes(transaction.id[..8].try_into().unwrap())
+                .rotate_left(attempt as u32);
+            tokio::time::sleep(std::time::Duration::from_millis(3 + entropy % window)).await;
         }
         Err("namespace CAS retry budget exhausted".into())
     }

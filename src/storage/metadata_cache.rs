@@ -1,4 +1,5 @@
-//! Bounded ciphertext cache. Every reuse still requires a remote conditional GET.
+//! Bounded ciphertext LRU. Mutable S3 objects require remote conditional GETs;
+//! namespace revisions are immutable and selected by an authenticated root.
 use super::s3::StoredObject;
 use std::{collections::VecDeque, sync::Arc};
 
