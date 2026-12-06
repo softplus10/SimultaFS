@@ -103,6 +103,7 @@ impl From<tokio::task::JoinError> for Error {
 }
 pub type Result<T> = std::result::Result<T, Error>;
 pub(super) const CAS_ATTEMPTS: u32 = 16;
+const NAMESPACE_ATTEMPTS: u32 = 64;
 
 pub(super) async fn cas_backoff(attempt: u32) {
     tokio::time::sleep(std::time::Duration::from_millis(
@@ -195,20 +196,21 @@ impl Volume {
         }
         let namespace = self.store.namespace_store().ok_or(Error::Invalid)?;
         let mut retry_cost = std::time::Duration::ZERO;
-        for attempt in 0..CAS_ATTEMPTS {
+        for attempt in 0..NAMESPACE_ATTEMPTS {
+            let started = std::time::Instant::now();
             let transaction = namespace.begin().await?;
             let view = Arc::new(self.view(transaction.clone()));
             let result = operation(view).await?;
-            // Resolve failures such as EEXIST before waiting. Delay successful
-            // retry preparations before preflight, so stale ones upload nothing.
-            if attempt > 1 {
-                transaction.backoff(retry_cost).await;
-            }
-            let started = std::time::Instant::now();
             if namespace.commit(&transaction).await? {
                 return Ok(result);
             }
             retry_cost = retry_cost.max(started.elapsed());
+            // Wait before acquiring the next snapshot. Waiting with a read set
+            // already pinned can starve this operation under continuous writers.
+            // A single collision retries immediately, including EEXIST lookup.
+            if attempt > 0 {
+                transaction.backoff(retry_cost).await;
+            }
         }
         Err(Error::Conflict)
     }

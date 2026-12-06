@@ -84,12 +84,16 @@ complete read set (including negative reads and full-inventory roots). Known-sta
 operations retry without uploading anything. An unrelated winner can be rebased
 before the first upload. Races after preflight are still fenced by root CAS;
 read-set validation and prepared-subtree reuse remain necessary after a failed
-CAS. After repeated contention (two failures), rebasable losers wait a transaction-specific jitter interval based on
-preparation cost, bounded to 3–502 ms, then refresh and validate again. A changed
-read set returns immediately: lookup errors such as EEXIST do not wait. Online
-operation retries after two failures stage their changes, then jitter before preflight so work made
-stale while waiting is rejected without an upload. This reduces synchronized
-collision waves while preserving the root CAS as the sole publication point.
+CAS. After repeated contention (two failures), rebasable losers wait a
+transaction-specific jitter interval based on preparation cost, bounded to
+3–502 ms, then refresh and validate again. A changed read set returns immediately.
+Online operation retries wait before acquiring the next snapshot: waiting with
+an already pinned read set can starve an operation under continuous writers.
+A single collision retries immediately, allowing EEXIST to resolve without a
+contention delay. Online namespace operations have a separate bounded budget of
+64 attempts (file-level byte/attribute CAS retains its 16-attempt policy).
+Continuous multi-operation writers can consume the old 16-attempt budget even
+with correct read-set validation. The root CAS remains the sole publication point.
 
 ## Failure and reclamation
 

@@ -251,3 +251,66 @@ async fn cross_directory_rename_is_atomic_to_snapshot_observers() {
     }
     task.await.unwrap();
 }
+
+#[tokio::test]
+async fn continuous_namespace_writers_do_not_exhaust_retries_with_a_stale_waiting_snapshot() {
+    let server = Server::new();
+    let (v, _) = server.file_with_single_record_packs(128 * 1024).await;
+    v.create_inode(v.root, inode::DIRECTORY, Default::default())
+        .await
+        .unwrap();
+    let a = v
+        .create(v.root, "race-a", inode::DIRECTORY)
+        .await
+        .unwrap()
+        .body
+        .id;
+    let b = v
+        .create(v.root, "race-b", inode::DIRECTORY)
+        .await
+        .unwrap()
+        .body
+        .id;
+    let mut workers = tokio::task::JoinSet::new();
+    let barrier = Arc::new(tokio::sync::Barrier::new(3));
+    for client in 0..3 {
+        let v = Arc::new(v.cold_view());
+        let cache = server.cache.clone();
+        let barrier = barrier.clone();
+        workers.spawn(async move {
+            barrier.wait().await;
+            for iteration in 0..12 {
+                let name = format!("entry-{client}-{iteration}");
+                let loaded = v.create(a, &name, inode::FILE).await.unwrap();
+                let id = loaded.body.id;
+                let mut file = v.file(loaded, &cache).unwrap();
+                file.write(0, &[client as u8; 32]).await.unwrap();
+                file.commit().await.unwrap();
+                let before = v.store.namespace_store().unwrap().metrics();
+                v.rename(a, &name, b, &name, false)
+                    .await
+                    .unwrap_or_else(|e| {
+                        panic!(
+                            "rename {name}: {e:?}; before={before:?}, after={:?}",
+                            v.store.namespace_store().unwrap().metrics()
+                        );
+                    });
+                v.link(id, a, &name).await.unwrap();
+                v.unlink(b, &name).await.unwrap();
+                v.unlink(a, &name).await.unwrap();
+                assert_eq!(v.load(id).await.unwrap().body.nlink, 0);
+            }
+        });
+    }
+    tokio::time::timeout(Duration::from_secs(90), async {
+        while let Some(result) = workers.join_next().await {
+            result.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    assert!(v.list(a).await.unwrap().is_empty());
+    assert!(v.list(b).await.unwrap().is_empty());
+    assert_eq!(v.load(a).await.unwrap().body.nlink, 2);
+    assert_eq!(v.load(b).await.unwrap().body.nlink, 2);
+}
