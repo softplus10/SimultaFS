@@ -318,8 +318,9 @@ impl Volume {
                 .map(|info| info.tree)
                 .collect();
             let guard = view.store.root_etag().ok_or(Error::Invalid)?;
-            report.namespace_versions_deleted =
-                namespace.sweep_versions(&roots, Some(&guard)).await?;
+            report.namespace_versions_deleted = namespace
+                .sweep_versions(&roots, Some(&guard), options.max_objects)
+                .await?;
         }
         Ok(report)
     }

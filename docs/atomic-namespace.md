@@ -68,13 +68,24 @@ or sorted branches of nibble/page-reference pairs. SHA-256 of the logical key
 selects one of 16 children at each depth. Leaf path and ordering are validated.
 
 Bounds: 32 entries per leaf, 16 children, 64 nibble levels, 64 KiB per page,
-16 KiB per root, 4,096 read keys, 1,024 staged writes and 32 MiB staged ciphertext
-per transaction. The per-commit COW memo holds at most 4,096 entries. Offline inventories are bounded to 100,000 entries/pages.
+16 KiB per root, 4,096 individually tracked read keys for ordinary online
+transactions, 1,024 staged metadata PUTs and 32 MiB staged ciphertext.
+Offline scans guard the entire root ETag and do not accumulate per-key reads.
+The per-commit COW memo holds at most 4,096 entries. Offline logical inventories
+and multi-root mark sets use the caller object budget (default 100,000).
 The caller inventory budget is checked while collecting logical entries and
 physical results, rather than after a synthetic page is fully materialized.
-Physical LIST scans have a separate 100,000-object bound, including filtered
-retired namespace versions; they may still require scanning those versions. Large administrative operations can hit these bounds and fail
-without publication. The per-volume immutable page cache retains at most 128 pages;
+Physical inventory uses delimiter-aware listing to prune `namespace/` before
+recursion, while retaining foreign-key accounting. Retired namespace objects do
+not consume the logical inventory budget. Sweep enumerates every physical
+namespace candidate into an anonymous mode-0600 disk spool before issuing DELETE.
+It then reads candidates back with fixed-size I/O buffers and at most four deletion
+jobs. Listing finishes before deletion, preserving offset-based continuations.
+Spool creation/write failure aborts before namespace deletion; earlier GC phases
+may already have reclaimed other orphans. Retired-object count has no
+fixed 100,000 ceiling. Mark-memory budgets remain separately configurable.
+
+The per-volume immutable page cache retains at most 128 pages;
 it uses LRU eviction and never substitutes a cached mutable root without checking S3.
 A separate immutable ciphertext revision LRU retains at most 128 entries / 8 MiB,
 with a 256 KiB per-entry limit. The S3 backend cache is bypassed for immutable
@@ -135,8 +146,10 @@ sample, not a stable p95 workload claim.
 ## Snapshots and reclamation boundary
 
 [Online snapshots](offline-snapshots.md) store the transaction's original tree
-reference in the encrypted catalog, with a full-root dependency so capture retries
-if another commit wins. One root CAS publishes the catalog revision; capture never
+reference observed at transaction begin (T0) in the encrypted catalog. Unrelated
+root commits can rebase the catalog edit without recapturing T0; catalog changes
+still invalidate the read set and restart the operation. One root CAS publishes
+the catalog revision; capture never
 copies inodes or computes whole-volume summaries. Catalog v3 is required by header
 v6. Snapshot readers use immutable, read-only namespace views without transaction
 read-set growth, and cannot mutate logical metadata or physical packs.
@@ -160,3 +173,9 @@ not implemented: it requires catalog preservation, monotonic generations/receipt
 and an incarnation fence or enforced restart policy for stale writer handles.
 Snapshots do not include dirty client buffers or add a Drive-durability barrier to
 an asynchronously acknowledged rclone root CAS.
+
+Inventory-guarded offline transactions may stage logical deletions up to the caller
+inventory budget, so GC can also prune more than 1,024 unreachable inode/index keys
+in one root CAS. Ordinary writers and metadata-producing restore transactions keep
+the existing staging limits. Root ETag validation remains mandatory for the entire
+prune; prepared COW memoization stays bounded independently.

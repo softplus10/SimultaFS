@@ -20,6 +20,7 @@ struct Memory {
     lists: AtomicU64,
     virtual_objects: AtomicU64,
     virtual_hidden: AtomicBool,
+    virtual_deletes: AtomicU64,
     root_replacement: Mutex<Option<Vec<u8>>>,
     reject_root: AtomicBool,
     lose_root: AtomicBool,
@@ -121,6 +122,15 @@ impl ObjectStore for Memory {
     }
     fn delete_checked<'a>(&'a self, key: &'a str, etag: &'a str) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
+            if self.virtual_hidden.load(Ordering::SeqCst)
+                && key.starts_with("unit/namespace/old")
+                && etag == "tag"
+            {
+                self.virtual_deletes.fetch_add(1, Ordering::SeqCst);
+                // Offset pagination would now shorten subsequent pages.
+                self.virtual_objects.fetch_sub(1, Ordering::SeqCst);
+                return Ok(());
+            }
             let mut objects = self.objects.lock().unwrap();
             if objects.get(key).is_some_and(|o| o.etag != etag) {
                 return Err("delete conflict".into());
@@ -148,7 +158,7 @@ impl ObjectStore for Memory {
                 return Ok(ObjectPage {
                     objects: (start..end)
                         .map(|i| ListedObject {
-                            key: format!("{prefix}{folder}{i}"),
+                            key: format!("unit/{folder}{i}"),
                             etag: "tag".into(),
                             size: 1,
                         })
@@ -215,7 +225,7 @@ async fn failed_root_publish_leaves_no_partial_metadata_and_offline_sweep_reclai
     assert!(n.commit(&t).await.is_err());
     assert!(bytes(&n, "unit/parent").await.is_none());
     assert!(bytes(&n, "unit/child").await.is_none());
-    assert!(n.sweep_versions(&[], None).await.unwrap() >= 3);
+    assert!(n.sweep_versions(&[], None, 100_000).await.unwrap() >= 3);
     assert_eq!(m.objects.lock().unwrap().len(), 1);
 }
 #[tokio::test]
@@ -277,7 +287,7 @@ async fn radix_splits_path_copies_and_deletes_preserve_all_other_values() {
         );
         assert!(bytes(old.as_ref(), &k).await.is_some());
     }
-    assert!(n.sweep_versions(&[], None).await.unwrap() > 90);
+    assert!(n.sweep_versions(&[], None, 100_000).await.unwrap() > 90);
     for i in 90..180 {
         assert!(bytes(&n, &format!("unit/k{i:04}")).await.is_some());
     }
@@ -503,16 +513,19 @@ async fn virtual_inventory_enforces_the_caller_budget_before_reading_all_backend
 }
 
 #[tokio::test]
-async fn filtered_physical_revisions_cannot_trigger_an_unbounded_list_scan() {
+async fn retired_physical_revisions_do_not_consume_the_logical_inventory_budget() {
     let (m, n) = setup().await;
     m.virtual_objects.store(101_000, Ordering::SeqCst);
     m.virtual_hidden.store(true, Ordering::SeqCst);
     let t = n.begin().await.unwrap();
-    let error = match t.list_page_limited("unit/", None, 3).await {
-        Ok(_) => panic!("physical scan must be bounded"),
-        Err(e) => e,
-    };
-    assert!(error.to_string().contains("physical inventory scan limit"));
+    assert!(
+        t.list_page_limited("unit/", None, 3)
+            .await
+            .unwrap()
+            .objects
+            .is_empty()
+    );
+    // This fixture is a flat-only provider. Native S3 prunes the subtree outright.
     assert_eq!(m.lists.load(Ordering::SeqCst), 101);
 }
 
@@ -614,7 +627,7 @@ async fn sweep_rejects_a_shared_page_before_listing_or_deleting_candidates() {
         .await
         .unwrap();
     let before = m.objects.lock().unwrap().len();
-    let error = n.sweep_versions(&[], None).await.unwrap_err();
+    let error = n.sweep_versions(&[], None, 100_000).await.unwrap_err();
     assert!(error.to_string().contains("repeated page"));
     assert_eq!(m.lists.load(Ordering::SeqCst), 0);
     assert_eq!(m.objects.lock().unwrap().len(), before);
@@ -629,7 +642,7 @@ async fn sweep_validates_shared_root_references_and_catalog_root_guard_before_de
     reference.len += 1;
     let before = memory.objects.lock().unwrap().len();
     let error = namespace
-        .sweep_versions(&[reference], None)
+        .sweep_versions(&[reference], None, 100_000)
         .await
         .unwrap_err();
     assert!(error.to_string().contains("reference mismatch"));
@@ -645,9 +658,117 @@ async fn sweep_validates_shared_root_references_and_catalog_root_guard_before_de
         .unwrap();
     let before = memory.objects.lock().unwrap().len();
     let error = namespace
-        .sweep_versions(&[], Some(&etag))
+        .sweep_versions(&[], Some(&etag), 100_000)
         .await
         .unwrap_err();
     assert!(error.to_string().contains("changed before offline sweep"));
     assert_eq!(memory.objects.lock().unwrap().len(), before);
+}
+
+#[tokio::test]
+async fn sweep_spools_more_than_100k_retired_objects_before_deleting() {
+    let (memory, namespace) = setup().await;
+    namespace.put("unit/live", vec![7], None).await.unwrap();
+    memory.virtual_objects.store(101_005, Ordering::SeqCst);
+    memory.virtual_hidden.store(true, Ordering::SeqCst);
+    assert_eq!(
+        namespace.sweep_versions(&[], None, 100_000).await.unwrap(),
+        101_005
+    );
+    assert_eq!(memory.virtual_deletes.load(Ordering::SeqCst), 101_005);
+    assert_eq!(memory.virtual_objects.load(Ordering::SeqCst), 0);
+    assert_eq!(bytes(&namespace, "unit/live").await, Some(vec![7]));
+}
+
+#[tokio::test]
+async fn full_root_scan_reads_beyond_4096_keys_but_rejects_a_changed_root() {
+    let (_, namespace) = setup().await;
+    for batch in 0..10 {
+        let transaction = namespace.begin().await.unwrap();
+        for index in 0..500 {
+            transaction
+                .put(&format!("unit/key{}", batch * 500 + index), vec![1], None)
+                .await
+                .unwrap();
+        }
+        assert!(namespace.commit(&transaction).await.unwrap());
+    }
+    let transaction = namespace.begin().await.unwrap();
+    transaction.require_unchanged_root();
+    for index in 0..5000 {
+        assert!(
+            transaction
+                .get(&format!("unit/key{index}"), 1)
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+    transaction.put("unit/result", vec![2], None).await.unwrap();
+    namespace
+        .put("unit/concurrent", vec![3], None)
+        .await
+        .unwrap();
+    assert!(!namespace.commit(&transaction).await.unwrap());
+    assert_eq!(bytes(&namespace, "unit/result").await, None);
+    let readonly = namespace.begin().await.unwrap();
+    readonly.require_unchanged_root();
+    namespace
+        .put("unit/second-concurrent", vec![4], None)
+        .await
+        .unwrap();
+    assert!(
+        !namespace.commit(&readonly).await.unwrap(),
+        "even a read-only scan must reject a changed root"
+    );
+    let ordinary = namespace.begin().await.unwrap();
+    for index in 0..4096 {
+        ordinary.get(&format!("unit/key{index}"), 1).await.unwrap();
+    }
+    assert!(
+        ordinary.get("unit/key4096", 1).await.is_err(),
+        "ordinary transactions retain their read-set limit"
+    );
+    for index in 0..1024 {
+        ordinary.delete(&format!("unit/key{index}")).await.unwrap();
+    }
+    assert!(
+        ordinary
+            .delete("unit/key1024")
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("write-set limit")
+    );
+    let prune = namespace.begin().await.unwrap();
+    prune
+        .list_page_limited("unit/", None, 10_000)
+        .await
+        .unwrap();
+    for index in 0..5000 {
+        prune.delete(&format!("unit/key{index}")).await.unwrap();
+    }
+    assert!(namespace.commit(&prune).await.unwrap());
+    assert_eq!(bytes(&namespace, "unit/key4999").await, None);
+    assert_eq!(bytes(&namespace, "unit/concurrent").await, Some(vec![3]));
+    let small = namespace.begin().await.unwrap();
+    small
+        .list_page_limited("unit/no-match", None, 1)
+        .await
+        .unwrap();
+    small.delete("unit/concurrent").await.unwrap();
+    assert!(
+        small
+            .delete("unit/second-concurrent")
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("write-set limit"),
+        "inventory-guarded deletions must respect even a caller budget below 1024"
+    );
+    assert!(namespace.commit(&small).await.unwrap());
+    assert_eq!(
+        bytes(&namespace, "unit/second-concurrent").await,
+        Some(vec![4])
+    );
 }

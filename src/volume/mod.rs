@@ -229,6 +229,7 @@ impl Volume {
             .ok_or(Error::Invalid)?
             .with_empty_caches();
         let transaction = namespace.begin().await?;
+        transaction.require_unchanged_root();
         let result = operation(Arc::new(self.view(transaction.clone()))).await?;
         if namespace.commit(&transaction).await? {
             Ok(result)

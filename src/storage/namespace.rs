@@ -73,6 +73,7 @@ struct Staging {
     writes: BTreeMap<String, Option<Value>>,
     bytes: usize,
     full_scan: bool,
+    delete_budget: usize,
     data_deletes: BTreeMap<String, Option<String>>,
     closed: bool,
 }
@@ -475,19 +476,20 @@ impl NamespaceStore {
         prefix: &str,
         limit: usize,
     ) -> Result<BTreeMap<String, Reference>> {
+        let scan_limit = limit.max(MAX_INVENTORY);
         let mut entries = BTreeMap::new();
         let mut todo: Vec<_> = root.tree.clone().into_iter().map(|r| (r, vec![])).collect();
         let mut visited = BTreeSet::new();
         let mut scanned = 0usize;
         while let Some((reference, path)) = todo.pop() {
-            if !visited.insert(reference.id) || visited.len() > MAX_INVENTORY {
+            if !visited.insert(reference.id) || visited.len() > scan_limit {
                 return Err("namespace inventory page limit or repeated page".into());
             }
             match self.page(&reference, &path).await? {
                 Page::Leaf(values) => {
                     for entry in values {
                         scanned += 1;
-                        if scanned > MAX_INVENTORY {
+                        if scanned > scan_limit {
                             return Err("namespace inventory object scan limit exceeded".into());
                         }
                         if !format!("{}{}", self.inner.prefix, entry.key).starts_with(prefix) {
@@ -523,7 +525,7 @@ impl NamespaceStore {
             recent: vec![],
         };
         Ok(self
-            .entries(&root, prefix, limit.min(MAX_INVENTORY))
+            .entries(&root, prefix, limit)
             .await?
             .into_iter()
             .map(|(key, value)| ListedObject {
@@ -539,7 +541,6 @@ impl NamespaceStore {
         prefix: &str,
         limit: usize,
     ) -> Result<ObjectPage> {
-        let limit = limit.min(MAX_INVENTORY);
         let mut objects: Vec<_> = self
             .entries(&snapshot.root, prefix, limit)
             .await?
@@ -553,31 +554,59 @@ impl NamespaceStore {
                 })
             })
             .collect();
-        let mut token = None;
-        let mut scanned = 0usize;
-        loop {
-            let page = self.inner.base.list_page(prefix, token.as_deref()).await?;
-            scanned = scanned
-                .checked_add(page.objects.len())
-                .ok_or("namespace physical inventory overflow")?;
-            if scanned > MAX_INVENTORY {
-                return Err("namespace physical inventory scan limit exceeded".into());
+        // Delimiter-aware providers never enumerate the retired namespace subtree.
+        // Keep foreign-object accounting by descending every other physical directory.
+        let excluded = format!("{}namespace/", self.inner.prefix);
+        let mut directories = vec![prefix.to_owned()];
+        let mut seen = BTreeSet::from([prefix.to_owned()]);
+        while let Some(directory) = directories.pop() {
+            if directory.starts_with(&excluded) {
+                continue;
             }
-            for object in page.objects {
-                if object
-                    .key
-                    .starts_with(&format!("{}namespace/", self.inner.prefix))
-                {
-                    continue;
+            let mut token = None;
+            loop {
+                let listing = self
+                    .inner
+                    .base
+                    .list_directory(&directory, token.as_deref())
+                    .await?;
+                for child in listing.prefixes {
+                    if child.starts_with(&excluded) {
+                        continue;
+                    }
+                    if !child.starts_with(&directory)
+                        || child == directory
+                        || seen.len() >= limit.max(MAX_INVENTORY)
+                        || !seen.insert(child.clone())
+                    {
+                        return Err(
+                            "namespace physical inventory directory limit or repeated prefix"
+                                .into(),
+                        );
+                    }
+                    directories.push(child);
                 }
-                if objects.len() >= limit {
-                    return Err("namespace inventory object limit exceeded".into());
+                for object in listing.page.objects {
+                    if object.key.starts_with(&excluded) {
+                        continue;
+                    }
+                    if !object.key.starts_with(&directory) {
+                        return Err("namespace physical inventory key outside prefix".into());
+                    }
+                    if objects.len() >= limit {
+                        return Err("namespace inventory object limit exceeded".into());
+                    }
+                    objects.push(object);
                 }
-                objects.push(object);
-            }
-            token = page.next;
-            if token.is_none() {
-                break;
+                match listing.page.next {
+                    Some(next) if Some(&next) != token.as_ref() => token = Some(next),
+                    Some(_) => {
+                        return Err(
+                            "namespace physical inventory pagination did not advance".into()
+                        );
+                    }
+                    None => break,
+                }
             }
         }
         objects.sort_by(|a, b| a.key.cmp(&b.key));
@@ -594,7 +623,7 @@ impl NamespaceStore {
         full_scan: bool,
     ) -> Result<bool> {
         let mut valid = !full_scan || snapshot.etag == transaction.snapshot.etag;
-        if valid {
+        if valid && !full_scan {
             for (key, expected) in reads {
                 if self.lookup(&snapshot.root, key).await? != *expected {
                     valid = false;
@@ -639,6 +668,12 @@ impl NamespaceStore {
             )
         };
         if writes.is_empty() && data_deletes.is_empty() {
+            // Offline read-only scans also need a stable root through completion.
+            if full_scan {
+                return self
+                    .validate_reads(&self.snapshot().await?, transaction, &reads, true)
+                    .await;
+            }
             return Ok(true);
         }
         // Reject already-obsolete preparations before uploading any revision.
@@ -834,7 +869,11 @@ impl NamespaceStore {
         &self,
         roots: &[Reference],
         expected: Option<&str>,
+        mark_limit: usize,
     ) -> Result<usize> {
+        if mark_limit == 0 {
+            return Err("namespace sweep mark budget must be positive".into());
+        }
         let snapshot = self.snapshot().await?;
         if expected.is_some_and(|etag| etag != snapshot.etag) {
             return Err("namespace changed before offline sweep".into());
@@ -857,7 +896,7 @@ impl NamespaceStore {
                     }
                     continue;
                 }
-                if visited.len() >= MAX_INVENTORY {
+                if visited.len() >= mark_limit {
                     return Err("namespace sweep page limit exceeded".into());
                 }
                 let page = self.page(&r, &path).await?;
@@ -870,7 +909,7 @@ impl NamespaceStore {
                             if marked.insert(name) {
                                 marked_values += 1;
                             }
-                            if marked_values > MAX_INVENTORY {
+                            if marked_values > mark_limit {
                                 return Err("namespace sweep object limit exceeded".into());
                             }
                         }
@@ -885,11 +924,10 @@ impl NamespaceStore {
                 }
             }
         }
-        // Finish the complete bounded inventory before deleting anything.
+        // Finish the complete inventory on disk before deleting anything.
         // Offset-based continuation tokens are invalidated by removals mid-scan.
         let mut token = None;
-        let mut candidates = Vec::new();
-        let mut scanned = 0usize;
+        let mut candidates = super::sweep_spool::SweepSpool::new()?;
         loop {
             let page = self
                 .inner
@@ -899,31 +937,38 @@ impl NamespaceStore {
                     token.as_deref(),
                 )
                 .await?;
-            scanned = scanned
-                .checked_add(page.objects.len())
-                .ok_or("namespace sweep inventory overflow")?;
-            if scanned > MAX_INVENTORY {
-                return Err("namespace sweep inventory limit exceeded".into());
+            for object in page.objects {
+                if !marked.contains(&object.key) {
+                    candidates.push(&object)?;
+                }
             }
-            candidates.extend(
-                page.objects
-                    .into_iter()
-                    .filter(|o| !marked.contains(&o.key)),
-            );
-            token = page.next;
-            if token.is_none() {
-                break;
+            match page.next {
+                Some(next) if Some(&next) != token.as_ref() => token = Some(next),
+                Some(_) => return Err("namespace sweep pagination did not advance".into()),
+                None => break,
             }
         }
+        let mut candidates = candidates.finish()?;
         let mut deleted = 0;
-        for object in candidates {
-            if self.inner.base.head_etag(&self.root_key()).await? != snapshot.etag {
-                return Err("namespace changed during offline sweep".into());
+        let mut jobs = tokio::task::JoinSet::new();
+        while let Some((key, etag)) = candidates.next()? {
+            let owner = self.clone();
+            let guard = snapshot.etag.clone();
+            jobs.spawn(async move {
+                if owner.inner.base.head_etag(&owner.root_key()).await? != guard {
+                    return Err::<(), ConnectionError>(
+                        "namespace changed during offline sweep".into(),
+                    );
+                }
+                owner.inner.base.delete_checked(&key, &etag).await
+            });
+            if jobs.len() >= 4 {
+                jobs.join_next().await.unwrap()??;
+                deleted += 1;
             }
-            self.inner
-                .base
-                .delete_checked(&object.key, &object.etag)
-                .await?;
+        }
+        while let Some(result) = jobs.join_next().await {
+            result??;
             deleted += 1;
         }
         Ok(deleted)
@@ -933,6 +978,9 @@ impl Transaction {
     async fn original(&self, key: &str) -> Result<Option<Reference>> {
         let value = self.owner.lookup(&self.snapshot.root, key).await?;
         let mut stage = self.stage.lock().unwrap();
+        if stage.full_scan {
+            return Ok(value);
+        }
         if !stage.reads.contains_key(key) && stage.reads.len() >= MAX_READS {
             return Err("namespace read-set limit exceeded".into());
         }
@@ -1026,7 +1074,14 @@ impl Transaction {
         if expected.is_some() && current.as_ref().map(Reference::etag).as_deref() != expected {
             return Err("namespace delete ETag changed".into());
         }
-        if !absent_originally && !s.writes.contains_key(&key) && s.writes.len() >= MAX_WRITES {
+        // Inventory-guarded offline GC may prune more keys than an ordinary
+        // writer, but remains bounded by the caller's verified inventory budget.
+        let delete_limit = if s.full_scan && s.delete_budget > 0 {
+            s.delete_budget
+        } else {
+            MAX_WRITES
+        };
+        if !absent_originally && !s.writes.contains_key(&key) && s.writes.len() >= delete_limit {
             return Err("namespace write-set limit exceeded".into());
         }
         let old = s
@@ -1168,8 +1223,12 @@ impl ObjectStore for Transaction {
         Some(self.owner.clone())
     }
     fn capture_tree(&self) -> Option<Reference> {
-        self.stage.lock().unwrap().full_scan = true;
         self.snapshot.root.tree.clone()
+    }
+    fn require_unchanged_root(&self) {
+        let mut stage = self.stage.lock().unwrap();
+        stage.full_scan = true;
+        stage.reads.clear();
     }
     fn root_etag(&self) -> Option<String> {
         Some(self.snapshot.etag.clone())
@@ -1285,14 +1344,13 @@ impl Transaction {
         token: Option<&str>,
         limit: usize,
     ) -> Result<ObjectPage> {
-        let limit = limit.min(MAX_INVENTORY);
-
         if token.is_some() {
             return Err("unexpected namespace listing token".into());
         }
-        self.stage.lock().unwrap().full_scan = true;
+        self.require_unchanged_root();
         let mut page = self.owner.inventory(&self.snapshot, prefix, limit).await?;
-        let s = self.stage.lock().unwrap();
+        let mut s = self.stage.lock().unwrap();
+        s.delete_budget = s.delete_budget.max(limit);
         // Remove replacements/deletions first: a new key sorting before a
         // deleted one must not transiently consume an extra inventory slot.
         page.objects.retain(|object| {

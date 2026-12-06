@@ -179,6 +179,10 @@ pub struct ObjectPage {
     pub objects: Vec<ListedObject>,
     pub next: Option<String>,
 }
+pub struct DirectoryPage {
+    pub page: ObjectPage,
+    pub prefixes: Vec<String>,
+}
 impl Connection {
     /// One bounded inventory page. This is not a point-in-time bucket snapshot.
     pub async fn list_page(
@@ -186,6 +190,21 @@ impl Connection {
         prefix: &str,
         continuation: Option<&str>,
     ) -> Result<ObjectPage, ConnectionError> {
+        Ok(self.list_class(prefix, continuation, false).await?.page)
+    }
+    pub async fn list_directory(
+        &self,
+        prefix: &str,
+        continuation: Option<&str>,
+    ) -> Result<DirectoryPage, ConnectionError> {
+        self.list_class(prefix, continuation, true).await
+    }
+    async fn list_class(
+        &self,
+        prefix: &str,
+        continuation: Option<&str>,
+        shallow: bool,
+    ) -> Result<DirectoryPage, ConnectionError> {
         let _permit = self.request(false).await?;
         let response = self
             .client
@@ -193,6 +212,7 @@ impl Connection {
             .bucket(&self.bucket)
             .prefix(prefix)
             .max_keys(1000)
+            .set_delimiter(shallow.then(|| "/".to_owned()))
             .set_continuation_token(continuation.map(str::to_owned))
             .send()
             .await?;
@@ -214,6 +234,16 @@ impl Connection {
                     .ok_or("S3 LIST response lacks a valid size")? as u64,
             });
         }
+        let mut prefixes = Vec::new();
+        if shallow {
+            for child in response.common_prefixes() {
+                let child = child.prefix().ok_or("S3 LIST common prefix missing")?;
+                if !child.starts_with(prefix) || child == prefix || !child.ends_with('/') {
+                    return Err("S3 LIST invalid common prefix".into());
+                }
+                prefixes.push(child.to_owned());
+            }
+        }
         let next = if response
             .is_truncated()
             .ok_or("S3 LIST lacks truncation status")?
@@ -222,14 +252,17 @@ impl Connection {
                 .next_continuation_token()
                 .filter(|t| !t.is_empty() && Some(*t) != continuation)
                 .ok_or("S3 LIST pagination did not advance")?;
-            if objects.is_empty() {
+            if objects.is_empty() && prefixes.is_empty() {
                 return Err("S3 LIST returned an empty truncated page".into());
             }
             Some(token.to_owned())
         } else {
             None
         };
-        Ok(ObjectPage { objects, next })
+        Ok(DirectoryPage {
+            page: ObjectPage { objects, next },
+            prefixes,
+        })
     }
     /// Offline sweep guard only. HEAD + DELETE is NOT atomic: callers must
     /// stop every client. Does not require provider support for conditional DELETE.
@@ -1105,6 +1138,58 @@ mod tests {
             b"page"
         );
         assert_eq!(c.get("root", 4).await.unwrap().unwrap().bytes, b"root");
+        server.await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod directory_tests {
+    use super::*;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+    #[tokio::test]
+    async fn delimiter_listing_accepts_prefix_only_pages_and_advances_continuation() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let connection =
+            Connection::test_client(&format!("http://{}", listener.local_addr().unwrap()));
+        let server = tokio::spawn(async move {
+            for index in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                let mut buffer = [0; 1024];
+                while !request.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+                    let count = stream.read(&mut buffer).await.unwrap();
+                    assert!(count > 0);
+                    request.extend_from_slice(&buffer[..count]);
+                }
+                let request = String::from_utf8(request).unwrap();
+                assert!(request.contains("delimiter=%2F") || request.contains("delimiter=/"));
+                if index == 1 {
+                    assert!(request.contains("continuation-token=next"));
+                }
+                let body = if index == 0 {
+                    "<ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken>next</NextContinuationToken><CommonPrefixes><Prefix>unit/namespace/</Prefix></CommonPrefixes></ListBucketResult>"
+                } else {
+                    "<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>unit/header</Key><ETag>tag</ETag><Size>1</Size></Contents></ListBucketResult>"
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let first = connection.list_directory("unit/", None).await.unwrap();
+        assert!(first.page.objects.is_empty());
+        assert_eq!(first.prefixes, ["unit/namespace/"]);
+        let second = connection
+            .list_directory("unit/", first.page.next.as_deref())
+            .await
+            .unwrap();
+        assert_eq!(second.page.objects[0].key, "unit/header");
+        assert!(second.page.next.is_none());
         server.await.unwrap();
     }
 }

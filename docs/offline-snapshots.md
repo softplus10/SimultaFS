@@ -35,9 +35,12 @@ rejected by that store. The CLI exposes no writable snapshot mount. All commands
 use volume administration credentials; they do not apply a mounted user's DAC.
 
 Capture includes committed contents only, and does not flush dirty buffers in
-other clients. Its successful root CAS is the capture point: any intervening root
-commit invalidates the preparation and capture retries from a fresh tree. The
-saved reference precedes the catalog edit in that CAS, so no tree points to itself.
+other clients. The snapshot stores the committed tree observed at transaction begin
+(T0), which is within the create call. Its successful root CAS publishes that
+reference, but intervening unrelated file/namespace commits can rebase without
+recapturing it. Catalog conflicts restart capture with a fresh T0. This guarantees
+a consistent point within the call, not the state immediately before publication.
+The saved reference precedes the catalog edit, so no tree points to itself.
 There is one publication CAS, plus catalog revision and COW path writes. Work is
 independent of volume inode count, but depends on bounded catalog size/tree depth
 and contention; this is not a claim of one HTTP request or constant latency.
@@ -77,8 +80,14 @@ Snapshots share the original immutable radix pages, logical metadata revisions,
 inode keys, index pages and data packs. Live writes use COW paths and revisions;
 logical retirement does not delete physical objects. GC marks metadata from the
 live tree and every **currently registered** snapshot tree. A shared page is reused
-only with identical authenticated reference length and radix path. Traversal and
-physical listing limits are enforced before namespace deletion.
+only with identical authenticated reference length and radix path. The caller mark budget is checked before namespace deletion. Physical namespace
+LIST results are spooled to anonymous private disk before deletion, so an arbitrarily
+large retired history does not exhaust candidate memory or invalidate offset tokens.
+GC inventory prunes the physical namespace subtree using S3 delimiters; foreign keys
+remain accounted for. Spool creation/write failures abort before namespace deletion; preceding GC
+phases may already have reclaimed other orphans. The spool uses `TMPDIR` (default
+`/tmp`); choose a disk-backed writable directory for large sweeps, especially if
+`/tmp` is a tmpfs.
 
 Data GC traverses each saved root using its own logical inventory and marks all
 referenced packs. The physical pack listing is reused across roots; additional
@@ -94,8 +103,10 @@ dead records in a live pack are not compacted.
 Subtree restore remains an exclusive, single-attempt metadata copy beneath a new
 directory, preserving hard links, sparse files, symlinks and POSIX metadata with
 fresh inode IDs/keys. It uses the saved tree as source and shares data-record
-capabilities. It remains O(N), subject to 1,024 staged writes / 32 MiB ciphertext /
-4,096 read keys and the inventory budget. Concurrent metadata changes abort it.
+capabilities. It remains O(N), subject to 1,024 staged writes, 32 MiB staged ciphertext and
+the inventory budget. Offline restore/GC guard the pinned root ETag instead of
+accumulating individual read keys, so they have no 4,096-key read-set ceiling.
+Concurrent metadata changes abort publication.
 Large batched restores and whole-volume rollback are not implemented.
 
 Whole-volume rollback must preserve current catalog semantics, monotonic generation
@@ -107,3 +118,9 @@ Snapshots provide committed/crash-consistent state, not application quiescence.
 With asynchronous rclone writeback, root acknowledgement may precede Drive flush;
 snapshot capture does not add a remote durability barrier. Retain gateway cache
 state across restart, and independently drain/verify Drive when that is required.
+
+Inventory-guarded offline transactions may stage logical deletions up to the caller
+inventory budget, so GC can also prune more than 1,024 unreachable inode/index keys
+in one root CAS. Ordinary writers and metadata-producing restore transactions keep
+the existing staging limits. Root ETag validation remains mandatory for the entire
+prune; prepared COW memoization stays bounded independently.

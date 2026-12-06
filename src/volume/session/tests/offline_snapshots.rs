@@ -431,10 +431,11 @@ async fn empty_inline_and_large_all_hole_files_keep_their_saved_representations(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_concurrent_commit_retries_capture_from_a_fresh_root() {
+async fn a_concurrent_commit_rebases_capture_without_changing_its_t0_tree() {
     let server = Server::new();
     let v = volume(&server, 1).await;
     let started = server.state.started.load(Ordering::SeqCst);
+    let metadata_puts = server.state.metadata_puts.load(Ordering::SeqCst);
     *server.state.block.lock().unwrap() = true;
     let writer = v.clone();
     let task = tokio::spawn(async move { writer.create_snapshot("raced", offline()).await });
@@ -449,7 +450,16 @@ async fn a_concurrent_commit_retries_capture_from_a_fresh_root() {
     let snapshot = v.open_snapshot(info.id).await.unwrap();
     assert_eq!(
         snapshot.load(v.root).await.unwrap().body.generation,
+        loaded.body.generation
+    );
+    assert_eq!(
+        v.load(v.root).await.unwrap().body.generation,
         body.generation
+    );
+    assert_eq!(
+        server.state.metadata_puts.load(Ordering::SeqCst) - metadata_puts,
+        2,
+        "one live inode revision and one catalog revision; rebase must reuse the prepared catalog"
     );
     assert_eq!(v.list_snapshots().await.unwrap().len(), 1);
     {

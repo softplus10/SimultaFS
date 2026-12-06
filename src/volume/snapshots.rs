@@ -352,7 +352,7 @@ impl Volume {
     ) -> Result<Loaded> {
         options.check()?;
         // Offline restore must fail after any concurrent namespace commit.
-        self.store.capture_tree().ok_or(Error::Invalid)?;
+        self.store.require_unchanged_root();
         super::namespace::validate_name(name)?;
         if self.lookup(parent, name).await?.is_some() {
             return Err(Error::Exists);

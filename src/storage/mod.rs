@@ -2,8 +2,9 @@
 mod metadata_cache;
 pub mod namespace;
 pub mod s3;
+mod sweep_spool;
 
-use s3::{Connection, ConnectionError, ObjectPage, PutResult, StoredObject};
+use s3::{Connection, ConnectionError, DirectoryPage, ObjectPage, PutResult, StoredObject};
 use std::{future::Future, pin::Pin, sync::Arc};
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -13,9 +14,25 @@ pub trait ObjectStore: Send + Sync {
     fn namespace_store(&self) -> Option<namespace::NamespaceStore> {
         None
     }
-    /// Pin the transaction's original tree; invalidate capture if another root wins.
+    /// Return the committed tree observed at transaction begin (T0); allow rebase.
     fn capture_tree(&self) -> Option<crate::format::namespace::Reference> {
         None
+    }
+    /// Guard offline scans by the entire pinned root, without per-key read tracking.
+    fn require_unchanged_root(&self) {}
+    /// Providers with hierarchical listing can prune reserved subtrees before recursion.
+    /// Flat fallback remains bounded by the consumer's object/directory budgets.
+    fn list_directory<'a>(
+        &'a self,
+        prefix: &'a str,
+        continuation: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<DirectoryPage, ConnectionError>> {
+        Box::pin(async move {
+            Ok(DirectoryPage {
+                page: self.list_page(prefix, continuation).await?,
+                prefixes: vec![],
+            })
+        })
     }
     fn root_etag(&self) -> Option<String> {
         None
@@ -108,6 +125,14 @@ pub trait ObjectStore: Send + Sync {
 }
 
 impl ObjectStore for Connection {
+    fn list_directory<'a>(
+        &'a self,
+        prefix: &'a str,
+        continuation: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<DirectoryPage, ConnectionError>> {
+        Box::pin(Connection::list_directory(self, prefix, continuation))
+    }
+
     fn get<'a>(
         &'a self,
         key: &'a str,
