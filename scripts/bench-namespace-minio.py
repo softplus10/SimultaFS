@@ -27,7 +27,10 @@ import time
 import urllib.parse
 import urllib.request
 import uuid
-import request_trace
+
+_trace_spec = importlib.util.spec_from_file_location('request_trace', Path(__file__).with_name('request_trace.py'))
+request_trace = importlib.util.module_from_spec(_trace_spec)
+_trace_spec.loader.exec_module(request_trace)
 
 spec = importlib.util.spec_from_file_location('namespace_drive_bench', Path(__file__).with_name('bench-namespace-contention.py'))
 helpers = importlib.util.module_from_spec(spec)

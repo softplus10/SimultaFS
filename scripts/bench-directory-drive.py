@@ -10,6 +10,7 @@ local disk cache. This test unmounts clients, drains uploads, and verifies bytes
 through a new cache-disabled gateway before purging its own UUID volume.
 """
 import argparse
+import importlib.util
 import hashlib
 import urllib.request
 import urllib.error
@@ -30,7 +31,10 @@ import threading
 import time
 import urllib.parse
 import uuid
-import request_trace
+
+_trace_spec = importlib.util.spec_from_file_location('request_trace', Path(__file__).with_name('request_trace.py'))
+request_trace = importlib.util.module_from_spec(_trace_spec)
+_trace_spec.loader.exec_module(request_trace)
 
 
 def drive_events(path):
