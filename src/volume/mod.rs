@@ -187,6 +187,32 @@ fn pieces(body: &InodeBody) -> Vec<Piece> {
 }
 
 impl Volume {
+    pub fn set_metadata_cache_ttl(&self, ttl: std::time::Duration) -> Result<()> {
+        self.store
+            .namespace_store()
+            .ok_or(Error::Invalid)?
+            .set_read_cache_ttl(ttl)?;
+        Ok(())
+    }
+    pub(super) async fn metadata_read_view(&self) -> Result<Arc<Self>> {
+        let store = if self.store.is_transaction_view() {
+            self.store.clone()
+        } else {
+            self.store
+                .namespace_store()
+                .ok_or(Error::Invalid)?
+                .metadata_read_view()
+                .await?
+        };
+        Ok(Arc::new(self.view(store)))
+    }
+    pub(super) async fn read_transaction<T, F, Fut>(&self, operation: F) -> Result<T>
+    where
+        F: FnOnce(Arc<Self>) -> Fut,
+        Fut: std::future::Future<Output = Result<T>>,
+    {
+        operation(self.metadata_read_view().await?).await
+    }
     pub(super) async fn fresh_read_view(&self) -> Result<Arc<Self>> {
         let store = if self.store.is_transaction_view() {
             self.store.clone()
@@ -628,7 +654,7 @@ impl Volume {
         Err(Error::Conflict)
     }
     pub async fn list(&self, id: [u8; 16]) -> Result<Vec<Entry>> {
-        self.transaction(|v| async move { v.list_inner(id).await })
+        self.read_transaction(|v| async move { v.list_inner(id).await })
             .await
     }
     async fn list_inner(&self, id: [u8; 16]) -> Result<Vec<Entry>> {

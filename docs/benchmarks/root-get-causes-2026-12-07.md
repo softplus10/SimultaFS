@@ -152,3 +152,8 @@ and rerun after benchmarking, proving the full-root error guard is necessary eve
 when the healthy member's read set is disjoint.
 
 Private artifacts: `/home/hkim/.local/state/simultafs/root-causes-20261207T082924Z/{minio,drive}-{before,after}/report.json`. Reports include aggregate attribution and frozen binary hashes; credentials and raw gateway headers remain private.
+
+The subsequent [20-second read-cache comparison](metadata-read-cache-2026-12-07.md)
+uses the newly accepted bounded-staleness policy and removes the remaining warm
+root GETs. New mounts now default to 20 seconds; zero selects the strict policy
+measured above.

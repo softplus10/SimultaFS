@@ -1093,3 +1093,94 @@ async fn gc_prunes_more_than_1024_unreachable_logical_revisions_atomically() {
         inode::FILE
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a disposable real S3/MinIO bucket"]
+async fn cached_metadata_keeps_concurrent_namespace_and_file_writes_atomic() {
+    let c = connection();
+    let prefix = prefix();
+    let policy = WriterPolicy::default();
+    let a = Volume::format(c.clone(), prefix.clone(), b"cached metadata", policy)
+        .await
+        .unwrap();
+    let left = a
+        .create(a.root, "left", inode::DIRECTORY)
+        .await
+        .unwrap()
+        .body
+        .id;
+    let right = a
+        .create(a.root, "right", inode::DIRECTORY)
+        .await
+        .unwrap()
+        .body
+        .id;
+    let b = Volume::open(c.clone(), prefix.clone(), b"cached metadata", None, policy)
+        .await
+        .unwrap();
+    let observer = Volume::open(c, prefix, b"cached metadata", None, policy)
+        .await
+        .unwrap();
+    a.set_metadata_cache_ttl(Duration::from_secs(20)).unwrap();
+    b.set_metadata_cache_ttl(Duration::from_secs(20)).unwrap();
+    let qa = a.enable_commit_queue().unwrap();
+    let qb = b.enable_commit_queue().unwrap();
+    let wa = tokio::spawn(qa.clone().run());
+    let wb = tokio::spawn(qb.clone().run());
+    let mut jobs = tokio::task::JoinSet::new();
+    for i in 0..16 {
+        for (label, volume) in [('a', a.clone()), ('b', b.clone())] {
+            jobs.spawn(async move {
+                volume
+                    .create(volume.root, &format!("{label}-{i}"), inode::FILE)
+                    .await
+            });
+        }
+    }
+    while let Some(result) = jobs.join_next().await {
+        result.unwrap().unwrap();
+    }
+    assert_eq!(observer.list(observer.root).await.unwrap().len(), 34);
+    let (x, y) = tokio::join!(
+        a.create(a.root, "same", inode::FILE),
+        b.create(b.root, "same", inode::FILE)
+    );
+    assert_eq!(usize::from(x.is_ok()) + usize::from(y.is_ok()), 1);
+    assert_eq!(observer.list(observer.root).await.unwrap().len(), 35);
+    let (x, y) = tokio::join!(
+        a.rename(a.root, "left", right, "left", false),
+        b.rename(b.root, "right", left, "right", false)
+    );
+    assert_eq!(usize::from(x.is_ok()) + usize::from(y.is_ok()), 1);
+    assert_eq!(observer.load(observer.root).await.unwrap().body.nlink, 3);
+    let cache = std::env::temp_dir().join(format!(
+        "simultafs-cached-{}",
+        uuid::Uuid::from_bytes(crypto::random_uuid().unwrap())
+    ));
+    std::fs::create_dir_all(&cache).unwrap();
+    let loaded = a.create(a.root, "data", inode::FILE).await.unwrap();
+    let id = loaded.body.id;
+    let mut seed = a.file(loaded, &cache).unwrap();
+    seed.write(0, b"abcdefgh").await.unwrap();
+    seed.commit().await.unwrap();
+    let mut first = a.file(seed.base.clone(), &cache).unwrap();
+    let mut second = b.file(seed.base.clone(), &cache).unwrap();
+    first.write(0, b"AA").await.unwrap();
+    second.write(6, b"ZZ").await.unwrap();
+    let (x, y) = tokio::join!(first.commit(), second.commit());
+    x.unwrap();
+    y.unwrap();
+    let mut reader = observer
+        .file(observer.load(id).await.unwrap(), &cache)
+        .unwrap();
+    assert_eq!(reader.read(0, 8).await.unwrap(), b"AAcdefZZ");
+    qa.shutdown().await;
+    qb.shutdown().await;
+    wa.await.unwrap();
+    wb.await.unwrap();
+    drop(reader);
+    drop(first);
+    drop(second);
+    drop(seed);
+    std::fs::remove_dir_all(cache).unwrap();
+}

@@ -12,6 +12,7 @@ Different mounts have independent budgets; these options are not a volume quota.
 | `--max-cached-inodes` | 65536 | FUSE inode registry and tracked writeback sessions |
 | `--writeback-delay-ms` | 2000 | Automatic close/dirty-attribute quiet window; fsync bypasses waiting |
 | `--writeback-batch-files` | 32 | Maximum small-file candidates per writeback job (1–64) |
+| `--metadata-cache-seconds` | 20 | Ordinary metadata-root read reuse (0–300 s); 0 disables this cache |
 | `--capacity-gib` | 1048576 (1 PiB) | Virtual display capacity only; never gates writes |
 
 `--parallelism` still bounds each file pipeline. The shared S3 request budget
@@ -43,12 +44,18 @@ The [atomic namespace](atomic-namespace.md) adds a per-volume cache of at most
 128 immutable radix pages (64 KiB encoded each), plus bounded decoded-page overhead,
 and a ciphertext revision LRU of at most 128 entries / 8 MiB / 256 KiB per entry.
 These immutable caches avoid network reads only after an authenticated root has
-selected the revision. Read operations still acquire a fresh root from S3; no TTL hides concurrent commits.
-The common write coordinator may prepare against one remembered authenticated root
-and validate it by CAS. Stale precondition errors require a full-root guard and
-fresh replay before returning; metadata-update conflict baselines still start fresh.
-Successful root reads/CAS responses refresh the remembered snapshot. Its bounded
-root/receipt metadata is outside managed file-working-memory accounting.
+selected the revision. New mounts reuse an authenticated root for ordinary metadata reads for up to
+20 seconds (`--metadata-cache-seconds`, 0–300). Cache hits do not renew validation
+age; confirmed local writes update it immediately. Expired reads share a refresh
+and fail if that refresh fails. Remote changes become visible on a later lookup
+or listing after expiry; existing open file data stays pinned. The library remains
+uncached by default until configured explicitly. See [metadata read caching](metadata-read-cache.md).
+Write transactions, conflict/error guards, recovery and administrative scans still
+acquire fresh roots when required. The common write coordinator may prepare against
+one remembered authenticated root and validate it by CAS. Stale precondition errors
+require a full-root guard and fresh replay before returning; metadata-update
+conflict baselines still start fresh. Root/receipt snapshots are bounded protocol
+metadata outside managed file-working-memory accounting.
 Offline integrity scans start with separate cold namespace caches.
 Each ordinary metadata transaction bounds staging to 32 MiB / 1,024 keys,
 ordinary online read sets to 4,096 keys, and COW memoization to 4,096 entries.
@@ -82,7 +89,7 @@ Busy and large files use independent preparation workers before publication.
 Coalescing eligibility is capped at three quiet windows; occupied workers and
 network I/O can take longer. Explicit fsync/fdatasync, directory/mount-wide barriers,
 shutdown and resource pressure bypass the close delay. Close remains asynchronous.
-No read-only metadata TTL was introduced. `--writeback-delay-ms 0
+Metadata read freshness is controlled separately by `--metadata-cache-seconds`. `--writeback-delay-ms 0
 --writeback-batch-files 1` selects immediate individual preparation jobs; publication
 still uses the common coordinator. See the [behavior and measurements](benchmarks/common-mutation-batches-2026-12-07.md).
 

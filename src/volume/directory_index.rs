@@ -384,7 +384,7 @@ impl Volume {
         id: [u8; 16],
         name: &str,
     ) -> Result<Option<(Entry, Loaded)>> {
-        self.transaction(|v| async move {
+        self.read_transaction(|v| async move {
             let Some(entry) = v.lookup_inner(id, name).await? else {
                 return Ok(None);
             };
@@ -394,7 +394,7 @@ impl Volume {
         .await
     }
     pub async fn lookup(&self, id: [u8; 16], name: &str) -> Result<Option<Entry>> {
-        self.transaction(|v| async move { v.lookup_inner(id, name).await })
+        self.read_transaction(|v| async move { v.lookup_inner(id, name).await })
             .await
     }
     pub async fn directory_after(
@@ -403,7 +403,7 @@ impl Volume {
         after: Option<&str>,
         limit: usize,
     ) -> Result<Vec<Entry>> {
-        self.transaction(|v| async move { v.directory_after_inner(id, after, limit).await })
+        self.read_transaction(|v| async move { v.directory_after_inner(id, after, limit).await })
             .await
     }
 }

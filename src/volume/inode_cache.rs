@@ -21,7 +21,7 @@ impl InodeCache {
     }
     /// New opens validate the server version even between periodic polls.
     pub async fn open(&self, id: [u8; 16]) -> super::Result<Loaded> {
-        let view = self.volume.fresh_read_view().await?;
+        let view = self.volume.metadata_read_view().await?;
         if let Some(cached) = self.latest(id)
             && view.inode_etag(id).await? == cached.etag
         {
@@ -75,7 +75,7 @@ impl InodeCache {
         if entries.is_empty() {
             return;
         }
-        let view = match self.volume.fresh_read_view().await {
+        let view = match self.volume.metadata_read_view().await {
             Ok(view) => view,
             Err(error) => {
                 log::warn!("inode snapshot poll failed: {error}");

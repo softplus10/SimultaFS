@@ -71,7 +71,9 @@ struct Inner {
     metrics: Counters,
     pages: Mutex<PageCache>,
     values: Mutex<MetadataCache>,
-    known_root: Mutex<Option<Snapshot>>,
+    known_root: Mutex<Option<(Snapshot, std::time::Instant)>>,
+    read_cache_ms: AtomicU64,
+    read_refresh: tokio::sync::Mutex<()>,
 }
 #[derive(Clone)]
 pub struct NamespaceStore {
@@ -169,6 +171,8 @@ impl NamespaceStore {
                 pages: Mutex::default(),
                 values: Mutex::default(),
                 known_root: Mutex::default(),
+                read_cache_ms: AtomicU64::new(0),
+                read_refresh: tokio::sync::Mutex::default(),
             }),
         }
     }
@@ -266,6 +270,7 @@ impl NamespaceStore {
     }
     async fn snapshot(&self, site: &'static str) -> Result<Snapshot> {
         let _trace = crate::request_trace::root_read(site);
+        let checked_at = std::time::Instant::now();
         let name = self.root_key();
         let object = self
             .inner
@@ -278,7 +283,7 @@ impl NamespaceStore {
             root: Root::decode(&plain)?,
             etag: object.etag,
         };
-        self.remember_root(snapshot.clone());
+        self.remember_root(snapshot.clone(), checked_at);
         Ok(snapshot)
     }
     /// The tree published by the latest root; readers pin it with `frozen`.
@@ -293,21 +298,66 @@ impl NamespaceStore {
             stage: Mutex::default(),
         }))
     }
-    fn remember_root(&self, snapshot: Snapshot) {
+    fn remember_root(&self, snapshot: Snapshot, checked_at: std::time::Instant) {
         let mut known = self.inner.known_root.lock().unwrap();
-        if known
-            .as_ref()
-            .is_none_or(|old| old.root.generation <= snapshot.root.generation)
-        {
-            *known = Some(snapshot);
+        if known.as_ref().is_none_or(|(old, at)| {
+            old.root.generation < snapshot.root.generation
+                || (old.root.generation == snapshot.root.generation && *at <= checked_at)
+        }) {
+            *known = Some((snapshot, checked_at));
         }
+    }
+    /// Opt-in bounded staleness for ordinary metadata reads. Writes/guards and
+    /// offline administration bypass this policy. Cache hits never renew age.
+    pub fn set_read_cache_ttl(&self, ttl: std::time::Duration) -> Result<()> {
+        if ttl > std::time::Duration::from_secs(300) {
+            return Err("metadata cache TTL must be 0..300 seconds".into());
+        }
+        self.inner
+            .read_cache_ms
+            .store(ttl.as_millis().try_into()?, Ordering::Relaxed);
+        Ok(())
+    }
+    fn cached_read_root(&self) -> Option<Snapshot> {
+        let millis = self.inner.read_cache_ms.load(Ordering::Relaxed);
+        if millis == 0 {
+            return None;
+        }
+        self.inner
+            .known_root
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|(_, at)| at.elapsed() < std::time::Duration::from_millis(millis))
+            .map(|(snapshot, _)| snapshot.clone())
+    }
+    async fn read_snapshot(&self, site: &'static str) -> Result<Snapshot> {
+        if let Some(snapshot) = self.cached_read_root() {
+            return Ok(snapshot);
+        }
+        if self.inner.read_cache_ms.load(Ordering::Relaxed) == 0 {
+            return self.snapshot(site).await;
+        }
+        // Gather concurrent expiry readers behind one refresh, without blocking
+        // fresh write validation or returning an expired cache on refresh errors.
+        let _refresh = self.inner.read_refresh.lock().await;
+        if let Some(snapshot) = self.cached_read_root() {
+            return Ok(snapshot);
+        }
+        self.snapshot(site).await
+    }
+    pub(crate) async fn metadata_read_view(&self) -> Result<Arc<dyn ObjectStore>> {
+        Ok(Arc::new(Frozen {
+            owner: self.clone(),
+            snapshot: self.read_snapshot("read_view").await?,
+        }))
     }
     /// Only for writes whose success is validated by CAS. Failed preconditions
     /// must guard the entire root, then retry fresh if that guard changes.
     pub(crate) async fn begin_optimistic(&self) -> Result<Arc<Transaction>> {
         let known = self.inner.known_root.lock().unwrap().clone();
         match known {
-            Some(snapshot) => Ok(Arc::new(Transaction {
+            Some((snapshot, _)) => Ok(Arc::new(Transaction {
                 owner: self.clone(),
                 snapshot,
                 id: crypto::random_uuid()?,
@@ -944,6 +994,7 @@ impl NamespaceStore {
             // An earlier attempt has now been ruled out by the retained receipt
             // check. Only this CAS can introduce a new ambiguous outcome.
             attempted_generation = snapshot.root.generation;
+            let checked_at = std::time::Instant::now();
             match self
                 .inner
                 .base
@@ -951,7 +1002,7 @@ impl NamespaceStore {
                 .await
             {
                 Ok(PutResult::Applied(etag)) => {
-                    self.remember_root(Snapshot { root, etag });
+                    self.remember_root(Snapshot { root, etag }, checked_at);
                     self.inner.metrics.commits.fetch_add(1, Ordering::Relaxed);
                     self.finish_deletes(&data_deletes).await?;
                     return Ok(true);
@@ -1260,7 +1311,7 @@ impl ObjectStore for NamespaceStore {
                 return self.inner.base.get(key, limit).await;
             }
             let key = self.relative(key)?;
-            let snapshot = self.snapshot("get").await?;
+            let snapshot = self.read_snapshot("get").await?;
             match self.lookup(&snapshot.root, key).await? {
                 Some(r) => self.object(key, &r, limit).await,
                 None => Ok(None),
@@ -1303,7 +1354,7 @@ impl ObjectStore for NamespaceStore {
             if self.direct(key) {
                 return self.inner.base.head_etag(key).await;
             }
-            let snapshot = self.snapshot("head_etag").await?;
+            let snapshot = self.read_snapshot("head_etag").await?;
             self.lookup(&snapshot.root, self.relative(key)?)
                 .await?
                 .map(|r| r.etag())

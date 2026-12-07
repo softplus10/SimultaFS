@@ -109,6 +109,7 @@ def main():
     parser.add_argument('--rclone', default=str(Path.home()/'.local/bin/rclone'))
     parser.add_argument('--drive-config', default=str(Path.home()/'.config/rclone/rclone.conf'))
     parser.add_argument('--drive-remote', default='drive-buckets:')
+    parser.add_argument('--metadata-cache-seconds', type=int, default=0, help='Client metadata TTL; 0 retains strict benchmark visibility.')
     args = parser.parse_args()
     if not 0 <= args.latency_ms <= 100 or not 8 <= args.small_bytes <= 1048576:
         parser.error('latency must be 0..100 ms and small-bytes 8..1048576')
@@ -121,6 +122,8 @@ def main():
     binary = str(Path(args.binary).resolve())
     with Path(binary).open('rb') as executable:
         binary_sha256 = hashlib.file_digest(executable,'sha256').hexdigest()
+    if not 0 <= args.metadata_cache_seconds <= 300:
+        parser.error('metadata-cache-seconds must be 0..300')
     os.umask(0o077)
     work = Path(args.work_dir).resolve()
     work.mkdir(mode=0o700, parents=True, exist_ok=False)
@@ -250,7 +253,7 @@ def main():
     def start():
         nonlocal proc
         proc = subprocess.Popen([binary, 'mount', str(mount), *common,
-            '--cache-dir', str(work/'cache'), '--s3-requests', '8', '--inode-poll-seconds', '3600'],
+            '--cache-dir', str(work/'cache'), '--s3-requests', '8', '--inode-poll-seconds', '3600', '--metadata-cache-seconds', str(args.metadata_cache_seconds)],
             env=client, stdout=mount_log, stderr=mount_log)
         for _ in range(6000):
             if os.path.ismount(mount):
@@ -432,7 +435,7 @@ def main():
         mount_log.close()
         drive = drive_events(raw_log)
         traces = request_trace.read([work/'mount.log'])
-        report = dict(label=args.label, entries=args.entries, verified=success, added_round_trip_ms=args.latency_ms, small_bytes=args.small_bytes,
+        report = dict(metadata_cache_seconds=args.metadata_cache_seconds, label=args.label, entries=args.entries, verified=success, added_round_trip_ms=args.latency_ms, small_bytes=args.small_bytes,
                       binary_sha256=binary_sha256,
                       drive_latency_scope='HTTP request to response headers; summed overlapping requests are not wall time',
                       phases=[])

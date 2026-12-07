@@ -33,7 +33,7 @@ impl FileSession {
     /// to all local handles until their commit barrier resolves them.
     pub async fn validate_open(&mut self) -> Result<()> {
         if !self.edits.changed && self.uploads.is_idle() {
-            let view = self.volume.fresh_read_view().await?;
+            let view = self.volume.metadata_read_view().await?;
             if view.inode_etag(self.base.body.id).await? != self.base.etag {
                 let latest = view.load(self.base.body.id).await?;
                 self.refresh_from(false, Some(latest)).await?;
@@ -200,7 +200,15 @@ impl FileSession {
         }
         // Cached pages can originate before a remote edit even when partial
         // references keep their old backing object alive. Check the inode itself.
-        if origin.is_some() && self.volume.inode_etag(self.base.body.id).await? != self.base.etag {
+        if origin.is_some()
+            && self
+                .volume
+                .fresh_read_view()
+                .await?
+                .inode_etag(self.base.body.id)
+                .await?
+                != self.base.etag
+        {
             self.refresh(false).await?;
         }
         for _ in 0..CAS_ATTEMPTS {
@@ -482,7 +490,13 @@ impl FileSession {
         for _ in 0..CAS_ATTEMPTS {
             let latest = match first.take() {
                 Some(latest) => latest,
-                None => self.volume.load(self.base.body.id).await?,
+                None => {
+                    self.volume
+                        .fresh_read_view()
+                        .await?
+                        .load(self.base.body.id)
+                        .await?
+                }
             };
             if (missing_chunk && latest.etag == self.base.etag)
                 || unavailable.as_ref() == Some(&latest.etag)

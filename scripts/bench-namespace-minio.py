@@ -69,9 +69,14 @@ def main():
     parser.add_argument('--latency-ms', type=float, default=0,
                         help='Optional added round-trip delay per HTTP attempt; zero is native MinIO.')
     parser.add_argument('--copy-only', action='store_true', help='Stop after the verified eight-file cp workload.')
+    parser.add_argument('--metadata-cache-seconds', type=int, default=0, help='Client metadata TTL; 0 retains strict benchmark visibility.')
     args = parser.parse_args()
     if not 1 <= args.rounds <= 20 or not 0 <= args.latency_ms <= 100:
         parser.error('rounds must be 1..20 and added latency 0..100 ms')
+    if not 0 <= args.metadata_cache_seconds <= 300:
+        parser.error('metadata-cache-seconds must be 0..300')
+    if args.metadata_cache_seconds and not args.copy_only:
+        parser.error('cached metadata requires --copy-only; contention assertions expect immediate visibility')
     os.umask(0o077)
     work = Path(args.work_dir).resolve()
     work.mkdir(parents=True, mode=0o700, exist_ok=False)
@@ -163,7 +168,7 @@ def main():
 
     def start(client):
         processes[client] = subprocess.Popen([binary, 'mount', str(mounts[client]), *common,
-            '--cache-dir', str(work/f'cache-{client}'), '--s3-requests', '8', '--inode-poll-seconds', '3600'],
+            '--cache-dir', str(work/f'cache-{client}'), '--s3-requests', '8', '--inode-poll-seconds', '3600', '--metadata-cache-seconds', str(args.metadata_cache_seconds)],
             env=clients[client], stdout=logs[client], stderr=logs[client])
         deadline = time.monotonic()+60
         while not os.path.ismount(mounts[client]):
@@ -406,7 +411,7 @@ def main():
         report = dict(label=args.label, measured_at=datetime.datetime.now(datetime.timezone.utc).isoformat(),
             backend='isolated local MinIO', filesystem=filesystem, minio_version=version, minio_sha256=sha256(minio),
             binary_sha256=sha256(binary), added_round_trip_ms=args.latency_ms,
-            settings=dict(clients=[1,2,4,8],rounds=args.rounds,parallelism=2,s3_requests=8,proxy_connection='close',copy_only=args.copy_only),
+            settings=dict(clients=[1,2,4,8],rounds=args.rounds,parallelism=2,s3_requests=8,proxy_connection='close',copy_only=args.copy_only,metadata_cache_seconds=args.metadata_cache_seconds),
             verified=verified and not cleanup_errors, cleanup_errors=cleanup_errors, phases=phases)
         (work/'report.json').write_text(json.dumps(report,indent=2)+'\n')
         if not cleanup_errors:

@@ -29,6 +29,9 @@ pub(super) struct Args {
     /// Poll metadata for open snapshots without changing their content.
     #[arg(long,default_value_t=5,value_parser=clap::value_parser!(u64).range(1..))]
     inode_poll_seconds: u64,
+    /// Cache ordinary metadata reads for this many seconds; 0 validates every read.
+    #[arg(long, default_value_t=20, value_parser=clap::value_parser!(u64).range(0..=300))]
+    metadata_cache_seconds: u64,
     #[command(flatten)]
     access: super::mount_session::Access,
     /// Force exit after this many shutdown seconds; may discard uncommitted data.
@@ -59,6 +62,7 @@ pub(super) fn run(args: Args) -> Result<(), ConnectionError> {
         cache_dir,
         threads,
         inode_poll_seconds,
+        metadata_cache_seconds,
         access,
         shutdown_timeout,
         memory_mib,
@@ -105,6 +109,7 @@ pub(super) fn run(args: Args) -> Result<(), ConnectionError> {
                 .checked_mul(1024 * 1024)
                 .ok_or("spool limit overflow")?,
         })?;
+    volume.set_metadata_cache_ttl(Duration::from_secs(metadata_cache_seconds))?;
     let shutdown = Arc::new(crate::shutdown::Shutdown::new(
         shutdown_timeout.map(Duration::from_secs),
     ));
