@@ -31,6 +31,8 @@ pub struct S3Filesystem {
     pub(super) capacity_bytes: u64,
     poller: tokio::task::JoinHandle<()>,
     writer: tokio::task::JoinHandle<()>,
+    committer: tokio::task::JoinHandle<()>,
+    pub(super) commits: Arc<simultafs::volume::commit_queue::CommitQueue>,
     shutdown: Arc<crate::shutdown::Shutdown>,
 }
 
@@ -41,10 +43,13 @@ impl S3Filesystem {
         cache: PathBuf,
         poll_interval: Duration,
         shutdown: Arc<crate::shutdown::Shutdown>,
-    ) -> Self {
+    ) -> Result<Self, Error> {
+        let commits = volume.enable_commit_queue()?;
         let root_id = volume.root;
         let inode_cache = Arc::new(InodeCache::new(volume.clone()));
         let writeback = Writeback::new(volume.resources.clone(), inode_cache.clone());
+        commits.attach_writeback(&writeback);
+        let committer = runtime.spawn(commits.clone().run());
         let writer = runtime.spawn(
             writeback
                 .clone()
@@ -60,7 +65,7 @@ impl S3Filesystem {
                 polling.poll_once().await;
             }
         });
-        Self {
+        Ok(Self {
             volume,
             runtime,
             capacity_bytes: 1 << 50, // 1 PiB, display only.
@@ -71,8 +76,10 @@ impl S3Filesystem {
             writeback,
             poller,
             writer,
+            committer,
+            commits,
             shutdown,
-        }
+        })
     }
 
     pub(super) fn creation_metadata(
@@ -424,6 +431,7 @@ impl S3Filesystem {
         if let Err(error) = self.runtime.block_on(self.writeback.shutdown()) {
             log::error!("mount shutdown has uncommitted data: {error}");
         }
+        self.runtime.block_on(self.commits.shutdown());
     }
 }
 
@@ -522,6 +530,7 @@ impl Drop for S3Filesystem {
     fn drop(&mut self) {
         self.shutdown();
         self.writer.abort();
+        self.committer.abort();
         self.shutdown.begin(crate::shutdown::Phase::Runtime);
     }
 }

@@ -7,3 +7,5 @@ pub mod crypto;
 #[cfg(feature = "sharing")]
 pub mod sharing;
 pub mod volume;
+
+pub mod request_trace;

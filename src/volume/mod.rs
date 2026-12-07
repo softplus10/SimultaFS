@@ -16,7 +16,7 @@ use std::{
     fs::OpenOptions,
     os::unix::fs::{FileExt, OpenOptionsExt},
     path::Path,
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 
 #[derive(Debug)]
@@ -134,6 +134,7 @@ mod gc;
 pub mod resources;
 pub use fsck::{FsckOptions, FsckReport};
 pub use gc::{GcOptions, GcReport};
+pub mod commit_queue;
 mod cow;
 
 mod metadata;
@@ -164,6 +165,7 @@ pub struct Volume {
     pub writer: WriterPolicy,
     pub resources: Arc<resources::Resources>,
     packs: Arc<packs::PackWriter>,
+    commits: Arc<Mutex<Option<Arc<commit_queue::CommitQueue>>>>,
 }
 #[derive(Clone)]
 pub struct Loaded {
@@ -185,6 +187,44 @@ fn pieces(body: &InodeBody) -> Vec<Piece> {
 }
 
 impl Volume {
+    pub fn set_metadata_cache_ttl(&self, ttl: std::time::Duration) -> Result<()> {
+        self.store
+            .namespace_store()
+            .ok_or(Error::Invalid)?
+            .set_read_cache_ttl(ttl)?;
+        Ok(())
+    }
+    pub(super) async fn metadata_read_view(&self) -> Result<Arc<Self>> {
+        let store = if self.store.is_transaction_view() {
+            self.store.clone()
+        } else {
+            self.store
+                .namespace_store()
+                .ok_or(Error::Invalid)?
+                .metadata_read_view()
+                .await?
+        };
+        Ok(Arc::new(self.view(store)))
+    }
+    pub(super) async fn read_transaction<T, F, Fut>(&self, operation: F) -> Result<T>
+    where
+        F: FnOnce(Arc<Self>) -> Fut,
+        Fut: std::future::Future<Output = Result<T>>,
+    {
+        operation(self.metadata_read_view().await?).await
+    }
+    pub(super) async fn fresh_read_view(&self) -> Result<Arc<Self>> {
+        let store = if self.store.is_transaction_view() {
+            self.store.clone()
+        } else {
+            self.store
+                .namespace_store()
+                .ok_or(Error::Invalid)?
+                .read_view()
+                .await?
+        };
+        Ok(Arc::new(self.view(store)))
+    }
     /// Every operation observes one root and publishes its entire write set with one CAS.
     pub(super) async fn transaction<T, F, Fut>(&self, operation: F) -> Result<T>
     where
@@ -265,6 +305,7 @@ impl Volume {
             writer: self.writer,
             resources: self.resources.clone(),
             packs: self.packs.clone(),
+            commits: self.commits.clone(),
         }
     }
     pub(super) async fn load_writable(&self, id: [u8; 16]) -> Result<Loaded> {
@@ -397,6 +438,7 @@ impl Volume {
             writer,
             resources: Arc::new(resources::Resources::default()),
             packs: Arc::default(),
+            commits: Arc::default(),
         });
         volume
             .create_inode(root, inode::DIRECTORY, metadata)
@@ -465,6 +507,7 @@ impl Volume {
             writer,
             resources: Arc::new(resources::Resources::default()),
             packs: Arc::default(),
+            commits: Arc::default(),
         });
         volume.load(volume.root).await?;
         volume.read_snapshot_catalog().await?;
@@ -611,7 +654,7 @@ impl Volume {
         Err(Error::Conflict)
     }
     pub async fn list(&self, id: [u8; 16]) -> Result<Vec<Entry>> {
-        self.transaction(|v| async move { v.list_inner(id).await })
+        self.read_transaction(|v| async move { v.list_inner(id).await })
             .await
     }
     async fn list_inner(&self, id: [u8; 16]) -> Result<Vec<Entry>> {
@@ -626,8 +669,43 @@ impl Volume {
         update: &MetadataUpdate,
         actor: (u32, u32),
     ) -> Result<Loaded> {
-        let baseline = self.load(id).await?;
-        let desired = update.apply(&baseline.body.metadata, actor)?;
+        if let Some(queue) = self.commit_queue() {
+            return queue
+                .submit(commit_queue::Mutation::Metadata {
+                    id,
+                    update: update.clone(),
+                    actor,
+                })
+                .await?
+                .loaded();
+        }
+        // Capture the baseline in the first transaction's pinned root, and
+        // retain it across retries so overlapping edits and ABA still conflict.
+        let baseline = tokio::sync::OnceCell::new();
+        self.transaction(|v| {
+            let baseline = &baseline;
+            async move {
+                let (loaded, desired) = baseline
+                    .get_or_try_init(|| async {
+                        let loaded = v.load(id).await?;
+                        let desired = update.apply(&loaded.body.metadata, actor)?;
+                        Ok::<_, Error>((loaded, desired))
+                    })
+                    .await?;
+                v.update_metadata_inner(id, update, actor, loaded, desired)
+                    .await
+            }
+        })
+        .await
+    }
+    async fn update_metadata_inner(
+        &self,
+        id: [u8; 16],
+        update: &MetadataUpdate,
+        actor: (u32, u32),
+        baseline: &Loaded,
+        desired: &crate::format::metadata::Metadata,
+    ) -> Result<Loaded> {
         retry_cas(|_| async {
             let mut loaded = match self.load_writable(id).await {
                 Ok(l) => l,
@@ -643,13 +721,13 @@ impl Volume {
             self.hydrate_file(&mut loaded).await?;
             let mut body = loaded.body.clone();
             update.apply(&body.metadata, actor)?;
-            let different = update.different_fields(&desired, &body.metadata);
+            let different = update.different_fields(desired, &body.metadata);
             if body.mutations.iter().any(|m| {
                 m.generation > baseline.body.generation && m.attribute_fields & different != 0
             }) {
                 return Err(Error::Conflict);
             }
-            body.metadata = update.rebase(&baseline.body.metadata, &body.metadata, &desired)?;
+            body.metadata = update.rebase(&baseline.body.metadata, &body.metadata, desired)?;
             body.generation = body.generation.checked_add(1).ok_or(Error::TooLarge)?;
             let generation = body.generation;
             record_mutation(

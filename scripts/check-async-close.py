@@ -120,7 +120,7 @@ log = open(log_path, 'ab')
 def start(*options):
     global process
     process = subprocess.Popen([binary, 'mount', str(mount), *common,
-                                '--cache-dir', str(cache), *options], stdout=log, stderr=log)
+                                '--cache-dir', str(cache), '--metadata-cache-seconds', '0', *options], stdout=log, stderr=log)
     wait(lambda: os.path.ismount(mount), 'mount did not start')
 
 def wait(predicate, message):

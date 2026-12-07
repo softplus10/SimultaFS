@@ -56,7 +56,7 @@ impl Connection {
         if !(2..=4096).contains(&limit) {
             return Err("S3 request limit must be 2..4096".into());
         }
-        let control = (limit / 8).clamp(1, 4);
+        let control = (limit / 2).clamp(1, 4);
         self.data_requests = Arc::new(Semaphore::new(limit - control));
         self.control_requests = Arc::new(Semaphore::new(control));
         Ok(self)
@@ -484,11 +484,16 @@ impl Connection {
             .unwrap_or_else(TimeoutConfig::builder)
             .disable_operation_attempt_timeout()
             .build();
-        let result = request
-            .customize()
-            .config_override(aws_sdk_s3::config::Builder::new().timeout_config(put_timeouts))
-            .send()
-            .await;
+        let root_cas = !data
+            && expected.is_some()
+            && (key == "namespace/root" || key.ends_with("/namespace/root"));
+        let mut overrides = aws_sdk_s3::config::Builder::new().timeout_config(put_timeouts);
+        if root_cas {
+            // A 412 must describe this attempt, not an automatic replay after a
+            // lost success. Namespace receipts resolve unknown outcomes instead.
+            overrides = overrides.retry_config(RetryConfig::standard().with_max_attempts(1));
+        }
+        let result = request.customize().config_override(overrides).send().await;
         drop(permit);
         match result {
             Ok(r) => {
@@ -516,7 +521,7 @@ impl Connection {
                 // Exact-byte readback resolves ambiguous/retried failures (including a
                 // lost 200 whose retry returned 409/412), while skipping deterministic
                 // client/auth rejections such as 400/401/403/404.
-                if should_readback(status) {
+                if should_readback(status) && !(root_cas && conflict) {
                     match self.get_class(key, bytes.len(), data, None, None).await {
                         Ok((Some(current), _)) if current.bytes.as_slice() == bytes.as_ref() => {
                             log::info!(
@@ -585,6 +590,100 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
+
+    #[tokio::test]
+    async fn metadata_requests_overlap_while_data_slots_are_saturated() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let conn = prod_connection(endpoint, Duration::from_secs(5))
+            .with_request_limit(8)
+            .unwrap();
+        let mut data = Vec::new();
+        for _ in 0..4 {
+            data.push(conn.request(true).await.unwrap());
+        }
+        let gate = Arc::new(tokio::sync::Barrier::new(5));
+        let server_gate = gate.clone();
+        let server = tokio::spawn(async move {
+            let mut handlers = tokio::task::JoinSet::new();
+            for _ in 0..4 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let gate = server_gate.clone();
+                handlers.spawn(async move {
+                    let _ = read_http_request(&mut stream).await;
+                    gate.wait().await;
+                    stream.write_all(b"HTTP/1.1 200 OK\r\nETag: \"v1\"\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").await.unwrap();
+                });
+            }
+            while let Some(result) = handlers.join_next().await {
+                result.unwrap();
+            }
+        });
+        let mut readers = tokio::task::JoinSet::new();
+        for i in 0..4 {
+            let c = conn.clone();
+            readers
+                .spawn(async move { c.get(&format!("metadata-{i}"), 10).await.unwrap().unwrap() });
+        }
+        tokio::time::timeout(Duration::from_secs(2), gate.wait())
+            .await
+            .expect("metadata capacity must remain available and parallel");
+        while let Some(result) = readers.join_next().await {
+            assert_eq!(result.unwrap().bytes, b"ok");
+        }
+        server.await.unwrap();
+        drop(data);
+    }
+
+    #[tokio::test]
+    async fn root_cas_does_not_retry_or_read_back_a_definitive_conflict() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let (headers, _) = read_http_request(&mut stream).await;
+            assert!(headers.starts_with("PUT /test/unit/namespace/root"));
+            stream.write_all(b"HTTP/1.1 412 Precondition Failed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+            drop(stream);
+            assert!(
+                tokio::time::timeout(Duration::from_millis(300), listener.accept())
+                    .await
+                    .is_err()
+            );
+        });
+        let conn = prod_connection(endpoint, Duration::from_secs(2));
+        assert!(matches!(
+            conn.put("unit/namespace/root", vec![1], Some("\"old\""))
+                .await
+                .unwrap(),
+            PutResult::Conflict
+        ));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn root_cas_disables_sdk_retries_and_reads_back_an_unknown_outcome() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            for (method, response) in [
+                ("PUT", b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".as_slice()),
+                ("GET", b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".as_slice()),
+            ] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let (headers, _) = read_http_request(&mut stream).await;
+                assert!(headers.starts_with(&format!("{method} /test/unit/namespace/root")));
+                stream.write_all(response).await.unwrap();
+            }
+        });
+        let conn = prod_connection(endpoint, Duration::from_secs(3));
+        assert!(
+            conn.put("unit/namespace/root", vec![1], Some("\"old\""))
+                .await
+                .is_err()
+        );
+        server.await.unwrap();
+    }
 
     fn prod_connection(endpoint: String, timeout: Duration) -> Connection {
         let partition = aws_sdk_s3::config::retry::RetryPartition::custom(endpoint.clone()).build();

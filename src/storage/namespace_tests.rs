@@ -25,8 +25,17 @@ struct Memory {
     reject_root: AtomicBool,
     lose_root: AtomicBool,
     root_gate: Mutex<Option<(Arc<tokio::sync::Barrier>, usize)>>,
+    page_gate: Mutex<Option<(Arc<tokio::sync::Barrier>, usize)>>,
+    reject_page: AtomicBool,
+    value_gate: Mutex<Option<Arc<tokio::sync::Barrier>>>,
+    reject_value: AtomicBool,
+    ambiguous_conflict: AtomicBool,
 }
 impl ObjectStore for Memory {
+    fn root_cas_conflicts_are_definitive(&self) -> bool {
+        !self.ambiguous_conflict.load(Ordering::SeqCst)
+    }
+
     fn get<'a>(
         &'a self,
         key: &'a str,
@@ -49,6 +58,35 @@ impl ObjectStore for Memory {
     ) -> BoxFuture<'a, Result<PutResult>> {
         Box::pin(async move {
             let root = key.ends_with("namespace/root");
+            if key.contains("/namespace/objects/") {
+                if self.reject_value.swap(false, Ordering::SeqCst) {
+                    return Err("injected revision failure".into());
+                }
+                let gate = self.value_gate.lock().unwrap().take();
+                if let Some(gate) = gate {
+                    gate.wait().await;
+                }
+            }
+            if key.contains("/namespace/pages/") {
+                if self.reject_page.swap(false, Ordering::SeqCst) {
+                    return Err("injected page failure".into());
+                }
+                let gate = {
+                    let mut gate = self.page_gate.lock().unwrap();
+                    gate.as_mut().and_then(|(barrier, left)| {
+                        if *left == 0 {
+                            None
+                        } else {
+                            *left -= 1;
+                            Some(barrier.clone())
+                        }
+                    })
+                };
+                if let Some(gate) = gate {
+                    gate.wait().await;
+                }
+            }
+
             let gate = if root {
                 let mut gate = self.root_gate.lock().unwrap();
                 gate.as_mut().and_then(|(barrier, left)| {
@@ -314,7 +352,7 @@ async fn root_and_page_encryption_bind_filesystem_key_and_physical_name() {
 }
 
 #[tokio::test]
-async fn preflight_rebases_disjoint_work_before_uploading_pages() {
+async fn a_stale_first_cas_rebases_disjoint_work_and_reuses_preparations() {
     let (m, n) = setup().await;
     let seed = n.begin().await.unwrap();
     for i in 0..160 {
@@ -350,13 +388,14 @@ async fn preflight_rebases_disjoint_work_before_uploading_pages() {
     };
     let before = pages();
     assert!(n.commit(&b).await.unwrap());
-    // Preflight skips the obsolete root: only the private leaf + current root page.
-    assert_eq!(pages() - before, 2);
+    // The stale attempt uploads a leaf/root pair; rebase reuses the private
+    // leaf and uploads just the new root page. Its revision is also reused.
+    assert_eq!(pages() - before, 3);
     assert_eq!(bytes(&n, &ka).await, Some(vec![1]));
     assert_eq!(bytes(&n, &kb).await, Some(vec![2]));
     assert_eq!(n.metrics().rebases, 1);
 
-    // Force both clients past preflight and preparation before either root PUT.
+    // Force both clients past preparation before either root PUT.
     // A real CAS loser must reuse its revision and unchanged private leaf.
     let a = n.begin().await.unwrap();
     let b = n.begin().await.unwrap();
@@ -387,7 +426,7 @@ async fn preflight_rebases_disjoint_work_before_uploading_pages() {
         2,
         "no revision reupload after CAS failure"
     );
-    assert_eq!(n.metrics().cas_conflicts, 1);
+    assert_eq!(n.metrics().cas_conflicts, 2);
     assert_eq!(bytes(&n, &ka).await, Some(vec![3]));
     assert_eq!(bytes(&n, &kb).await, Some(vec![4]));
 }
@@ -410,7 +449,7 @@ async fn immutable_cache_reuses_ciphertext_but_refreshes_root_and_honors_limits(
 }
 
 #[tokio::test]
-async fn obsolete_read_set_does_not_upload_any_preparations() {
+async fn a_stale_read_set_cannot_publish_its_preparations() {
     let (m, n) = setup().await;
     n.put("unit/parent", vec![0], None).await.unwrap();
     let stale = n.begin().await.unwrap();
@@ -425,8 +464,11 @@ async fn obsolete_read_set_does_not_upload_any_preparations() {
         .unwrap();
     let before = m.serial.load(Ordering::SeqCst);
     assert!(!n.commit(&stale).await.unwrap());
-    assert_eq!(m.serial.load(Ordering::SeqCst), before);
+    assert!(m.serial.load(Ordering::SeqCst) > before);
     assert!(bytes(&n, "unit/child").await.is_none());
+    assert_eq!(bytes(&n, "unit/parent").await, Some(vec![3]));
+    assert_eq!(n.metrics().cas_conflicts, 1);
+    assert_eq!(n.metrics().read_conflicts, 1);
 }
 
 #[tokio::test]
@@ -444,7 +486,9 @@ async fn long_preparation_does_not_spend_receipt_history_before_the_first_put() 
     *m.root_gate.lock().unwrap() = Some((Arc::new(tokio::sync::Barrier::new(2)), 2));
     let (a, b) = tokio::join!(n.commit(&long), n.commit(&winner));
     assert!(a.unwrap() && b.unwrap());
-    assert_eq!(n.metrics().cas_conflicts, 1);
+    // The old transaction always loses its first CAS. Its rebased retry can
+    // also race with the other publisher, depending on task scheduling.
+    assert!((1..=2).contains(&n.metrics().cas_conflicts));
     assert_eq!(bytes(&n, "unit/long").await, Some(vec![1]));
     assert_eq!(bytes(&n, "unit/winner").await, Some(vec![2]));
 }
@@ -470,6 +514,7 @@ async fn an_unresolved_put_still_fails_closed_after_its_receipt_window_expires()
         true,
     )
     .unwrap();
+    m.ambiguous_conflict.store(true, Ordering::SeqCst);
     *m.root_replacement.lock().unwrap() = Some(bytes);
     let error = n.commit(&t).await.unwrap_err();
     assert!(error.to_string().contains("exceeds retained history"));
@@ -771,4 +816,133 @@ async fn full_root_scan_reads_beyond_4096_keys_but_rejects_a_changed_root() {
         bytes(&namespace, "unit/second-concurrent").await,
         Some(vec![4])
     );
+}
+
+#[tokio::test]
+async fn page_uploads_overlap_but_root_waits_for_all_children() {
+    let (m, n) = setup().await;
+    let transaction = n.begin().await.unwrap();
+    for i in 0..100 {
+        transaction
+            .put(&format!("unit/p{i:04}"), vec![i as u8], None)
+            .await
+            .unwrap();
+    }
+    let root_before = m.objects.lock().unwrap()["unit/namespace/root"]
+        .bytes
+        .clone();
+    let gate = Arc::new(tokio::sync::Barrier::new(5));
+    *m.page_gate.lock().unwrap() = Some((gate.clone(), 4));
+    let owner = n.clone();
+    let commit = tokio::spawn(async move { owner.commit(&transaction).await });
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if m.page_gate.lock().unwrap().as_ref().unwrap().1 == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("four page uploads must be in flight");
+    assert_eq!(
+        m.objects.lock().unwrap()["unit/namespace/root"].bytes,
+        root_before
+    );
+    gate.wait().await;
+    assert!(commit.await.unwrap().unwrap());
+    for i in 0..100 {
+        assert_eq!(
+            bytes(&n, &format!("unit/p{i:04}")).await,
+            Some(vec![i as u8])
+        );
+    }
+}
+
+#[tokio::test]
+async fn failed_page_upload_never_publishes_a_dangling_root() {
+    let (m, n) = setup().await;
+    let transaction = n.begin().await.unwrap();
+    transaction
+        .put("unit/failure", vec![1], None)
+        .await
+        .unwrap();
+    let root_before = m.objects.lock().unwrap()["unit/namespace/root"]
+        .bytes
+        .clone();
+    m.reject_page.store(true, Ordering::SeqCst);
+    assert!(n.commit(&transaction).await.is_err());
+    assert_eq!(
+        m.objects.lock().unwrap()["unit/namespace/root"].bytes,
+        root_before
+    );
+    assert_eq!(bytes(&n, "unit/failure").await, None);
+}
+
+#[tokio::test]
+async fn revision_and_page_uploads_overlap_before_root_publication() {
+    let (m, n) = setup().await;
+    let transaction = n.begin().await.unwrap();
+    transaction
+        .put("unit/small", vec![7; 1024], None)
+        .await
+        .unwrap();
+    let root_before = m.objects.lock().unwrap()["unit/namespace/root"]
+        .bytes
+        .clone();
+    let gate = Arc::new(tokio::sync::Barrier::new(3));
+    *m.value_gate.lock().unwrap() = Some(gate.clone());
+    *m.page_gate.lock().unwrap() = Some((gate.clone(), 1));
+    let owner = n.clone();
+    let commit = tokio::spawn(async move { owner.commit(&transaction).await });
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if m.value_gate.lock().unwrap().is_none()
+                && m.page_gate.lock().unwrap().as_ref().unwrap().1 == 0
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("revision and page must upload concurrently");
+    assert_eq!(
+        m.objects.lock().unwrap()["unit/namespace/root"].bytes,
+        root_before
+    );
+    gate.wait().await;
+    assert!(commit.await.unwrap().unwrap());
+    assert_eq!(bytes(&n, "unit/small").await, Some(vec![7; 1024]));
+}
+
+#[tokio::test]
+async fn failed_revision_upload_never_publishes_a_dangling_root() {
+    let (m, n) = setup().await;
+    let transaction = n.begin().await.unwrap();
+    transaction
+        .put("unit/failure", vec![1], None)
+        .await
+        .unwrap();
+    let root_before = m.objects.lock().unwrap()["unit/namespace/root"]
+        .bytes
+        .clone();
+    m.reject_value.store(true, Ordering::SeqCst);
+    assert!(n.commit(&transaction).await.is_err());
+    assert_eq!(
+        m.objects.lock().unwrap()["unit/namespace/root"].bytes,
+        root_before
+    );
+    assert_eq!(bytes(&n, "unit/failure").await, None);
+}
+
+#[tokio::test]
+async fn uncontended_commit_uses_no_preflight_get() {
+    let (m, n) = setup().await;
+    let t = n.begin().await.unwrap();
+    t.put("unit/fast", vec![1], None).await.unwrap();
+    let before = m.gets.load(Ordering::SeqCst);
+    assert!(n.commit(&t).await.unwrap());
+    assert_eq!(m.gets.load(Ordering::SeqCst), before);
+    assert_eq!(bytes(&n, "unit/fast").await, Some(vec![1]));
 }

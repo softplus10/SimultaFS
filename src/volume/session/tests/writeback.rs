@@ -38,6 +38,7 @@ fn start(
         volume.resources.clone(),
         Arc::new(InodeCache::new(volume.clone())),
     );
+    queue.set_batch_policy(Duration::ZERO, 32).unwrap();
     let worker = tokio::spawn(
         queue
             .clone()
@@ -218,4 +219,231 @@ async fn queue_bound_and_spool_backpressure_release_closed_resources() {
     queue.shutdown().await.unwrap();
     worker.await.unwrap();
     assert!(!queue.wait_for_progress().await);
+}
+
+#[tokio::test]
+async fn explicit_fsync_publishes_two_queued_small_files_with_one_root_cas() {
+    let server = Server::new();
+    let (volume, a) = server.file_with_single_record_packs(128 * 1024).await;
+    let a = Arc::new(Mutex::new(a));
+    let b = second(&volume, &server).await;
+    let (queue, worker) = start(&volume, 2);
+    queue.set_batch_policy(Duration::from_secs(5), 32).unwrap();
+    let aid = a.lock().unwrap().base.body.id;
+    let bid = b.lock().unwrap().base.body.id;
+    queue.track(aid, &a).unwrap();
+    queue.track(bid, &b).unwrap();
+    write(&a, b"alpha").await.unwrap();
+    write(&b, b"beta").await.unwrap();
+    let namespace = volume.store.namespace_store().unwrap();
+    let before = namespace.metrics().commits;
+    queue.submit(aid, &a).unwrap();
+    queue.submit(bid, &b).unwrap();
+    a.lock()
+        .unwrap()
+        .update_metadata(
+            &MetadataUpdate {
+                mode: Some(0o640),
+                mtime: Some(Timestamp {
+                    seconds: 1700000000,
+                    nanos: 42,
+                }),
+                ..Default::default()
+            },
+            (0, 0),
+        )
+        .unwrap();
+    queue.submit(aid, &a).unwrap();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(namespace.metrics().commits, before);
+    tokio::time::timeout(Duration::from_secs(2), queue.sync(aid))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(namespace.metrics().commits - before, 1);
+    let attrs = volume.load(aid).await.unwrap().body.metadata;
+    assert_eq!(attrs.mode, 0o640);
+    assert_eq!(
+        attrs.mtime,
+        Timestamp {
+            seconds: 1700000000,
+            nanos: 42
+        }
+    );
+    for (id, expected) in [(aid, b"alpha".as_slice()), (bid, b"beta".as_slice())] {
+        let mut read = volume
+            .file(volume.load(id).await.unwrap(), &server.cache)
+            .unwrap();
+        assert_eq!(read.read(0, expected.len()).await.unwrap(), expected);
+    }
+    queue.shutdown().await.unwrap();
+    worker.await.unwrap();
+}
+
+#[tokio::test]
+async fn failed_batch_root_retains_every_dirty_session_until_explicit_retry() {
+    let server = Server::new();
+    let (volume, mut a) = server.file_with_single_record_packs(128 * 1024).await;
+    let loaded = volume
+        .create_inode([17; 16], FILE, Default::default())
+        .await
+        .unwrap();
+    let mut b = volume.file(loaded, &server.cache).unwrap();
+    let old_a = a.base.etag.clone();
+    let old_b = b.base.etag.clone();
+    a.write(0, b"alpha").await.unwrap();
+    b.write(0, b"beta").await.unwrap();
+    *server.state.deny_put_once.lock().unwrap() = Some(("unit/namespace/root".into(), 1));
+    let result = FileSession::commit_small_batch(&mut [&mut a, &mut b], &[true, true]).await;
+    assert!(result.iter().all(Result::is_err));
+    assert!(a.is_dirty() && b.is_dirty());
+    assert_eq!(a.base.etag, old_a);
+    assert_eq!(b.base.etag, old_b);
+    assert_eq!(volume.load(a.base.body.id).await.unwrap().etag, old_a);
+    assert_eq!(volume.load(b.base.body.id).await.unwrap().etag, old_b);
+    assert!(a.commit_background().await.is_err());
+    a.commit().await.unwrap();
+    b.commit().await.unwrap();
+    assert!(!a.is_dirty() && !b.is_dirty());
+}
+
+#[tokio::test]
+async fn rejected_batch_member_is_not_retried_or_allowed_to_fail_healthy_files() {
+    let server = Server::new();
+    let (volume, mut a) = server.file_with_single_record_packs(128 * 1024).await;
+    let loaded = volume
+        .create_inode([17; 16], FILE, Default::default())
+        .await
+        .unwrap();
+    let mut b = volume.file(loaded, &server.cache).unwrap();
+    a.write(0, b"alpha").await.unwrap();
+    b.write(0, b"beta").await.unwrap();
+    server.state.deny_inode.store(true, Ordering::SeqCst);
+    let before = server.state.inode_started.load(Ordering::SeqCst);
+    let result = FileSession::commit_small_batch(&mut [&mut a, &mut b], &[false, false]).await;
+    assert!(result[0].is_err());
+    assert!(result[1].is_ok());
+    assert_eq!(
+        server.state.inode_started.load(Ordering::SeqCst) - before,
+        1
+    );
+    assert!(a.is_dirty());
+    assert!(!b.is_dirty());
+    let mut read = volume
+        .file(volume.load(b.base.body.id).await.unwrap(), &server.cache)
+        .unwrap();
+    assert_eq!(read.read(0, 4).await.unwrap(), b"beta");
+    assert!(a.commit_background().await.is_err());
+    server.state.deny_inode.store(false, Ordering::SeqCst);
+    a.commit().await.unwrap();
+}
+
+#[tokio::test]
+async fn batch_conflict_falls_back_to_existing_disjoint_merge_rules() {
+    let server = Server::new();
+    let (volume, mut a) = server.file_with_single_record_packs(128 * 1024).await;
+    a.write(0, b"0123456789abcdef").await.unwrap();
+    a.commit().await.unwrap();
+    let loaded = volume
+        .create_inode([17; 16], FILE, Default::default())
+        .await
+        .unwrap();
+    let mut b = volume.file(loaded, &server.cache).unwrap();
+    let mut other = volume
+        .file(volume.load(a.base.body.id).await.unwrap(), &server.cache)
+        .unwrap();
+    a.write(0, b"LOCAL").await.unwrap();
+    b.write(0, b"beta").await.unwrap();
+    other.write(10, b"REMOTE").await.unwrap();
+    other.commit().await.unwrap();
+    let result = FileSession::commit_small_batch(&mut [&mut a, &mut b], &[true, true]).await;
+    assert!(result.iter().all(Result::is_ok));
+    assert_eq!(a.read(0, 16).await.unwrap(), b"LOCAL56789REMOTE");
+    assert_eq!(b.read(0, 4).await.unwrap(), b"beta");
+}
+
+#[tokio::test]
+async fn resource_pressure_bypasses_the_background_batch_delay() {
+    let server = Server::new();
+    let (volume, a) = server.file_with_single_record_packs(128 * 1024).await;
+    let a = Arc::new(Mutex::new(a));
+    let (queue, worker) = start(&volume, 1);
+    queue.set_batch_policy(Duration::from_secs(5), 32).unwrap();
+    let id = a.lock().unwrap().base.body.id;
+    queue.track(id, &a).unwrap();
+    write(&a, b"pressure").await.unwrap();
+    queue.submit(id, &a).unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), queue.wait_for_progress())
+            .await
+            .unwrap()
+    );
+    assert!(!a.lock().unwrap().is_dirty());
+    queue.shutdown().await.unwrap();
+    worker.await.unwrap();
+}
+
+#[tokio::test]
+async fn closed_batch_jobs_release_their_queue_bookkeeping_without_another_open() {
+    let server = Server::new();
+    let (volume, a) = server.file_with_single_record_packs(128 * 1024).await;
+    let a = Arc::new(Mutex::new(a));
+    let (queue, worker) = start(&volume, 1);
+    let id = a.lock().unwrap().base.body.id;
+    queue.track(id, &a).unwrap();
+    write(&a, b"closed").await.unwrap();
+    queue.submit(id, &a).unwrap();
+    let weak = Arc::downgrade(&a);
+    drop(a);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while weak.upgrade().is_some() || volume.resources.usage().0 != 0 {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .unwrap();
+    queue.shutdown().await.unwrap();
+    worker.await.unwrap();
+}
+
+#[tokio::test]
+async fn busy_batch_candidates_do_not_reserve_another_inodes_fsync_slot() {
+    let server = Server::new();
+    let (volume, a) = server.file_with_single_record_packs(128 * 1024).await;
+    let a = Arc::new(Mutex::new(a));
+    let b = second(&volume, &server).await;
+    let aid = a.lock().unwrap().base.body.id;
+    let bid = b.lock().unwrap().base.body.id;
+    write(&a, b"alpha").await.unwrap();
+    write(&b, b"beta").await.unwrap();
+    fn hold(session: Session) -> (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>) {
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            let _locked = session.lock().unwrap();
+            ready_tx.send(()).unwrap();
+            let _ = release_rx.recv_timeout(Duration::from_secs(5));
+        });
+        ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        (release_tx, thread)
+    }
+    let (release_a, hold_a) = hold(a.clone());
+    let (release_b, hold_b) = hold(b.clone());
+    let (queue, worker) = start(&volume, 2);
+    queue.track(aid, &a).unwrap();
+    queue.track(bid, &b).unwrap();
+    queue.submit(aid, &a).unwrap();
+    queue.submit(bid, &b).unwrap();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    release_b.send(()).unwrap();
+    hold_b.join().unwrap();
+    tokio::time::timeout(Duration::from_secs(2), queue.sync(bid))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(volume.load(aid).await.unwrap().body.size().unwrap(), 0);
+    release_a.send(()).unwrap();
+    hold_a.join().unwrap();
+    queue.shutdown().await.unwrap();
+    worker.await.unwrap();
 }

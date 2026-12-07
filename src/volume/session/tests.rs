@@ -1,5 +1,6 @@
 //! Session regressions organized by behavior; shared loopback support is in fixture.
 mod cache;
+mod commit_queue;
 mod conflicts;
 mod cow;
 mod directory_and_password;
@@ -7,6 +8,7 @@ mod fixture;
 mod fsck;
 mod garbage_collection;
 mod keys;
+mod metadata_cache;
 mod namespace;
 mod offline_snapshots;
 mod packs;

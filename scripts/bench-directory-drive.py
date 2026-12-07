@@ -10,6 +10,7 @@ local disk cache. This test unmounts clients, drains uploads, and verifies bytes
 through a new cache-disabled gateway before purging its own UUID volume.
 """
 import argparse
+import importlib.util
 import hashlib
 import urllib.request
 import urllib.error
@@ -30,6 +31,10 @@ import threading
 import time
 import urllib.parse
 import uuid
+
+_trace_spec = importlib.util.spec_from_file_location('request_trace', Path(__file__).with_name('request_trace.py'))
+request_trace = importlib.util.module_from_spec(_trace_spec)
+_trace_spec.loader.exec_module(request_trace)
 
 
 def drive_events(path):
@@ -101,14 +106,19 @@ def main():
     parser.add_argument('--label', required=True)
     parser.add_argument('--work-dir', required=True)
     parser.add_argument('--entries', type=int, default=4)
-    parser.add_argument('--writeback-seconds', type=int, help='Opt into full disk caching and delayed Drive durability (1..3600 seconds); flush and independently verify before cleanup.')
+    parser.add_argument('--latency-ms', type=float, default=0, help='Added round-trip delay per S3 request (0..100 ms).')
+    parser.add_argument('--small-bytes', type=int, default=512, help='Seed-file size (8..1048576 bytes).')
+    parser.add_argument('--writeback-seconds', type=int, help='Opt into full disk caching and delayed Drive durability (0..3600 seconds); flush and independently verify before cleanup.')
     parser.add_argument('--bucket', default=os.environ.get('S3_BUCKET', 'simultafs-bucket-1'))
     parser.add_argument('--rclone', default=str(Path.home()/'.local/bin/rclone'))
     parser.add_argument('--drive-config', default=str(Path.home()/'.config/rclone/rclone.conf'))
     parser.add_argument('--drive-remote', default='drive-buckets:')
+    parser.add_argument('--metadata-cache-seconds', type=int, default=0, help='Client metadata TTL; 0 retains strict benchmark visibility.')
     args = parser.parse_args()
-    if args.writeback_seconds is not None and not 1 <= args.writeback_seconds <= 3600:
-        parser.error('writeback-seconds must be 1..3600')
+    if not 0 <= args.latency_ms <= 100 or not 8 <= args.small_bytes <= 1048576:
+        parser.error('latency must be 0..100 ms and small-bytes 8..1048576')
+    if args.writeback_seconds is not None and not 0 <= args.writeback_seconds <= 3600:
+        parser.error('writeback-seconds must be 0..3600')
     if args.writeback_seconds is not None and args.entries < 1:
         parser.error('writeback verification requires at least one entry')
     if not 1 <= args.entries <= 64:
@@ -116,6 +126,8 @@ def main():
     binary = str(Path(args.binary).resolve())
     with Path(binary).open('rb') as executable:
         binary_sha256 = hashlib.file_digest(executable,'sha256').hexdigest()
+    if not 0 <= args.metadata_cache_seconds <= 300:
+        parser.error('metadata-cache-seconds must be 0..300')
     os.umask(0o077)
     work = Path(args.work_dir).resolve()
     work.mkdir(mode=0o700, parents=True, exist_ok=False)
@@ -150,7 +162,7 @@ def main():
     gateway = subprocess.Popen([args.rclone, 'serve', 's3', args.drive_remote,
         '--config', str(config), '--addr', f'127.0.0.1:{gateway_port}',
         *gateway_cache_args,
-        '--disable=!PartialUploads', '--etag-hash=MD5',
+        *(['--disable=!PartialUploads'] if args.writeback_seconds is None else []), '--etag-hash=MD5',
         '--force-path-style', '--poll-interval=0', '--dir-cache-time=1m',
         '--dump=headers', '--use-json-log', '--log-file', str(raw_log), '-vv', '--stats=0'],
         env=env, stdout=console, stderr=console)
@@ -159,6 +171,10 @@ def main():
 
     class Proxy(http.server.BaseHTTPRequestHandler):
         protocol_version = 'HTTP/1.1'
+
+        def setup(self):
+            super().setup()
+            self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
 
         def log_message(self, *_):
             pass
@@ -184,6 +200,7 @@ def main():
                                 break
                         break
                 body = b''.join(chunks)
+            time.sleep(args.latency_ms/1000)
             upstream = http.client.HTTPConnection('127.0.0.1', gateway_port, timeout=300)
             status = 0
             try:
@@ -204,8 +221,13 @@ def main():
             finally:
                 upstream.close()
                 with event_lock:
+                    path = urllib.parse.urlsplit(self.path).path
+                    category = ('root' if path.endswith('/namespace/root') else
+                        'page' if '/namespace/pages/' in path else
+                        'revision' if '/namespace/objects/' in path else
+                        'pack' if '/packs/' in path else 'other')
                     events.append(dict(start=started, method=self.command, status=status,
-                                       seconds=time.time()-started))
+                                       seconds=time.time()-started, category=category))
         do_GET = do_HEAD = do_PUT = do_DELETE = do_POST = do_request
 
     proxy = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Proxy)
@@ -235,7 +257,7 @@ def main():
     def start():
         nonlocal proc
         proc = subprocess.Popen([binary, 'mount', str(mount), *common,
-            '--cache-dir', str(work/'cache'), '--s3-requests', '8', '--inode-poll-seconds', '3600'],
+            '--cache-dir', str(work/'cache'), '--s3-requests', '8', '--inode-poll-seconds', '3600', '--metadata-cache-seconds', str(args.metadata_cache_seconds)],
             env=client, stdout=mount_log, stderr=mount_log)
         for _ in range(6000):
             if os.path.ismount(mount):
@@ -289,18 +311,21 @@ def main():
             time.sleep(.5)
         raise RuntimeError('root flush timeout')
 
-    success = False
-    try:
-        for _ in range(200):
+    def wait_gateway():
+        deadline = time.monotonic()+120
+        while time.monotonic()<deadline:
+            if gateway.poll() is not None:
+                raise RuntimeError('Gateway exited; inspect private logs')
             try:
                 with socket.create_connection(('127.0.0.1', gateway_port), timeout=.2):
-                    break
+                    return
             except OSError:
-                if gateway.poll() is not None:
-                    raise RuntimeError('Gateway exited; inspect private logs')
                 time.sleep(.05)
-        else:
-            raise RuntimeError('Gateway timed out')
+        raise RuntimeError('Gateway startup timed out')
+
+    success = False
+    try:
+        wait_gateway()
         with phase('format'):
             subprocess.run([binary, 'format', *common], env=client, check=True)
         with phase('mount_initial'):
@@ -312,9 +337,40 @@ def main():
         with phase('seed'):
             for i in range(args.entries):
                 with (mount/f'parent/entries/file-{i:03}').open('wb') as f:
-                    f.write(bytes([i])*512)
+                    f.write(bytes([i])*args.small_bytes)
                     f.flush()
                     os.fsync(f.fileno())
+        source = work/'copy-source'
+        copied = bytes(range(256))*256
+        source.write_bytes(copied)
+        source.chmod(0o640)
+        os.utime(source, (1700000000, 1700000000))
+        with phase('copy2_64k_fsync'):
+            shutil.copy2(source, mount/'copied-small')
+            with (mount/'copied-small').open('r+b') as file:
+                os.fsync(file.fileno())
+        assert (mount/'copied-small').read_bytes() == copied
+        cp_source = work/'cp-source'
+        cp_source.mkdir()
+        cp_files = []
+        for i in range(8):
+            local = cp_source/f'cp-{i:02}'
+            local.write_bytes(bytes([i])*4096)
+            local.chmod(0o640)
+            os.utime(local, (1700000000+i, 1700000000+i))
+            cp_files.append(local)
+        with phase('prepare_cp_batch'):
+            (mount/'cp-batch').mkdir()
+        with phase('cp_batch_8_files_fsync'):
+            subprocess.run(['cp', '--preserve=mode,timestamps', '--', *map(str, cp_files), str(mount/'cp-batch')], check=True)
+            for local in cp_files:
+                with (mount/'cp-batch'/local.name).open('r+b') as file:
+                    os.fsync(file.fileno())
+        for i, local in enumerate(cp_files):
+            target = mount/'cp-batch'/local.name
+            assert target.read_bytes() == bytes([i])*4096
+            assert target.stat().st_mode & 0o777 == 0o640
+            assert int(target.stat().st_mtime) == 1700000000+i
         stop()
         with phase('mount_cold'):
             start()
@@ -323,7 +379,7 @@ def main():
             with phase(name):
                 with os.scandir(mount/'parent/entries') as entries:
                     sizes = {entry.name: entry.stat().st_size for entry in entries}
-                assert sizes == {f'file-{i:03}': 512 for i in range(args.entries)}
+                assert sizes == {f'file-{i:03}': args.small_bytes for i in range(args.entries)}
         stop()
         if args.writeback_seconds is not None:
             with phase('flush_to_drive'):
@@ -348,17 +404,21 @@ def main():
                 '--force-path-style','--poll-interval=0','--dir-cache-time=1m',
                 '--dump=headers','--use-json-log','--log-file',str(raw_log),'-vv','--stats=0'],
                 env=env,stdout=console,stderr=console)
-            for _ in range(200):
-                try:
-                    with socket.create_connection(('127.0.0.1',gateway_port),timeout=.2):break
-                except OSError:time.sleep(.05)
-            else:raise RuntimeError('independent verifier startup failed')
+            wait_gateway()
             with phase('mount_without_gateway_cache'):
                 start()
             with phase('verify_drive_data_without_cache'):
                 for i in range(args.entries):
-                    expected=(b'updated!'+bytes(504)) if i==0 else bytes([i])*512
+                    expected=(b'updated!'+bytes(args.small_bytes-8)) if i==0 else bytes([i])*args.small_bytes
                     assert (mount/f'parent/entries/file-{i:03}').read_bytes()==expected
+                assert (mount/'copied-small').read_bytes() == copied
+                copied_stat=(mount/'copied-small').stat()
+                assert copied_stat.st_mode & 0o777 == 0o640 and int(copied_stat.st_mtime)==1700000000
+                for i, local in enumerate(cp_files):
+                    target = mount/'cp-batch'/local.name
+                    assert target.read_bytes() == bytes([i])*4096
+                    assert target.stat().st_mode & 0o777 == 0o640
+                    assert int(target.stat().st_mtime) == 1700000000+i
                 assert (mount/'after-flush').is_dir()
                 assert (mount/'parent/entries').stat().st_nlink==2
             stop()
@@ -378,7 +438,8 @@ def main():
         console.close()
         mount_log.close()
         drive = drive_events(raw_log)
-        report = dict(label=args.label, entries=args.entries, verified=success,
+        traces = request_trace.read([work/'mount.log'])
+        report = dict(metadata_cache_seconds=args.metadata_cache_seconds, label=args.label, entries=args.entries, verified=success, added_round_trip_ms=args.latency_ms, small_bytes=args.small_bytes,
                       binary_sha256=binary_sha256,
                       drive_latency_scope='HTTP request to response headers; summed overlapping requests are not wall time',
                       phases=[])
@@ -391,6 +452,8 @@ def main():
             report['phases'].append(dict(name=window['name'], wall_seconds=round(window['wall_seconds'], 6),
                 s3=aggregate(selected(events)),
                 drive=aggregate([r for r in selected(drive) if r['category'] != 'other'])))
+            if traces:
+                report['phases'][-1]['request_trace'] = request_trace.summarize(traces, window['start'], window['end'])
         (work/'report.json').write_text(json.dumps(report, indent=2)+'\n')
         if success:
             subprocess.run([args.rclone, 'purge', args.drive_remote+args.bucket+'/'+prefix,

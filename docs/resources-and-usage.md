@@ -10,6 +10,9 @@ Different mounts have independent budgets; these options are not a volume quota.
 | `--spool-mib` | 4096 | Resident anonymous spool ranges across all files |
 | `--s3-requests` | 64 | Total concurrent S3 operations across the shared client |
 | `--max-cached-inodes` | 65536 | FUSE inode registry and tracked writeback sessions |
+| `--writeback-delay-ms` | 2000 | Automatic close/dirty-attribute quiet window; fsync bypasses waiting |
+| `--writeback-batch-files` | 32 | Maximum small-file candidates per writeback job (1–64) |
+| `--metadata-cache-seconds` | 20 | Ordinary metadata-root read reuse (0–300 s); 0 disables this cache |
 | `--capacity-gib` | 1048576 (1 PiB) | Virtual display capacity only; never gates writes |
 
 `--parallelism` still bounds each file pipeline. The shared S3 request budget
@@ -41,7 +44,18 @@ The [atomic namespace](atomic-namespace.md) adds a per-volume cache of at most
 128 immutable radix pages (64 KiB encoded each), plus bounded decoded-page overhead,
 and a ciphertext revision LRU of at most 128 entries / 8 MiB / 256 KiB per entry.
 These immutable caches avoid network reads only after an authenticated root has
-selected the revision. Root reads still contact S3; no TTL hides concurrent commits.
+selected the revision. New mounts reuse an authenticated root for ordinary metadata reads for up to
+20 seconds (`--metadata-cache-seconds`, 0–300). Cache hits do not renew validation
+age; confirmed local writes update it immediately. Expired reads share a refresh
+and fail if that refresh fails. Remote changes become visible on a later lookup
+or listing after expiry; existing open file data stays pinned. The library remains
+uncached by default until configured explicitly. See [metadata read caching](metadata-read-cache.md).
+Write transactions, conflict/error guards, recovery and administrative scans still
+acquire fresh roots when required. The common write coordinator may prepare against
+one remembered authenticated root and validate it by CAS. Stale precondition errors
+require a full-root guard and fresh replay before returning; metadata-update
+conflict baselines still start fresh. Root/receipt snapshots are bounded protocol
+metadata outside managed file-working-memory accounting.
 Offline integrity scans start with separate cold namespace caches.
 Each ordinary metadata transaction bounds staging to 32 MiB / 1,024 keys,
 ordinary online read sets to 4,096 keys, and COW memoization to 4,096 entries.
@@ -58,6 +72,30 @@ when `/tmp` is tmpfs. Disk-spool failure aborts before namespace deletion, thoug
 preceding GC phases may have reclaimed other orphans. Copy-based
 subtree restores remain subject to transaction staging limits. Use an OS/container limit
 when a hard process-wide memory ceiling is required.
+
+Ordinary copies automatically coalesce background closes and dirty-file attributes.
+Eligible inline small files (up to 64 KiB, simple history, no pending pack work)
+prepare their final data/attributes together. Create/mkdir, rename, unlink/rmdir,
+link/symlink, metadata updates and all file publications share a mount-local root
+commit coordinator. It applies up to 32 ready commands in one transaction;
+namespace replies still wait for successful root publication. Metadata arrivals
+also drain already queued close writes, allowing pending data to join the next
+namespace commit. Independent mounts still validate by CAS. The queue admits at
+most 256 pending commands (callers wait for space rather than failing), and preserves the existing namespace staging bounds;
+combined batches split at resource limits. Per-operation savepoints temporarily
+copy bounded staged ciphertext outside managed file-memory accounting. File
+publications upload their immutable inode/index revisions before entering the
+queue, so a slow revision PUT delays only its own file; the queue stages the
+references, rechecks the expected inode revision, and publishes with the root CAS.
+A publication rejected there leaves an unreferenced revision for offline GC.
+
+Busy and large files use independent preparation workers before publication.
+Coalescing eligibility is capped at three quiet windows; occupied workers and
+network I/O can take longer. Explicit fsync/fdatasync, directory/mount-wide barriers,
+shutdown and resource pressure bypass the close delay. Close remains asynchronous.
+Metadata read freshness is controlled separately by `--metadata-cache-seconds`. `--writeback-delay-ms 0
+--writeback-batch-files 1` selects immediate individual preparation jobs; publication
+still uses the common coordinator. See the [behavior and measurements](benchmarks/common-mutation-batches-2026-12-07.md).
 
 Spool ranges are charged in 4 KiB units, merging overlaps. Logical sparse size is
 not charged as resident bytes. Reserve space before accepting new data; exhaustion
@@ -147,3 +185,8 @@ inventory budget, so GC can also prune more than 1,024 unreachable inode/index k
 in one root CAS. Ordinary writers and metadata-producing restore transactions keep
 the existing staging limits. Root ETag validation remains mandatory for the entire
 prune; prepared COW memoization stays bounded independently.
+
+Optional request attribution uses `SIMULTAFS_TRACE_REQUESTS=1`. It logs static
+operation names/call sites and timings without paths or credentials. The
+[measured root GET causes](benchmarks/root-get-causes-2026-12-07.md) explain the
+remaining callback validation costs and write-begin/read-view optimizations.

@@ -6,7 +6,11 @@ use super::{
 };
 use std::{
     collections::{HashMap, VecDeque},
-    sync::{Arc, Mutex, Weak},
+    sync::{
+        Arc, Mutex, TryLockError, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
 };
 use tokio::{runtime::Handle, sync::Notify, task::JoinSet};
 
@@ -54,6 +58,8 @@ struct Entry {
     explicit: bool,
     waiters: usize,
     failure: Option<LatchedError>,
+    queued_at: tokio::time::Instant,
+    submitted_at: tokio::time::Instant,
     _memory: Memory,
 }
 
@@ -79,6 +85,7 @@ impl Entry {
     fn enqueue_if_idle(&mut self, id: Id, ready: &mut VecDeque<Id>) {
         if self.run == RunState::Idle {
             self.run = RunState::Queued;
+            self.queued_at = tokio::time::Instant::now();
             ready.push_back(id);
         }
     }
@@ -90,6 +97,10 @@ struct State {
     lifecycle: Lifecycle,
     fatal: Option<Arc<Error>>,
     ready: VecDeque<Id>,
+    delay: Duration,
+    batch_files: usize,
+    force: bool,
+    completed: u64,
 }
 
 impl State {
@@ -123,6 +134,19 @@ impl Drop for Waiter {
 }
 
 impl Writeback {
+    /// Metadata already queued for publication also drains ready close writes.
+    pub(crate) fn request_flush(&self) -> bool {
+        let mut state = self.state.lock().unwrap();
+        if !state.ready.is_empty() {
+            state.force = true;
+            drop(state);
+            self.changed.notify_waiters();
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn new(resources: Arc<Resources>, inode_cache: Arc<InodeCache>) -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(State {
@@ -131,11 +155,30 @@ impl Writeback {
                 lifecycle: Lifecycle::Active,
                 fatal: None,
                 ready: VecDeque::new(),
+                delay: Duration::from_secs(2),
+                batch_files: 32,
+                force: false,
+                completed: 0,
             }),
             changed: Notify::new(),
             resources,
             inode_cache,
         })
+    }
+
+    /// Bound close-writeback coalescing. Explicit fsync, shutdown and memory/
+    /// spool pressure bypass the delay. Coalescing eligibility is capped at
+    /// three windows; network I/O and an occupied worker can take longer.
+    pub fn set_batch_policy(&self, delay: Duration, files: usize) -> Result<()> {
+        if delay > Duration::from_secs(5) || !(1..=64).contains(&files) {
+            return Err(Error::Invalid);
+        }
+        let mut state = self.state.lock().unwrap();
+        state.delay = delay;
+        state.batch_files = files;
+        drop(state);
+        self.changed.notify_waiters();
+        Ok(())
     }
 
     pub fn set_limit(&self, limit: usize) -> Result<()> {
@@ -202,6 +245,8 @@ impl Writeback {
                 explicit: false,
                 waiters: 0,
                 failure: None,
+                queued_at: tokio::time::Instant::now(),
+                submitted_at: tokio::time::Instant::now(),
                 _memory: memory,
             },
         );
@@ -221,6 +266,7 @@ impl Writeback {
         let State { entries, ready, .. } = &mut *state;
         let entry = entries.get_mut(&id).ok_or(Error::Missing)?;
         entry.pending = Some(session.clone());
+        entry.submitted_at = tokio::time::Instant::now();
         if let Some(failure) = &entry.failure {
             return Err(failure.clone_error());
         }
@@ -306,20 +352,33 @@ impl Writeback {
     /// Used only after a resource reservation rejected a write before accepting
     /// bytes. Callers release their inode mutex before waiting on other work.
     pub async fn wait_for_progress(&self) -> bool {
-        let changed = self.changed.notified();
-        tokio::pin!(changed);
-        changed.as_mut().enable();
-        {
-            let state = self.state.lock().unwrap();
+        let before = {
+            let mut state = self.state.lock().unwrap();
             if state.fatal.is_some()
                 || state.lifecycle == Lifecycle::Stopped
                 || !state.entries.values().any(Entry::has_progress_pending)
             {
                 return false;
             }
+            state.force = true;
+            state.completed
+        };
+        self.changed.notify_waiters();
+        loop {
+            let changed = self.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            {
+                let state = self.state.lock().unwrap();
+                if state.completed != before {
+                    return true;
+                }
+                if state.fatal.is_some() || state.lifecycle == Lifecycle::Stopped {
+                    return false;
+                }
+            }
+            changed.await;
         }
-        changed.await;
-        true
     }
 
     /// Stop admission and drain queued work. Failed entries are reported without
@@ -367,82 +426,126 @@ impl Writeback {
         Ok(())
     }
 
-    /// One coordinator and a bounded set of blocking jobs. Inode mutexes never
-    /// block Tokio's async workers, which must keep chunk uploads making progress.
+    /// One coordinator and bounded blocking jobs. Busy and large inodes never
+    /// hold a whole small-file batch hostage; each inode has at most one worker.
     pub async fn run(self: Arc<Self>, runtime: Handle, parallelism: usize) {
         let mut jobs = JoinSet::new();
         loop {
             let changed = self.changed.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
+            let mut deadline = None;
             while jobs.len() < parallelism.max(1) {
                 let next = {
                     let mut state = self.state.lock().unwrap();
-                    state.ready.pop_front().and_then(|id| {
-                        let e = state.entries.get_mut(&id)?;
-                        let session = e.pending.as_ref()?.clone();
-                        e.run = RunState::Running;
-                        let explicit = std::mem::take(&mut e.explicit);
-                        Some((id, e.requested, explicit, session))
-                    })
+                    let now = tokio::time::Instant::now();
+                    let due = state
+                        .ready
+                        .iter()
+                        .filter_map(|id| state.entries.get(id))
+                        .map(|e| (e.submitted_at + state.delay).min(e.queued_at + state.delay * 3))
+                        .min();
+                    let urgent = state.force
+                        || state.lifecycle == Lifecycle::Stopping
+                        || state
+                            .ready
+                            .iter()
+                            .any(|id| state.entries.get(id).is_some_and(|e| e.explicit));
+                    if !urgent && due.is_some_and(|due| due > now) {
+                        deadline = due;
+                        vec![]
+                    } else {
+                        let mut selected = Vec::new();
+                        for _ in 0..state.batch_files {
+                            let Some(id) = state.ready.pop_front() else {
+                                break;
+                            };
+                            let Some(e) = state.entries.get_mut(&id) else {
+                                continue;
+                            };
+                            let Some(session) = e.pending.clone() else {
+                                continue;
+                            };
+                            e.run = RunState::Running;
+                            selected.push(Job {
+                                id,
+                                target: e.requested,
+                                explicit: std::mem::take(&mut e.explicit),
+                                session,
+                                requeued: AtomicBool::new(false),
+                            });
+                        }
+                        if !selected.is_empty() {
+                            state.force = false;
+                        }
+                        selected
+                    }
                 };
-                let Some((id, target, explicit, session)) = next else {
+                if next.is_empty() {
                     break;
-                };
+                }
                 let runtime = runtime.clone();
                 let inode_cache = self.inode_cache.clone();
+                let coordinator = self.clone();
                 jobs.spawn_blocking(move || {
-                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        let mut working = session.lock().unwrap();
-                        let result = runtime.block_on(async {
-                            if explicit {
-                                working.commit().await
-                            } else {
-                                working.commit_background().await
-                            }
-                        });
-                        if result.is_ok() {
-                            inode_cache.published(&working.base);
-                        }
-                        result
+                    let results = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        execute_batch(&next, &runtime, &inode_cache, &coordinator)
                     }))
-                    .unwrap_or_else(|_| Err(Error::Other("writeback worker panicked".into())));
-                    (id, target, result)
+                    .unwrap_or_else(|_| {
+                        (0..next.len())
+                            .map(|_| Some(Err(Error::Other("writeback worker panicked".into()))))
+                            .collect()
+                    });
+                    next.into_iter().zip(results).collect::<Vec<_>>()
                 });
             }
             {
                 let mut state = self.state.lock().unwrap();
-                if state.lifecycle == Lifecycle::Stopping && jobs.is_empty() {
+                if state.lifecycle == Lifecycle::Stopping
+                    && jobs.is_empty()
+                    && state.ready.is_empty()
+                {
                     state.lifecycle = Lifecycle::Stopped;
                     drop(state);
                     self.changed.notify_waiters();
                     return;
                 }
             }
-            if jobs.is_empty() {
-                changed.await;
-                continue;
-            }
             tokio::select! {
                 _ = changed => {},
-                result = jobs.join_next() => {
+                _ = tokio::time::sleep_until(deadline.unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(86400))), if deadline.is_some() => {},
+                result = jobs.join_next(), if !jobs.is_empty() => {
                     let mut state = self.state.lock().unwrap();
                     match result {
-                        Some(Ok((id, target, result))) => {
-                            let State { entries, ready, .. } = &mut *state;
-                            if let Some(entry) = entries.get_mut(&id) {
-                                entry.run = RunState::Idle;
-                                entry.finished = target;
-                                if let Err(error) = result {
-                                    log::error!("background inode commit failed ({id:02x?}): {error:?}");
-                                    entry.failure = Some(LatchedError::new(error));
-                                } else if entry.finished >= entry.requested {
-                                    entry.pending = None;
-                                } else {
-                                    entry.enqueue_if_idle(id, ready);
+                        Some(Ok(results)) => {
+                            for (job, result) in results {
+                                if job.requeued.load(Ordering::Relaxed) {
+                                    let id = job.id;
+                                    drop(job);
+                                    Self::prune_one(&mut state, id);
+                                    continue;
                                 }
+                                if result.is_some() { state.completed = state.completed.wrapping_add(1); }
+                                let State { entries, ready, .. } = &mut *state;
+                                if let Some(entry) = entries.get_mut(&job.id) {
+                                    entry.run = RunState::Idle;
+                                    if let Some(result) = result {
+                                        entry.finished = job.target;
+                                        if let Err(error) = result {
+                                            log::error!("background inode commit failed ({:02x?}): {error:?}", job.id);
+                                            entry.failure = Some(LatchedError::new(error));
+                                        } else if entry.finished >= entry.requested {
+                                            entry.pending = None;
+                                        } else { entry.enqueue_if_idle(job.id, ready); }
+                                    } else {
+                                        entry.explicit |= job.explicit;
+                                        entry.enqueue_if_idle(job.id, ready);
+                                    }
+                                }
+                                let id = job.id;
+                                drop(job);
+                                Self::prune_one(&mut state, id);
                             }
-                            Self::prune_one(&mut state, id);
                         },
                         _ => {
                             state.fatal = Some(Arc::new(Error::Other("writeback coordinator lost a worker".into())));
@@ -458,4 +561,93 @@ impl Writeback {
             }
         }
     }
+}
+
+struct Job {
+    id: Id,
+    target: u64,
+    explicit: bool,
+    session: Session,
+    requeued: AtomicBool,
+}
+
+fn execute_batch(
+    jobs: &[Job],
+    runtime: &Handle,
+    cache: &InodeCache,
+    queue: &Writeback,
+) -> Vec<Option<Result<()>>> {
+    let mut results: Vec<Option<Result<()>>> = (0..jobs.len()).map(|_| None).collect();
+    let mut small = Vec::new();
+    let mut large = None;
+    for (i, job) in jobs.iter().enumerate() {
+        match job.session.try_lock() {
+            Ok(guard) if guard.batchable() => small.push((i, guard)),
+            Ok(guard) => {
+                if large.is_none() {
+                    large = Some((i, guard));
+                }
+            }
+            Err(TryLockError::WouldBlock) => {}
+            Err(TryLockError::Poisoned(_)) => {
+                results[i] = Some(Err(Error::Other("inode state poisoned".into())))
+            }
+        }
+    }
+    let fallback = if small.is_empty() {
+        large
+            .as_ref()
+            .map(|(i, _)| *i)
+            .or_else(|| results.iter().position(Option::is_none))
+    } else {
+        None
+    };
+    // Release reservations before any network wait or blocking mutex acquire.
+    // Other workers can then service an explicit barrier on these inodes.
+    {
+        let mut state = queue.state.lock().unwrap();
+        let State { entries, ready, .. } = &mut *state;
+        for (i, job) in jobs.iter().enumerate() {
+            if results[i].is_none()
+                && !small.iter().any(|(selected, _)| *selected == i)
+                && fallback != Some(i)
+            {
+                if let Some(entry) = entries.get_mut(&job.id) {
+                    entry.run = RunState::Idle;
+                    entry.explicit |= job.explicit;
+                    entry.enqueue_if_idle(job.id, ready);
+                }
+                job.requeued.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+    queue.changed.notify_waiters();
+    if !small.is_empty() {
+        drop(large);
+        let explicit: Vec<_> = small.iter().map(|(i, _)| jobs[*i].explicit).collect();
+        let mut working: Vec<_> = small.iter_mut().map(|(_, guard)| &mut **guard).collect();
+        let completed = runtime.block_on(FileSession::commit_small_batch(&mut working, &explicit));
+        for ((i, guard), result) in small.iter().zip(completed) {
+            if result.is_ok() {
+                cache.published(&guard.base);
+            }
+            results[*i] = Some(result);
+        }
+    } else {
+        let next = large.or_else(|| fallback.map(|i| (i, jobs[i].session.lock().unwrap())));
+        if let Some((i, mut working)) = next {
+            let result = runtime.block_on(async {
+                if jobs[i].explicit {
+                    working.commit().await
+                } else {
+                    working.commit_background().await
+                }
+            });
+            if result.is_ok() {
+                cache.published(&working.base);
+            }
+            results[i] = Some(result);
+        }
+    }
+    results
 }

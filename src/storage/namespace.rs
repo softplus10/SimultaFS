@@ -30,6 +30,24 @@ type Result<T> = std::result::Result<T, ConnectionError>;
 type PageCache = VecDeque<(([u8; 16], u32, Vec<u8>), Page)>;
 type Prepared = BTreeMap<([u8; 16], u32, Vec<u8>, [u8; 32]), Option<Reference>>;
 type Changes = BTreeMap<String, Option<Reference>>;
+type PageUploads = tokio::task::JoinSet<Result<()>>;
+/// Identifies a failed immutable revision before any root publication. Batched
+/// independent files may fail this member without retrying it or losing others.
+#[derive(Debug)]
+pub(crate) struct RevisionUploadFailure {
+    pub key: String,
+    source: ConnectionError,
+}
+impl std::fmt::Display for RevisionUploadFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.source.fmt(f)
+    }
+}
+impl std::error::Error for RevisionUploadFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.source.as_ref())
+    }
+}
 #[derive(Default)]
 struct Counters {
     commits: AtomicU64,
@@ -53,6 +71,9 @@ struct Inner {
     metrics: Counters,
     pages: Mutex<PageCache>,
     values: Mutex<MetadataCache>,
+    known_root: Mutex<Option<(Snapshot, std::time::Instant)>>,
+    read_cache_ms: AtomicU64,
+    read_refresh: tokio::sync::Mutex<()>,
 }
 #[derive(Clone)]
 pub struct NamespaceStore {
@@ -63,11 +84,14 @@ struct Snapshot {
     root: Root,
     etag: String,
 }
+#[derive(Clone)]
 struct Value {
     object: StoredObject,
     reference: Reference,
+    /// The immutable revision was uploaded before staging; commit only links it.
+    uploaded: bool,
 }
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Staging {
     reads: BTreeMap<String, Option<Reference>>,
     writes: BTreeMap<String, Option<Value>>,
@@ -77,6 +101,15 @@ struct Staging {
     data_deletes: BTreeMap<String, Option<String>>,
     closed: bool,
 }
+pub(crate) struct Savepoint(Staging);
+#[derive(Debug)]
+pub(crate) struct TransactionLimit(&'static str);
+impl std::fmt::Display for TransactionLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+impl std::error::Error for TransactionLimit {}
 pub struct Transaction {
     owner: NamespaceStore,
     snapshot: Snapshot,
@@ -84,6 +117,36 @@ pub struct Transaction {
     stage: Mutex<Staging>,
 }
 impl Transaction {
+    pub(crate) fn savepoint(&self) -> Savepoint {
+        Savepoint(self.stage.lock().unwrap().clone())
+    }
+    pub(crate) fn restore(&self, point: Savepoint) {
+        *self.stage.lock().unwrap() = point.0;
+    }
+    pub(crate) fn changes_since(&self, point: &Savepoint) -> Vec<String> {
+        let stage = self.stage.lock().unwrap();
+        stage
+            .writes
+            .keys()
+            .chain(point.0.writes.keys())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .filter(|key| {
+                let token = |s: &Staging| {
+                    s.writes
+                        .get(*key)
+                        .map(|v| v.as_ref().map(|v| v.reference.id))
+                };
+                token(&stage) != token(&point.0)
+            })
+            .map(|key| format!("{}{}", self.owner.inner.prefix, key))
+            .collect()
+    }
+    pub(crate) fn has_changes(&self) -> bool {
+        let stage = self.stage.lock().unwrap();
+        !stage.writes.is_empty() || !stage.data_deletes.is_empty()
+    }
+
     /// Jitter preparations after contention, without delaying a failed lookup.
     pub(crate) async fn backoff(&self, cost: std::time::Duration) {
         let window = (cost.as_millis() as u64).saturating_mul(2).clamp(20, 500);
@@ -109,6 +172,9 @@ impl NamespaceStore {
                 metrics: Counters::default(),
                 pages: Mutex::default(),
                 values: Mutex::default(),
+                known_root: Mutex::default(),
+                read_cache_ms: AtomicU64::new(0),
+                read_refresh: tokio::sync::Mutex::default(),
             }),
         }
     }
@@ -125,7 +191,7 @@ impl NamespaceStore {
     #[cfg(test)]
     pub(crate) async fn physical_name(&self, key: &str) -> Result<String> {
         let relative = self.relative(key)?;
-        let root = self.snapshot().await?;
+        let root = self.snapshot("maintenance").await?;
         let reference = self
             .lookup(&root.root, relative)
             .await?
@@ -204,7 +270,9 @@ impl NamespaceStore {
             PutResult::Conflict => Err("namespace already initialized".into()),
         }
     }
-    async fn snapshot(&self) -> Result<Snapshot> {
+    async fn snapshot(&self, site: &'static str) -> Result<Snapshot> {
+        let _trace = crate::request_trace::root_read(site);
+        let checked_at = std::time::Instant::now();
         let name = self.root_key();
         let object = self
             .inner
@@ -213,21 +281,98 @@ impl NamespaceStore {
             .await?
             .ok_or("namespace root missing")?;
         let plain = wire::open(&self.inner.key, &self.inner.fs, &name, &object.bytes, true)?;
-        Ok(Snapshot {
+        let snapshot = Snapshot {
             root: Root::decode(&plain)?,
             etag: object.etag,
-        })
+        };
+        self.remember_root(snapshot.clone(), checked_at);
+        Ok(snapshot)
     }
     /// The tree published by the latest root; readers pin it with `frozen`.
     pub async fn committed_tree(&self) -> Result<Option<Reference>> {
-        Ok(self.snapshot().await?.root.tree)
+        Ok(self.snapshot("maintenance").await?.root.tree)
     }
     pub async fn begin(&self) -> Result<Arc<Transaction>> {
         Ok(Arc::new(Transaction {
             owner: self.clone(),
-            snapshot: self.snapshot().await?,
+            snapshot: self.snapshot("begin").await?,
             id: crypto::random_uuid()?,
             stage: Mutex::default(),
+        }))
+    }
+    fn remember_root(&self, snapshot: Snapshot, checked_at: std::time::Instant) {
+        let mut known = self.inner.known_root.lock().unwrap();
+        if known.as_ref().is_none_or(|(old, at)| {
+            old.root.generation < snapshot.root.generation
+                || (old.root.generation == snapshot.root.generation && *at <= checked_at)
+        }) {
+            *known = Some((snapshot, checked_at));
+        }
+    }
+    /// Opt-in bounded staleness for ordinary metadata reads. Writes/guards and
+    /// offline administration bypass this policy. Cache hits never renew age.
+    pub fn set_read_cache_ttl(&self, ttl: std::time::Duration) -> Result<()> {
+        if ttl > std::time::Duration::from_secs(300) {
+            return Err("metadata cache TTL must be 0..300 seconds".into());
+        }
+        self.inner
+            .read_cache_ms
+            .store(ttl.as_millis().try_into()?, Ordering::Relaxed);
+        Ok(())
+    }
+    fn cached_read_root(&self) -> Option<Snapshot> {
+        let millis = self.inner.read_cache_ms.load(Ordering::Relaxed);
+        if millis == 0 {
+            return None;
+        }
+        self.inner
+            .known_root
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|(_, at)| at.elapsed() < std::time::Duration::from_millis(millis))
+            .map(|(snapshot, _)| snapshot.clone())
+    }
+    async fn read_snapshot(&self, site: &'static str) -> Result<Snapshot> {
+        if let Some(snapshot) = self.cached_read_root() {
+            return Ok(snapshot);
+        }
+        if self.inner.read_cache_ms.load(Ordering::Relaxed) == 0 {
+            return self.snapshot(site).await;
+        }
+        // Gather concurrent expiry readers behind one refresh, without blocking
+        // fresh write validation or returning an expired cache on refresh errors.
+        let _refresh = self.inner.read_refresh.lock().await;
+        if let Some(snapshot) = self.cached_read_root() {
+            return Ok(snapshot);
+        }
+        self.snapshot(site).await
+    }
+    pub(crate) async fn metadata_read_view(&self) -> Result<Arc<dyn ObjectStore>> {
+        Ok(Arc::new(Frozen {
+            owner: self.clone(),
+            snapshot: self.read_snapshot("read_view").await?,
+        }))
+    }
+    /// Only for writes whose success is validated by CAS. Failed preconditions
+    /// must guard the entire root, then retry fresh if that guard changes.
+    pub(crate) async fn begin_optimistic(&self) -> Result<Arc<Transaction>> {
+        let known = self.inner.known_root.lock().unwrap().clone();
+        match known {
+            Some((snapshot, _)) => Ok(Arc::new(Transaction {
+                owner: self.clone(),
+                snapshot,
+                id: crypto::random_uuid()?,
+                stage: Mutex::default(),
+            })),
+            None => self.begin().await,
+        }
+    }
+    /// Fresh immutable read view; no per-inode read-set bound and no write escape.
+    pub(crate) async fn read_view(&self) -> Result<Arc<dyn ObjectStore>> {
+        Ok(Arc::new(Frozen {
+            owner: self.clone(),
+            snapshot: self.snapshot("read_view").await?,
         }))
     }
     async fn page(&self, r: &Reference, path: &[u8]) -> Result<Page> {
@@ -261,7 +406,12 @@ impl NamespaceStore {
         cache.push_back((cache_key, page.clone()));
         Ok(page)
     }
-    async fn save_page(&self, page: Page, path: &[u8]) -> Result<Reference> {
+    async fn save_page(
+        &self,
+        page: Page,
+        path: &[u8],
+        uploads: &mut PageUploads,
+    ) -> Result<Reference> {
         let plain = zeroize::Zeroizing::new(page.encode()?);
         let reference = Reference {
             id: crypto::random_uuid()?,
@@ -276,17 +426,28 @@ impl NamespaceStore {
             &plain,
             false,
         )?;
-        match self.inner.base.put_immutable(&key, bytes).await? {
-            PutResult::Applied(_) => {
-                let mut cache = self.inner.pages.lock().unwrap();
-                if cache.len() >= 128 {
-                    cache.pop_front();
+        let owner = self.clone();
+        let cached_reference = reference.clone();
+        let path = path.to_vec();
+        // Parent pages can name immutable children before their uploads finish.
+        // The mutable root is published only after every page upload succeeds.
+        uploads.spawn(async move {
+            match owner.inner.base.put_immutable(&key, bytes).await? {
+                PutResult::Applied(_) => {
+                    let mut cache = owner.inner.pages.lock().unwrap();
+                    if cache.len() >= 128 {
+                        cache.pop_front();
+                    }
+                    cache.push_back(((cached_reference.id, cached_reference.len, path), page));
+                    Ok(())
                 }
-                cache.push_back(((reference.id, reference.len, path.to_vec()), page));
-                Ok(reference)
+                PutResult::Conflict => Err("immutable namespace page collision".into()),
             }
-            PutResult::Conflict => Err("immutable namespace page collision".into()),
+        });
+        if uploads.len() >= 4 {
+            uploads.join_next().await.unwrap()??;
         }
+        Ok(reference)
     }
     async fn lookup(&self, root: &Root, key: &str) -> Result<Option<Reference>> {
         let mut next = root.tree.clone();
@@ -317,6 +478,7 @@ impl NamespaceStore {
         path: Vec<u8>,
         changes: Changes,
         prepared: &'a mut Prepared,
+        uploads: &'a mut PageUploads,
     ) -> BoxFuture<'a, Result<Option<Reference>>> {
         Box::pin(async move {
             let mut digest = sha2::Sha256::new();
@@ -338,7 +500,7 @@ impl NamespaceStore {
                 return Ok(result.clone());
             }
             let result = self
-                .apply_uncached(current, path, changes, prepared)
+                .apply_uncached(current, path, changes, prepared, uploads)
                 .await?;
             if prepared.len() >= 4096 {
                 prepared.clear();
@@ -353,6 +515,7 @@ impl NamespaceStore {
         path: Vec<u8>,
         changes: Changes,
         prepared: &'a mut Prepared,
+        uploads: &'a mut PageUploads,
     ) -> BoxFuture<'a, Result<Option<Reference>>> {
         Box::pin(async move {
             let page = match &current {
@@ -386,6 +549,7 @@ impl NamespaceStore {
                                         .collect(),
                                 ),
                                 &path,
+                                uploads,
                             )
                             .await?,
                         ));
@@ -404,7 +568,10 @@ impl NamespaceStore {
                     for (slot, changes) in groups {
                         let mut child_path = path.clone();
                         child_path.push(slot);
-                        if let Some(page) = self.apply(None, child_path, changes, prepared).await? {
+                        if let Some(page) = self
+                            .apply(None, child_path, changes, prepared, uploads)
+                            .await?
+                        {
                             children.push(Child { slot, page });
                         }
                     }
@@ -424,7 +591,13 @@ impl NamespaceStore {
                         let mut child_path = path.clone();
                         child_path.push(slot);
                         if let Some(page) = self
-                            .apply(children.remove(&slot), child_path, changes, prepared)
+                            .apply(
+                                children.remove(&slot),
+                                child_path,
+                                changes,
+                                prepared,
+                                uploads,
+                            )
                             .await?
                         {
                             children.insert(slot, page);
@@ -439,7 +612,10 @@ impl NamespaceStore {
             if children.is_empty() {
                 Ok(None)
             } else {
-                Ok(Some(self.save_page(Page::Branch(children), &path).await?))
+                Ok(Some(
+                    self.save_page(Page::Branch(children), &path, uploads)
+                        .await?,
+                ))
             }
         })
     }
@@ -662,8 +838,12 @@ impl NamespaceStore {
                     .map(|(k, v)| {
                         (
                             k.clone(),
-                            v.as_ref()
-                                .map(|v| (v.reference.clone(), v.object.bytes.clone())),
+                            v.as_ref().map(|v| {
+                                (
+                                    v.reference.clone(),
+                                    (!v.uploaded).then(|| v.object.bytes.clone()),
+                                )
+                            }),
                         )
                     })
                     .collect::<BTreeMap<_, _>>(),
@@ -675,35 +855,46 @@ impl NamespaceStore {
             // Offline read-only scans also need a stable root through completion.
             if full_scan {
                 return self
-                    .validate_reads(&self.snapshot().await?, transaction, &reads, true)
+                    .validate_reads(
+                        &self.snapshot("maintenance").await?,
+                        transaction,
+                        &reads,
+                        true,
+                    )
                     .await;
             }
             return Ok(true);
         }
-        // Reject already-obsolete preparations before uploading any revision.
-        // This is an optimistic preflight, not a lock: the final root CAS and
-        // post-conflict read validation remain the publication authority.
-        let mut snapshot = self.snapshot().await?;
-        if !self
-            .validate_reads(&snapshot, transaction, &reads, full_scan)
-            .await?
-        {
-            return Ok(false);
-        }
-        if snapshot.etag != transaction.snapshot.etag {
-            self.inner.metrics.rebases.fetch_add(1, Ordering::Relaxed);
-        }
+        // The first CAS validates the pinned root without a preparatory GET.
+        // Only a failed CAS needs a fresh root and read-set validation.
+        let mut snapshot = transaction.snapshot.clone();
         let preparation_started = std::time::Instant::now();
         let mut changes = Changes::new();
         let mut uploads = tokio::task::JoinSet::new();
         for (key, value) in writes {
             match value {
-                Some((reference, bytes)) => {
+                Some((reference, None)) => {
+                    // Uploaded before the transaction staged it; link only.
+                    changes.insert(key, Some(reference));
+                }
+                Some((reference, Some(bytes))) => {
                     let name = self.value_key(&key, &reference);
                     let owner = self.clone();
                     let etag = reference.etag();
+                    let logical_key = format!("{}{}", owner.inner.prefix, key);
                     uploads.spawn(async move {
-                        match owner.inner.base.put_immutable(&name, bytes.clone()).await? {
+                        let uploaded = owner
+                            .inner
+                            .base
+                            .put_immutable(&name, bytes.clone())
+                            .await
+                            .map_err(|source| {
+                            Box::new(RevisionUploadFailure {
+                                key: logical_key.clone(),
+                                source,
+                            }) as ConnectionError
+                        })?;
+                        match uploaded {
                             PutResult::Applied(_) => {
                                 owner
                                     .inner
@@ -713,9 +904,11 @@ impl NamespaceStore {
                                     .insert(&name, &bytes, &etag);
                                 Ok::<(), ConnectionError>(())
                             }
-                            PutResult::Conflict => {
-                                Err("immutable namespace value collision".into())
-                            }
+                            PutResult::Conflict => Err(Box::new(RevisionUploadFailure {
+                                key: logical_key,
+                                source: "immutable namespace value collision".into(),
+                            })
+                                as ConnectionError),
                         }
                     });
                     changes.insert(key, Some(reference));
@@ -728,24 +921,24 @@ impl NamespaceStore {
                 }
             }
         }
-        while let Some(result) = uploads.join_next().await {
-            result??;
-        }
+        // Revisions and COW pages have preallocated immutable references, so
+        // their uploads can overlap. Drain their shared queue before root CAS.
         let mut prepared = Prepared::new();
         let mut attempted_generation = snapshot.root.generation;
         for attempt in 0..ATTEMPTS {
             if attempt > 0 {
-                snapshot = self.snapshot().await?;
+                snapshot = self.snapshot("maintenance").await?;
                 if snapshot.root.recent.contains(&transaction.id) {
                     self.inner.metrics.commits.fetch_add(1, Ordering::Relaxed);
                     self.finish_deletes(&data_deletes).await?;
                     return Ok(true);
                 }
-                if snapshot
-                    .root
-                    .generation
-                    .saturating_sub(attempted_generation)
-                    > snapshot.root.recent.len() as u64
+                if !self.inner.base.root_cas_conflicts_are_definitive()
+                    && snapshot
+                        .root
+                        .generation
+                        .saturating_sub(attempted_generation)
+                        > snapshot.root.recent.len() as u64
                 {
                     return Err("namespace commit outcome exceeds retained history; do not replay automatically".into());
                 }
@@ -760,7 +953,7 @@ impl NamespaceStore {
                 // so it cannot force a CAS against a root made stale meanwhile.
                 if attempt > 1 {
                     transaction.backoff(preparation_started.elapsed()).await;
-                    snapshot = self.snapshot().await?;
+                    snapshot = self.snapshot("maintenance").await?;
                     if !self
                         .validate_reads(&snapshot, transaction, &reads, full_scan)
                         .await?
@@ -776,8 +969,12 @@ impl NamespaceStore {
                     Vec::new(),
                     changes.clone(),
                     &mut prepared,
+                    &mut uploads,
                 )
                 .await?;
+            while let Some(result) = uploads.join_next().await {
+                result??;
+            }
             let mut recent = vec![transaction.id];
             recent.extend(
                 snapshot
@@ -807,13 +1004,15 @@ impl NamespaceStore {
             // An earlier attempt has now been ruled out by the retained receipt
             // check. Only this CAS can introduce a new ambiguous outcome.
             attempted_generation = snapshot.root.generation;
+            let checked_at = std::time::Instant::now();
             match self
                 .inner
                 .base
                 .put(&self.root_key(), bytes, Some(&snapshot.etag))
                 .await
             {
-                Ok(PutResult::Applied(_)) => {
+                Ok(PutResult::Applied(etag)) => {
+                    self.remember_root(Snapshot { root, etag }, checked_at);
                     self.inner.metrics.commits.fetch_add(1, Ordering::Relaxed);
                     self.finish_deletes(&data_deletes).await?;
                     return Ok(true);
@@ -826,7 +1025,7 @@ impl NamespaceStore {
                 }
                 Err(error) => {
                     if self
-                        .snapshot()
+                        .snapshot("maintenance")
                         .await
                         .is_ok_and(|s| s.root.recent.contains(&transaction.id))
                     {
@@ -878,7 +1077,7 @@ impl NamespaceStore {
         if mark_limit == 0 {
             return Err("namespace sweep mark budget must be positive".into());
         }
-        let snapshot = self.snapshot().await?;
+        let snapshot = self.snapshot("maintenance").await?;
         if expected.is_some_and(|etag| etag != snapshot.etag) {
             return Err("namespace changed before offline sweep".into());
         }
@@ -986,7 +1185,9 @@ impl Transaction {
             return Ok(value);
         }
         if !stage.reads.contains_key(key) && stage.reads.len() >= MAX_READS {
-            return Err("namespace read-set limit exceeded".into());
+            return Err(Box::new(TransactionLimit(
+                "namespace read-set limit exceeded",
+            )));
         }
         stage
             .reads
@@ -1008,6 +1209,17 @@ impl Transaction {
         key: &str,
         bytes: Vec<u8>,
         expected: Option<&str>,
+    ) -> Result<PutResult> {
+        self.stage_value(key, bytes, expected, None).await
+    }
+    /// Stage a revision whose immutable object is uploaded now (`None`) or was
+    /// already uploaded under `uploaded`. Conflict checks are identical.
+    async fn stage_value(
+        &self,
+        key: &str,
+        bytes: Vec<u8>,
+        expected: Option<&str>,
+        uploaded: Option<&Reference>,
     ) -> Result<PutResult> {
         let key = self.owner.relative(key)?.to_owned();
         let original = self.original(&key).await?;
@@ -1032,11 +1244,17 @@ impl Transaction {
             || s.bytes - old + bytes.len() > MAX_STAGED
             || (!s.writes.contains_key(&key) && s.writes.len() >= MAX_WRITES)
         {
-            return Err("namespace staged-write limit exceeded".into());
+            return Err(Box::new(TransactionLimit(
+                "namespace staged-write limit exceeded",
+            )));
         }
-        let reference = Reference {
-            id: crypto::random_uuid()?,
-            len: bytes.len() as u32,
+        let reference = match uploaded {
+            Some(reference) if reference.len as usize == bytes.len() => reference.clone(),
+            Some(_) => return Err("prepared namespace revision length mismatch".into()),
+            None => Reference {
+                id: crypto::random_uuid()?,
+                len: bytes.len() as u32,
+            },
         };
         let etag = reference.etag();
         s.bytes = s.bytes - old + bytes.len();
@@ -1048,6 +1266,7 @@ impl Transaction {
                     etag: etag.clone(),
                 },
                 reference,
+                uploaded: uploaded.is_some(),
             }),
         );
         Ok(PutResult::Applied(etag))
@@ -1086,7 +1305,9 @@ impl Transaction {
             MAX_WRITES
         };
         if !absent_originally && !s.writes.contains_key(&key) && s.writes.len() >= delete_limit {
-            return Err("namespace write-set limit exceeded".into());
+            return Err(Box::new(TransactionLimit(
+                "namespace write-set limit exceeded",
+            )));
         }
         let old = s
             .writes
@@ -1116,7 +1337,7 @@ impl ObjectStore for NamespaceStore {
                 return self.inner.base.get(key, limit).await;
             }
             let key = self.relative(key)?;
-            let snapshot = self.snapshot().await?;
+            let snapshot = self.read_snapshot("get").await?;
             match self.lookup(&snapshot.root, key).await? {
                 Some(r) => self.object(key, &r, limit).await,
                 None => Ok(None),
@@ -1159,7 +1380,7 @@ impl ObjectStore for NamespaceStore {
             if self.direct(key) {
                 return self.inner.base.head_etag(key).await;
             }
-            let snapshot = self.snapshot().await?;
+            let snapshot = self.read_snapshot("head_etag").await?;
             self.lookup(&snapshot.root, self.relative(key)?)
                 .await?
                 .map(|r| r.etag())
@@ -1204,7 +1425,7 @@ impl ObjectStore for NamespaceStore {
             if token.is_some() {
                 return Err("unexpected namespace listing token".into());
             }
-            self.inventory(&self.snapshot().await?, prefix, MAX_INVENTORY)
+            self.inventory(&self.snapshot("maintenance").await?, prefix, MAX_INVENTORY)
                 .await
         })
     }
@@ -1218,7 +1439,8 @@ impl ObjectStore for NamespaceStore {
             if token.is_some() {
                 return Err("unexpected namespace listing token".into());
             }
-            self.inventory(&self.snapshot().await?, prefix, limit).await
+            self.inventory(&self.snapshot("maintenance").await?, prefix, limit)
+                .await
         })
     }
 }
@@ -1380,6 +1602,268 @@ impl Transaction {
         }
         page.objects.sort_by(|a, b| a.key.cmp(&b.key));
         Ok(page)
+    }
+}
+
+/// A namespace write recorded outside any transaction. A put has already
+/// uploaded its immutable revision; replay stages only the reference and repeats
+/// the transaction's own conflict and resource checks.
+#[derive(Clone)]
+pub(crate) enum PreparedWrite {
+    Put {
+        key: String,
+        reference: Reference,
+        bytes: Vec<u8>,
+        expected: Option<String>,
+    },
+    Delete {
+        key: String,
+        expected: Option<String>,
+    },
+}
+#[derive(Default)]
+struct PreuploadState {
+    writes: Vec<PreparedWrite>,
+    staged: BTreeMap<String, Option<StoredObject>>,
+}
+/// Records a publication's namespace writes while uploading their immutable
+/// revisions immediately. Nothing becomes visible until a transaction replays
+/// the writes and its root CAS succeeds; an abandoned upload is an unreferenced
+/// revision, as after any failed CAS, and offline GC reclaims it.
+pub(crate) struct Preupload {
+    owner: NamespaceStore,
+    state: Mutex<PreuploadState>,
+    uploads: tokio::sync::Mutex<PageUploads>,
+}
+impl NamespaceStore {
+    pub(crate) fn preupload(&self) -> Arc<Preupload> {
+        Arc::new(Preupload {
+            owner: self.clone(),
+            state: Mutex::default(),
+            uploads: tokio::sync::Mutex::new(PageUploads::new()),
+        })
+    }
+}
+impl Preupload {
+    /// Wait for every revision upload; only then may the writes be staged.
+    pub(crate) async fn finish(&self) -> Result<Vec<PreparedWrite>> {
+        let mut uploads = self.uploads.lock().await;
+        while let Some(result) = uploads.join_next().await {
+            result??;
+        }
+        Ok(std::mem::take(&mut self.state.lock().unwrap().writes))
+    }
+    fn record(&self, write: PreparedWrite, staged: Option<(String, Option<StoredObject>)>) {
+        let mut state = self.state.lock().unwrap();
+        state.writes.push(write);
+        if let Some((key, value)) = staged {
+            state.staged.insert(key, value);
+        }
+    }
+}
+impl Transaction {
+    /// Stage writes prepared by [`Preupload`]. False means an expected ETag no
+    /// longer matches; the staging made by this call is then incomplete and the
+    /// caller must restore its savepoint. Deletions of retired objects stay best
+    /// effort, as in an ordinary publication.
+    pub(crate) async fn stage_prepared(&self, writes: &[PreparedWrite]) -> Result<bool> {
+        for write in writes {
+            match write {
+                PreparedWrite::Put {
+                    key,
+                    reference,
+                    bytes,
+                    expected,
+                } => {
+                    if let PutResult::Conflict = self
+                        .stage_value(key, bytes.clone(), expected.as_deref(), Some(reference))
+                        .await?
+                    {
+                        return Ok(false);
+                    }
+                }
+                PreparedWrite::Delete { key, expected } => {
+                    if let Err(error) = self.stage_delete(key, expected.as_deref()).await {
+                        log::warn!("retired object deletion failed for {key}: {error}");
+                    }
+                }
+            }
+        }
+        Ok(true)
+    }
+}
+impl ObjectStore for Preupload {
+    fn namespace_store(&self) -> Option<NamespaceStore> {
+        Some(self.owner.clone())
+    }
+    fn is_transaction_view(&self) -> bool {
+        true
+    }
+    fn get<'a>(
+        &'a self,
+        key: &'a str,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Option<StoredObject>>> {
+        Box::pin(async move {
+            if !self.owner.direct(key) {
+                let relative = self.owner.relative(key)?;
+                if let Some(value) = self.state.lock().unwrap().staged.get(relative) {
+                    return match value {
+                        Some(v) if v.bytes.len() <= limit => Ok(Some(v.clone())),
+                        Some(_) => Err("S3 object exceeds read limit".into()),
+                        None => Ok(None),
+                    };
+                }
+            }
+            self.owner.get(key, limit).await
+        })
+    }
+    fn get_data<'a>(
+        &'a self,
+        key: &'a str,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Option<StoredObject>>> {
+        self.owner.inner.base.get_data(key, limit)
+    }
+    fn get_data_range<'a>(
+        &'a self,
+        key: &'a str,
+        offset: u64,
+        len: usize,
+    ) -> BoxFuture<'a, Result<Option<StoredObject>>> {
+        self.owner.inner.base.get_data_range(key, offset, len)
+    }
+    fn put<'a>(
+        &'a self,
+        key: &'a str,
+        bytes: Vec<u8>,
+        expected: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<PutResult>> {
+        Box::pin(async move {
+            if self.owner.direct(key) {
+                return Err("direct metadata publication inside namespace transaction".into());
+            }
+            let relative = self.owner.relative(key)?.to_owned();
+            if bytes.len()
+                > crate::format::inode::MAX_INODE_SIZE.max(crate::format::header::MAX_SIZE)
+            {
+                return Err(
+                    Box::new(TransactionLimit("namespace staged-write limit exceeded"))
+                        as ConnectionError,
+                );
+            }
+            let reference = Reference {
+                id: crypto::random_uuid()?,
+                len: bytes.len() as u32,
+            };
+            let etag = reference.etag();
+            let name = self.owner.value_key(&relative, &reference);
+            let owner = self.owner.clone();
+            let logical_key = key.to_owned();
+            let upload = bytes.clone();
+            let cached_etag = etag.clone();
+            let mut uploads = self.uploads.lock().await;
+            uploads.spawn(async move {
+                let uploaded = owner
+                    .inner
+                    .base
+                    .put_immutable(&name, upload.clone())
+                    .await
+                    .map_err(|source| {
+                        Box::new(RevisionUploadFailure {
+                            key: logical_key.clone(),
+                            source,
+                        }) as ConnectionError
+                    })?;
+                match uploaded {
+                    PutResult::Applied(_) => {
+                        owner
+                            .inner
+                            .values
+                            .lock()
+                            .unwrap()
+                            .insert(&name, &upload, &cached_etag);
+                        Ok(())
+                    }
+                    PutResult::Conflict => Err(Box::new(RevisionUploadFailure {
+                        key: logical_key,
+                        source: "immutable namespace value collision".into(),
+                    }) as ConnectionError),
+                }
+            });
+            if uploads.len() >= 4 {
+                uploads.join_next().await.unwrap()??;
+            }
+            drop(uploads);
+            self.record(
+                PreparedWrite::Put {
+                    key: key.to_owned(),
+                    reference,
+                    bytes: bytes.clone(),
+                    expected: expected.map(str::to_owned),
+                },
+                Some((
+                    relative,
+                    Some(StoredObject {
+                        bytes,
+                        etag: etag.clone(),
+                    }),
+                )),
+            );
+            Ok(PutResult::Applied(etag))
+        })
+    }
+    fn put_data<'a>(
+        &'a self,
+        key: &'a str,
+        bytes: Vec<u8>,
+        expected: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<PutResult>> {
+        self.owner.inner.base.put_data(key, bytes, expected)
+    }
+    fn head_etag<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<String>> {
+        Box::pin(async move {
+            if !self.owner.direct(key) {
+                let relative = self.owner.relative(key)?;
+                if let Some(value) = self.state.lock().unwrap().staged.get(relative) {
+                    return value
+                        .as_ref()
+                        .map(|v| v.etag.clone())
+                        .ok_or_else(|| "namespace object missing".into());
+                }
+            }
+            self.owner.head_etag(key).await
+        })
+    }
+    fn delete<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move { self.record_delete(key, None) })
+    }
+    fn delete_checked<'a>(&'a self, key: &'a str, etag: &'a str) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move { self.record_delete(key, Some(etag)) })
+    }
+    fn list_page<'a>(
+        &'a self,
+        _prefix: &'a str,
+        _token: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<ObjectPage>> {
+        Box::pin(async { Err("listing unavailable while preparing a publication".into()) })
+    }
+}
+impl Preupload {
+    fn record_delete(&self, key: &str, expected: Option<&str>) -> Result<()> {
+        let staged = if self.owner.direct(key) {
+            None
+        } else {
+            Some((self.owner.relative(key)?.to_owned(), None))
+        };
+        self.record(
+            PreparedWrite::Delete {
+                key: key.to_owned(),
+                expected: expected.map(str::to_owned),
+            },
+            staged,
+        );
+        Ok(())
     }
 }
 

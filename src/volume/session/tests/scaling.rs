@@ -483,3 +483,83 @@ async fn indexed_inline_history_never_discloses_the_volume_naming_key() {
     read.prepare().await.unwrap();
     assert_eq!(read.base.body.mutations.len(), 600);
 }
+
+#[tokio::test]
+async fn lookup_and_attributes_share_one_root_and_follow_other_clients() {
+    let server = Server::new();
+    let v = Volume::format(
+        Connection::test_client(&server.endpoint),
+        "unit/".into(),
+        b"metadata",
+        WriterPolicy::default(),
+    )
+    .await
+    .unwrap();
+    let file = v.create(v.root, "lookup", inode::FILE).await.unwrap();
+    let before = server.state.root_gets.load(Ordering::SeqCst);
+    let (entry, loaded) = v
+        .lookup_with_inode(v.root, "lookup")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(entry.id, file.body.id);
+    assert_eq!(loaded.body.id, entry.id);
+    assert_eq!(server.state.root_gets.load(Ordering::SeqCst) - before, 1);
+    let other = v.cold_view();
+    other
+        .update_metadata(
+            file.body.id,
+            &crate::volume::MetadataUpdate {
+                mode: Some(0o640),
+                ..Default::default()
+            },
+            (0, 0),
+        )
+        .await
+        .unwrap();
+    let (_, fresh) = v
+        .lookup_with_inode(v.root, "lookup")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(fresh.body.metadata.mode, 0o640);
+    other.unlink(other.root, "lookup").await.unwrap();
+    assert!(
+        v.lookup_with_inode(v.root, "lookup")
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn standalone_attribute_update_uses_one_write_transaction() {
+    let server = Server::new();
+    let v = Volume::format(
+        Connection::test_client(&server.endpoint),
+        "unit/".into(),
+        b"metadata",
+        WriterPolicy::default(),
+    )
+    .await
+    .unwrap();
+    let file = v.create(v.root, "metadata", inode::FILE).await.unwrap();
+    let before = server.state.root_gets.load(Ordering::SeqCst);
+    let updated = v
+        .update_metadata(
+            file.body.id,
+            &crate::volume::MetadataUpdate {
+                mode: Some(0o640),
+                ..Default::default()
+            },
+            (0, 0),
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated.body.metadata.mode, 0o640);
+    assert_eq!(server.state.root_gets.load(Ordering::SeqCst) - before, 1);
+    assert_eq!(
+        v.load(file.body.id).await.unwrap().body.metadata.mode,
+        0o640
+    );
+}

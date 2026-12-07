@@ -28,6 +28,10 @@ import urllib.parse
 import urllib.request
 import uuid
 
+_trace_spec = importlib.util.spec_from_file_location('request_trace', Path(__file__).with_name('request_trace.py'))
+request_trace = importlib.util.module_from_spec(_trace_spec)
+_trace_spec.loader.exec_module(request_trace)
+
 spec = importlib.util.spec_from_file_location('namespace_drive_bench', Path(__file__).with_name('bench-namespace-contention.py'))
 helpers = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(helpers)
@@ -67,9 +71,15 @@ def main():
     parser.add_argument('--data-parent', help='Optional temporary data parent, e.g. /dev/shm to isolate disk fsync costs.')
     parser.add_argument('--latency-ms', type=float, default=0,
                         help='Optional added round-trip delay per HTTP attempt; zero is native MinIO.')
+    parser.add_argument('--copy-only', action='store_true', help='Stop after the verified eight-file cp workload.')
+    parser.add_argument('--metadata-cache-seconds', type=int, default=0, help='Client metadata TTL; 0 retains strict benchmark visibility.')
     args = parser.parse_args()
     if not 1 <= args.rounds <= 20 or not 0 <= args.latency_ms <= 100:
         parser.error('rounds must be 1..20 and added latency 0..100 ms')
+    if not 0 <= args.metadata_cache_seconds <= 300:
+        parser.error('metadata-cache-seconds must be 0..300')
+    if args.metadata_cache_seconds and not args.copy_only:
+        parser.error('cached metadata requires --copy-only; contention assertions expect immediate visibility')
     os.umask(0o077)
     work = Path(args.work_dir).resolve()
     work.mkdir(parents=True, mode=0o700, exist_ok=False)
@@ -161,7 +171,7 @@ def main():
 
     def start(client):
         processes[client] = subprocess.Popen([binary, 'mount', str(mounts[client]), *common,
-            '--cache-dir', str(work/f'cache-{client}'), '--s3-requests', '8', '--inode-poll-seconds', '3600'],
+            '--cache-dir', str(work/f'cache-{client}'), '--s3-requests', '8', '--inode-poll-seconds', '3600', '--metadata-cache-seconds', str(args.metadata_cache_seconds)],
             env=clients[client], stdout=logs[client], stderr=logs[client])
         deadline = time.monotonic()+60
         while not os.path.ismount(mounts[client]):
@@ -281,6 +291,42 @@ def main():
             (m/'moved-directory/moved').unlink()
         with phase('rmdir_empty'):
             (m/'moved-directory').rmdir()
+        source = work/'copy-source'
+        payload = bytes(range(256))*256
+        source.write_bytes(payload)
+        source.chmod(0o640)
+        os.utime(source, (1700000000, 1700000000))
+        with phase('copy2_64k_fsync'):
+            shutil.copy2(source, m/'copied-small')
+            with (m/'copied-small').open('r+b') as stream:
+                os.fsync(stream.fileno())
+        assert (m/'copied-small').read_bytes() == payload
+        assert (m/'copied-small').stat().st_mode & 0o777 == 0o640
+        assert int((m/'copied-small').stat().st_mtime) == 1700000000
+        cp_source = work/'cp-source'
+        cp_source.mkdir()
+        cp_files = []
+        for i in range(8):
+            local = cp_source/f'cp-{i:02}'
+            local.write_bytes(bytes([i])*4096)
+            local.chmod(0o640)
+            os.utime(local, (1700000000+i, 1700000000+i))
+            cp_files.append(local)
+        with phase('prepare_cp_batch'):
+            (m/'cp-batch').mkdir()
+        with phase('cp_batch_8_files_fsync'):
+            subprocess.run(['cp', '--preserve=mode,timestamps', '--', *map(str, cp_files), str(m/'cp-batch')], check=True)
+            for local in cp_files:
+                with (m/'cp-batch'/local.name).open('r+b') as file:
+                    os.fsync(file.fileno())
+        for i, local in enumerate(cp_files):
+            target = m/'cp-batch'/local.name
+            assert target.read_bytes() == bytes([i])*4096
+            assert target.stat().st_mode & 0o777 == 0o640
+            assert int(target.stat().st_mtime) == 1700000000+i
+        if args.copy_only:
+            verified = True
+            return 0
         with phase('prepare_listing', setup=True):
             (m/'listing').mkdir()
             for i in range(4):
@@ -358,14 +404,17 @@ def main():
         password.unlink(missing_ok=True)
         # Finalize by request-start windows after clients have drained. A fast
         # client can receive its response just before the proxy records it.
+        traces = request_trace.read(work.glob('mount-*.log'))
         for row in phases:
             begin,end=row.pop('_start'),row.pop('_end')
+            if traces:
+                row['request_trace'] = request_trace.summarize(traces, begin, end)
             row['s3']=summarize([e for e in events if begin<=e['start']<end])
         version = subprocess.check_output([minio, '--version'], text=True).splitlines()[0]
         report = dict(label=args.label, measured_at=datetime.datetime.now(datetime.timezone.utc).isoformat(),
             backend='isolated local MinIO', filesystem=filesystem, minio_version=version, minio_sha256=sha256(minio),
             binary_sha256=sha256(binary), added_round_trip_ms=args.latency_ms,
-            settings=dict(clients=[1,2,4,8],rounds=args.rounds,parallelism=2,s3_requests=8,proxy_connection='close'),
+            settings=dict(clients=[1,2,4,8],rounds=args.rounds,parallelism=2,s3_requests=8,proxy_connection='close',copy_only=args.copy_only,metadata_cache_seconds=args.metadata_cache_seconds),
             verified=verified and not cleanup_errors, cleanup_errors=cleanup_errors, phases=phases)
         (work/'report.json').write_text(json.dumps(report,indent=2)+'\n')
         if not cleanup_errors:

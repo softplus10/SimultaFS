@@ -9,7 +9,7 @@ use super::{
     pieces,
 };
 use crate::format::{
-    inode::{self, ChunkedContent, InodeContent},
+    inode::{self, ChunkedContent, InodeBody, InodeContent},
     metadata::{Metadata, Timestamp},
 };
 use std::{fs::File, path::PathBuf, sync::Arc};
@@ -32,11 +32,12 @@ impl FileSession {
     /// adopt a newer server version; pending writes/errors must remain visible
     /// to all local handles until their commit barrier resolves them.
     pub async fn validate_open(&mut self) -> Result<()> {
-        if !self.edits.changed
-            && self.uploads.is_idle()
-            && self.volume.inode_etag(self.base.body.id).await? != self.base.etag
-        {
-            self.refresh(false).await?;
+        if !self.edits.changed && self.uploads.is_idle() {
+            let view = self.volume.metadata_read_view().await?;
+            if view.inode_etag(self.base.body.id).await? != self.base.etag {
+                let latest = view.load(self.base.body.id).await?;
+                self.refresh_from(false, Some(latest)).await?;
+            }
         }
         Ok(())
     }
@@ -199,7 +200,15 @@ impl FileSession {
         }
         // Cached pages can originate before a remote edit even when partial
         // references keep their old backing object alive. Check the inode itself.
-        if origin.is_some() && self.volume.inode_etag(self.base.body.id).await? != self.base.etag {
+        if origin.is_some()
+            && self
+                .volume
+                .fresh_read_view()
+                .await?
+                .inode_etag(self.base.body.id)
+                .await?
+                != self.base.etag
+        {
             self.refresh(false).await?;
         }
         for _ in 0..CAS_ATTEMPTS {
@@ -472,10 +481,23 @@ impl FileSession {
     /// Retire cached bytes as a unit, preserving only explicit local changes.
     /// Drain uploads first so replacing the session cannot hide a latched error.
     async fn refresh(&mut self, missing_chunk: bool) -> Result<()> {
+        self.refresh_from(missing_chunk, None).await
+    }
+
+    async fn refresh_from(&mut self, missing_chunk: bool, mut first: Option<Loaded>) -> Result<()> {
         self.uploads.drain(&self.volume).await;
         let mut unavailable = None;
         for _ in 0..CAS_ATTEMPTS {
-            let latest = self.volume.load(self.base.body.id).await?;
+            let latest = match first.take() {
+                Some(latest) => latest,
+                None => {
+                    self.volume
+                        .fresh_read_view()
+                        .await?
+                        .load(self.base.body.id)
+                        .await?
+                }
+            };
             if (missing_chunk && latest.etag == self.base.etag)
                 || unavailable.as_ref() == Some(&latest.etag)
             {
@@ -558,9 +580,9 @@ impl FileSession {
         Ok(candidate)
     }
 
-    async fn commit_once(&mut self) -> Result<()> {
+    async fn prepare_commit(&mut self) -> Result<Option<InodeBody>> {
         if !self.edits.changed && self.uploads.is_idle() {
-            return Ok(());
+            return Ok(None);
         }
         self.prepare().await?;
         self.uploads.poll();
@@ -574,7 +596,7 @@ impl FileSession {
             return Err(error);
         }
         if !self.edits.changed {
-            return Ok(());
+            return Ok(None);
         }
         let content = self.build_commit_content().await?;
         let mut body = self.base.body.clone();
@@ -584,15 +606,222 @@ impl FileSession {
         if let Some(mutation) = self.edits.build_mutation(body.generation) {
             super::record_mutation(&mut body, mutation)?;
         }
-        self.base = self.volume.publish_file(&self.base, body).await?;
+        Ok(Some(body))
+    }
+
+    fn accept_commit(&mut self, loaded: Loaded) {
+        self.metadata = loaded.body.metadata.clone();
+        self.base = loaded;
         self.edits.reset_after_commit(&self.base);
         self.spool.reset_after_commit(self.size);
         self.uploads.reset();
-        // Data packs may be shared across inodes. Only the offline volume-wide
-        // collector can prove that a pack has no remaining references.
-        // Shrinking accounting after publication cannot fail.
         let _ = self.account_metadata(0);
+    }
+
+    async fn commit_once(&mut self) -> Result<()> {
+        if let Some(body) = self.prepare_commit().await? {
+            let loaded = self.volume.publish_file(&self.base, body).await?;
+            self.accept_commit(loaded);
+        }
         Ok(())
+    }
+
+    pub(crate) fn batchable(&self) -> bool {
+        !self.volume.store.is_transaction_view()
+            && self.size <= inode::MAX_INLINE_SIZE as u64
+            && matches!(self.base.body.content, InodeContent::Inline(_))
+            && self.base.index.is_none()
+            && self.base.body.mutations.len() < 512
+            && self
+                .base
+                .body
+                .mutations
+                .iter()
+                .map(|m| m.ranges.len())
+                .sum::<usize>()
+                + 2 * (self.edits.ranges.len() + self.edits.resize_ranges.len())
+                <= 2048
+            && self.uploads.is_idle()
+    }
+
+    /// A failed root never advances a session's base or clears its dirty edits.
+    /// Explicit barriers bypass debounce; background failures stay latched.
+    pub(crate) async fn commit_small_batch(
+        sessions: &mut [&mut Self],
+        explicit: &[bool],
+    ) -> Vec<Result<()>> {
+        if sessions.len() < 2
+            || sessions
+                .iter()
+                .any(|s| !s.batchable() || !Arc::ptr_eq(&s.volume, &sessions[0].volume))
+        {
+            let mut results = Vec::new();
+            for (s, &explicit) in sessions.iter_mut().zip(explicit) {
+                results.push(if explicit {
+                    s.commit().await
+                } else {
+                    s.commit_background().await
+                });
+            }
+            return results;
+        }
+        let volume = sessions[0].volume.clone();
+        let budget = sessions.iter().map(|s| s.size * 3 + 8192).sum();
+        let memory = volume.resources.work_memory(budget);
+        if memory.is_err() {
+            let mut results = Vec::new();
+            for (s, &explicit) in sessions.iter_mut().zip(explicit) {
+                results.push(if explicit {
+                    s.commit().await
+                } else {
+                    s.commit_background().await
+                });
+            }
+            return results;
+        }
+        let _memory = memory.unwrap();
+        let mut results: Vec<Option<Result<()>>> = (0..sessions.len()).map(|_| None).collect();
+        let mut indices = Vec::new();
+        let mut prepared = Vec::new();
+        for (i, s) in sessions.iter_mut().enumerate() {
+            if !explicit[i] && s.edits.failed_barrier {
+                results[i] = Some(Err(Error::Other(
+                    "previous writeback failed; explicit fsync is required".into(),
+                )));
+                continue;
+            }
+            match s.prepare_commit().await {
+                Ok(Some(body)) => {
+                    indices.push(i);
+                    prepared.push((s.base.clone(), body));
+                }
+                Ok(None) => results[i] = Some(Ok(())),
+                Err(e) => results[i] = Some(Err(e)),
+            }
+        }
+        if let Some(queue) = volume.commit_queue() {
+            // Upload every member's revisions concurrently and outside the shared
+            // lane; enqueue each as soon as it is ready, then await the shared CAS.
+            let mut uploads = tokio::task::JoinSet::new();
+            let mut members = std::collections::HashMap::new();
+            for (&i, (base, body)) in indices.iter().zip(prepared) {
+                let volume = volume.clone();
+                let task = uploads.spawn(async move {
+                    let etag = base.etag.clone();
+                    volume.prepare_publish(&base, body, Some(&etag)).await
+                });
+                members.insert(task.id(), i);
+            }
+            let mut pending = Vec::new();
+            while let Some(joined) = uploads.join_next_with_id().await {
+                let (i, publish) = match joined {
+                    Ok((task, publish)) => (members[&task], publish),
+                    Err(error) => (members[&error.id()], Err(Error::from(error))),
+                };
+                match publish {
+                    Ok(publish) => pending.push((i, queue.enqueue(publish).await)),
+                    Err(error) => pending.push((i, Err(error))),
+                }
+            }
+            for (i, receiver) in pending {
+                let result = match receiver {
+                    Ok(receiver) => super::commit_queue::CommitQueue::receive(receiver)
+                        .await
+                        .and_then(|r| r.loaded()),
+                    Err(error) => Err(error),
+                };
+                results[i] = Some(match result {
+                    Ok(loaded) => {
+                        sessions[i].accept_commit(loaded);
+                        Ok(())
+                    }
+                    Err(Error::Conflict) => sessions[i].commit().await,
+                    Err(error) => Err(error),
+                });
+            }
+        } else if !prepared.is_empty() {
+            match Self::publish_small_batch(&volume, &prepared).await {
+                Ok(loaded) => {
+                    for (&i, loaded) in indices.iter().zip(loaded) {
+                        sessions[i].accept_commit(loaded);
+                        results[i] = Some(Ok(()));
+                    }
+                }
+                Err((failed, error, safe_to_split)) => {
+                    drop(prepared);
+                    drop(_memory);
+                    for (member, &i) in indices.iter().enumerate() {
+                        results[i] = Some(if safe_to_split && failed != Some(member) {
+                            if explicit[i] {
+                                sessions[i].commit().await
+                            } else {
+                                sessions[i].commit_background().await
+                            }
+                        } else {
+                            Err(error.clone_preserving_errno("batched writeback"))
+                        });
+                    }
+                }
+            }
+        }
+        results
+            .into_iter()
+            .enumerate()
+            .map(|(i, r)| {
+                let r = r.unwrap();
+                sessions[i].edits.failed_barrier = r.is_err();
+                if r.is_ok() {
+                    sessions[i].edits.cached_pending = false;
+                }
+                r
+            })
+            .collect()
+    }
+
+    async fn publish_small_batch(
+        volume: &Arc<Volume>,
+        prepared: &[(Loaded, InodeBody)],
+    ) -> std::result::Result<Vec<Loaded>, (Option<usize>, Error, bool)> {
+        let namespace = volume
+            .store
+            .namespace_store()
+            .ok_or((None, Error::Invalid, false))?;
+        let transaction = namespace
+            .begin()
+            .await
+            .map_err(|e| (None, Error::Other(e), false))?;
+        let view = volume.view(transaction.clone());
+        let mut loaded = Vec::new();
+        for (i, (base, body)) in prepared.iter().enumerate() {
+            match view.publish_file(base, body.clone()).await {
+                Ok(next) => loaded.push(next),
+                Err(error) => {
+                    let failed =
+                        if matches!(error, Error::Conflict | Error::NoMemory | Error::TooLarge) {
+                            None
+                        } else {
+                            Some(i)
+                        };
+                    return Err((failed, error, true));
+                }
+            }
+        }
+        match namespace.commit(&transaction).await {
+            Ok(true) => Ok(loaded),
+            Ok(false) => Err((None, Error::Conflict, true)),
+            Err(error) => {
+                let failed = error
+                    .downcast_ref::<crate::storage::namespace::RevisionUploadFailure>()
+                    .and_then(|failure| {
+                        prepared.iter().position(|(base, _)| {
+                            volume
+                                .inode_name(&base.body.id)
+                                .is_ok_and(|key| key == failure.key)
+                        })
+                    });
+                Err((failed, Error::Other(error), failed.is_some()))
+            }
+        }
     }
 
     async fn build_commit_content(&mut self) -> Result<InodeContent> {

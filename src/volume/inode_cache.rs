@@ -21,12 +21,13 @@ impl InodeCache {
     }
     /// New opens validate the server version even between periodic polls.
     pub async fn open(&self, id: [u8; 16]) -> super::Result<Loaded> {
+        let view = self.volume.metadata_read_view().await?;
         if let Some(cached) = self.latest(id)
-            && self.volume.inode_etag(id).await? == cached.etag
+            && view.inode_etag(id).await? == cached.etag
         {
             return Ok((*cached).clone());
         }
-        self.volume.load(id).await
+        view.load(id).await
     }
     pub fn pin(&self, loaded: &Loaded) {
         let mut entries = self.entries.lock().unwrap();
@@ -71,9 +72,19 @@ impl InodeCache {
             .iter()
             .map(|(id, e)| (*id, e.latest.etag.clone()))
             .collect();
+        if entries.is_empty() {
+            return;
+        }
+        let view = match self.volume.metadata_read_view().await {
+            Ok(view) => view,
+            Err(error) => {
+                log::warn!("inode snapshot poll failed: {error}");
+                return;
+            }
+        };
         let mut jobs = tokio::task::JoinSet::new();
         for (id, etag) in entries {
-            let volume = self.volume.clone();
+            let volume = view.clone();
             jobs.spawn(async move {
                 if volume.inode_etag(id).await? != etag {
                     Ok::<_, super::Error>(Some(volume.load(id).await?))
