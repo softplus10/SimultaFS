@@ -184,6 +184,7 @@ impl Server {
             writer,
             resources: Arc::new(Resources::default()),
             packs: PackWriter::default().into(),
+            commits: Arc::default(),
         });
         let mut loaded = Loaded {
             body: InodeBody {

@@ -419,6 +419,11 @@ impl S3Filesystem {
         _datasync: bool,
         reply: ReplyEmpty,
     ) {
-        reply.ok();
+        reply_empty(reply, || {
+            self.runtime.block_on(async {
+                self.writeback.sync_all().await?;
+                self.commits.barrier().await
+            })
+        });
     }
 }

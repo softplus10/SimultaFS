@@ -631,6 +631,16 @@ fn key_administration_cli_roundtrip_and_private_header_backups() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires a disposable real S3/MinIO bucket"]
 async fn atomic_namespace_independent_clients_keep_all_creates_and_prevent_move_cycles() {
+    check_independent_namespace_clients(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a disposable real S3/MinIO bucket"]
+async fn common_commit_queues_preserve_independent_clients_and_prevent_move_cycles() {
+    check_independent_namespace_clients(true).await;
+}
+
+async fn check_independent_namespace_clients(common_queue: bool) {
     let prefix = prefix();
     let writer = WriterPolicy::default();
     let a = Volume::format(connection(), prefix.clone(), b"atomic namespace", writer)
@@ -639,6 +649,13 @@ async fn atomic_namespace_independent_clients_keep_all_creates_and_prevent_move_
     let b = Volume::open(connection(), prefix, b"atomic namespace", None, writer)
         .await
         .unwrap();
+    let mut workers = Vec::new();
+    if common_queue {
+        for volume in [&a, &b] {
+            let queue = volume.enable_commit_queue().unwrap();
+            workers.push((queue.clone(), tokio::spawn(queue.run())));
+        }
+    }
     let (left, right) = tokio::join!(
         a.create(a.root, "left", inode::DIRECTORY),
         b.create(b.root, "right", inode::DIRECTORY)
@@ -661,6 +678,10 @@ async fn atomic_namespace_independent_clients_keep_all_creates_and_prevent_move_
     );
     assert_eq!(usize::from(x.is_ok()) + usize::from(y.is_ok()), 1);
     assert_eq!(a.list(a.root).await.unwrap(), b.list(b.root).await.unwrap());
+    for (queue, worker) in workers {
+        queue.shutdown().await;
+        worker.await.unwrap();
+    }
 }
 
 #[tokio::test]

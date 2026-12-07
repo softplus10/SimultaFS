@@ -63,13 +63,23 @@ when a hard process-wide memory ceiling is required.
 
 Ordinary copies automatically coalesce background closes and dirty-file attributes.
 Eligible inline small files (up to 64 KiB, simple history, no pending pack work)
-can publish final data/attributes with one shared root CAS. Busy and large files
-use independent workers. Coalescing eligibility is capped at three quiet windows;
-occupied workers and network I/O can take longer. Explicit fsync/fdatasync,
-mount-wide barriers, shutdown and resource pressure bypass waiting. Close remains
-asynchronous. Create, rename, unlink and clean-file attribute changes retain their
-synchronous publication. No read-only metadata TTL was introduced. Use
-`--writeback-delay-ms 0 --writeback-batch-files 1` for immediate individual jobs.
+prepare their final data/attributes together. Create/mkdir, rename, unlink/rmdir,
+link/symlink, metadata updates and all file publications share a mount-local root
+commit coordinator. It applies up to 32 ready commands in one transaction;
+namespace replies still wait for successful root publication. Metadata arrivals
+also drain already queued close writes, allowing pending data to join the next
+namespace commit. Independent mounts still validate by CAS. The queue admits at
+most 256 pending commands, and preserves the existing namespace staging bounds;
+combined batches split at resource limits. Per-operation savepoints temporarily
+copy bounded staged ciphertext outside managed file-memory accounting.
+
+Busy and large files use independent preparation workers before publication.
+Coalescing eligibility is capped at three quiet windows; occupied workers and
+network I/O can take longer. Explicit fsync/fdatasync, directory/mount-wide barriers,
+shutdown and resource pressure bypass the close delay. Close remains asynchronous.
+No read-only metadata TTL was introduced. `--writeback-delay-ms 0
+--writeback-batch-files 1` selects immediate individual preparation jobs; publication
+still uses the common coordinator. See the [behavior and measurements](benchmarks/common-mutation-batches-2026-12-07.md).
 
 Spool ranges are charged in 4 KiB units, merging overlaps. Logical sparse size is
 not charged as resident bytes. Reserve space before accepting new data; exhaustion

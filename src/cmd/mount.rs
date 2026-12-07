@@ -114,7 +114,7 @@ pub(super) fn run(args: Args) -> Result<(), ConnectionError> {
         cache,
         Duration::from_secs(inode_poll_seconds),
         shutdown.clone(),
-    );
+    )?;
     filesystem.writeback_status().set_batch_policy(
         Duration::from_millis(writeback_delay_ms),
         writeback_batch_files as usize,

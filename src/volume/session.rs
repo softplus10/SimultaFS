@@ -588,6 +588,7 @@ impl FileSession {
     }
 
     fn accept_commit(&mut self, loaded: Loaded) {
+        self.metadata = loaded.body.metadata.clone();
         self.base = loaded;
         self.edits.reset_after_commit(&self.base);
         self.spool.reset_after_commit(self.size);
@@ -676,7 +677,34 @@ impl FileSession {
                 Err(e) => results[i] = Some(Err(e)),
             }
         }
-        if !prepared.is_empty() {
+        if let Some(queue) = volume.commit_queue() {
+            // Enqueue every prepared member before waiting for the shared CAS.
+            let mut pending = Vec::new();
+            for (&i, (base, body)) in indices.iter().zip(prepared) {
+                let receiver = queue.enqueue(super::commit_queue::Mutation::Publish {
+                    expected: Some(base.etag.clone()),
+                    base: Box::new(base),
+                    body: Box::new(body),
+                });
+                pending.push((i, receiver));
+            }
+            for (i, receiver) in pending {
+                let result = match receiver {
+                    Ok(receiver) => super::commit_queue::CommitQueue::receive(receiver)
+                        .await
+                        .and_then(|r| r.loaded()),
+                    Err(error) => Err(error),
+                };
+                results[i] = Some(match result {
+                    Ok(loaded) => {
+                        sessions[i].accept_commit(loaded);
+                        Ok(())
+                    }
+                    Err(Error::Conflict) => sessions[i].commit().await,
+                    Err(error) => Err(error),
+                });
+            }
+        } else if !prepared.is_empty() {
             match Self::publish_small_batch(&volume, &prepared).await {
                 Ok(loaded) => {
                     for (&i, loaded) in indices.iter().zip(loaded) {

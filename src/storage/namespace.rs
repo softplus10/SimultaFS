@@ -81,11 +81,12 @@ struct Snapshot {
     root: Root,
     etag: String,
 }
+#[derive(Clone)]
 struct Value {
     object: StoredObject,
     reference: Reference,
 }
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Staging {
     reads: BTreeMap<String, Option<Reference>>,
     writes: BTreeMap<String, Option<Value>>,
@@ -95,6 +96,15 @@ struct Staging {
     data_deletes: BTreeMap<String, Option<String>>,
     closed: bool,
 }
+pub(crate) struct Savepoint(Staging);
+#[derive(Debug)]
+pub(crate) struct TransactionLimit(&'static str);
+impl std::fmt::Display for TransactionLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+impl std::error::Error for TransactionLimit {}
 pub struct Transaction {
     owner: NamespaceStore,
     snapshot: Snapshot,
@@ -102,6 +112,36 @@ pub struct Transaction {
     stage: Mutex<Staging>,
 }
 impl Transaction {
+    pub(crate) fn savepoint(&self) -> Savepoint {
+        Savepoint(self.stage.lock().unwrap().clone())
+    }
+    pub(crate) fn restore(&self, point: Savepoint) {
+        *self.stage.lock().unwrap() = point.0;
+    }
+    pub(crate) fn changes_since(&self, point: &Savepoint) -> Vec<String> {
+        let stage = self.stage.lock().unwrap();
+        stage
+            .writes
+            .keys()
+            .chain(point.0.writes.keys())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .filter(|key| {
+                let token = |s: &Staging| {
+                    s.writes
+                        .get(*key)
+                        .map(|v| v.as_ref().map(|v| v.reference.id))
+                };
+                token(&stage) != token(&point.0)
+            })
+            .map(|key| format!("{}{}", self.owner.inner.prefix, key))
+            .collect()
+    }
+    pub(crate) fn has_changes(&self) -> bool {
+        let stage = self.stage.lock().unwrap();
+        !stage.writes.is_empty() || !stage.data_deletes.is_empty()
+    }
+
     /// Jitter preparations after contention, without delaying a failed lookup.
     pub(crate) async fn backoff(&self, cost: std::time::Duration) {
         let window = (cost.as_millis() as u64).saturating_mul(2).clamp(20, 500);
@@ -1043,7 +1083,9 @@ impl Transaction {
             return Ok(value);
         }
         if !stage.reads.contains_key(key) && stage.reads.len() >= MAX_READS {
-            return Err("namespace read-set limit exceeded".into());
+            return Err(Box::new(TransactionLimit(
+                "namespace read-set limit exceeded",
+            )));
         }
         stage
             .reads
@@ -1089,7 +1131,9 @@ impl Transaction {
             || s.bytes - old + bytes.len() > MAX_STAGED
             || (!s.writes.contains_key(&key) && s.writes.len() >= MAX_WRITES)
         {
-            return Err("namespace staged-write limit exceeded".into());
+            return Err(Box::new(TransactionLimit(
+                "namespace staged-write limit exceeded",
+            )));
         }
         let reference = Reference {
             id: crypto::random_uuid()?,
@@ -1143,7 +1187,9 @@ impl Transaction {
             MAX_WRITES
         };
         if !absent_originally && !s.writes.contains_key(&key) && s.writes.len() >= delete_limit {
-            return Err("namespace write-set limit exceeded".into());
+            return Err(Box::new(TransactionLimit(
+                "namespace write-set limit exceeded",
+            )));
         }
         let old = s
             .writes

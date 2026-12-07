@@ -112,7 +112,7 @@ impl Volume {
         )
         .await
     }
-    async fn create_with_metadata_inner(
+    pub(super) async fn create_with_metadata_inner(
         &self,
         parent: [u8; 16],
         name: &str,
@@ -127,7 +127,7 @@ impl Volume {
     }
     /// Apply POSIX setgid inheritance and reuse that parent read for lookup.
     /// The caller supplies the requested metadata after applying its umask.
-    async fn create_inheriting_metadata_inner(
+    pub(super) async fn create_inheriting_metadata_inner(
         &self,
         parent: [u8; 16],
         name: &str,
@@ -183,7 +183,7 @@ impl Volume {
         self.edit_entry(parent, name, None, Some(e)).await?;
         Ok(loaded)
     }
-    async fn symlink_inner(
+    pub(super) async fn symlink_inner(
         &self,
         parent: [u8; 16],
         name: &str,
@@ -236,7 +236,12 @@ impl Volume {
         })
         .await
     }
-    async fn link_inner(&self, id: [u8; 16], parent: [u8; 16], name: &str) -> Result<Loaded> {
+    pub(super) async fn link_inner(
+        &self,
+        id: [u8; 16],
+        parent: [u8; 16],
+        name: &str,
+    ) -> Result<Loaded> {
         validate_name(name)?;
         let l = self.load(id).await?;
         if l.body.kind == inode::DIRECTORY {
@@ -264,7 +269,7 @@ impl Volume {
         }
         self.load(id).await
     }
-    async fn unlink_inner(&self, parent: [u8; 16], name: &str) -> Result<()> {
+    pub(super) async fn unlink_inner(&self, parent: [u8; 16], name: &str) -> Result<()> {
         let e = self.lookup(parent, name).await?.ok_or(Error::Missing)?;
         if e.kind == inode::DIRECTORY {
             return Err(Error::IsDirectory);
@@ -273,7 +278,7 @@ impl Volume {
         self.change_links(e.id, -1).await?;
         Ok(())
     }
-    async fn rmdir_inner(&self, parent: [u8; 16], name: &str) -> Result<()> {
+    pub(super) async fn rmdir_inner(&self, parent: [u8; 16], name: &str) -> Result<()> {
         validate_name(name)?;
         let e = self.lookup(parent, name).await?.ok_or(Error::Missing)?;
         if e.kind != inode::DIRECTORY {
@@ -327,7 +332,7 @@ impl Volume {
             .await?;
         Ok(())
     }
-    async fn rename_entry_inner(
+    pub(super) async fn rename_entry_inner(
         &self,
         parent: [u8; 16],
         name: &str,
@@ -399,6 +404,18 @@ impl Volume {
         kind: u8,
         metadata: Metadata,
     ) -> Result<Loaded> {
+        if let Some(queue) = self.commit_queue() {
+            return queue
+                .submit(super::commit_queue::Mutation::Create {
+                    parent,
+                    name: name.into(),
+                    kind,
+                    metadata,
+                    inherit: false,
+                })
+                .await?
+                .loaded();
+        }
         self.transaction(|v| {
             let metadata = metadata.clone();
             async move {
@@ -418,6 +435,18 @@ impl Volume {
         kind: u8,
         metadata: Metadata,
     ) -> Result<Loaded> {
+        if let Some(queue) = self.commit_queue() {
+            return queue
+                .submit(super::commit_queue::Mutation::Create {
+                    parent,
+                    name: name.into(),
+                    kind,
+                    metadata,
+                    inherit: true,
+                })
+                .await?
+                .loaded();
+        }
         self.transaction(|v| {
             let metadata = metadata.clone();
             async move {
@@ -437,6 +466,17 @@ impl Volume {
         target: &[u8],
         metadata: Metadata,
     ) -> Result<Loaded> {
+        if let Some(queue) = self.commit_queue() {
+            return queue
+                .submit(super::commit_queue::Mutation::Symlink {
+                    parent,
+                    name: name.into(),
+                    target: target.to_vec(),
+                    metadata,
+                })
+                .await?
+                .loaded();
+        }
         self.transaction(|v| {
             let metadata = metadata.clone();
             async move {
@@ -450,6 +490,16 @@ impl Volume {
 
 impl Volume {
     pub async fn link(&self, id: [u8; 16], parent: [u8; 16], name: &str) -> Result<Loaded> {
+        if let Some(queue) = self.commit_queue() {
+            return queue
+                .submit(super::commit_queue::Mutation::Link {
+                    id,
+                    parent,
+                    name: name.into(),
+                })
+                .await?
+                .loaded();
+        }
         self.transaction(|v| async move { v.link_inner(id, parent, name).await })
             .await
     }
@@ -457,6 +507,15 @@ impl Volume {
 
 impl Volume {
     pub async fn unlink(&self, parent: [u8; 16], name: &str) -> Result<()> {
+        if let Some(queue) = self.commit_queue() {
+            return queue
+                .submit(super::commit_queue::Mutation::Unlink {
+                    parent,
+                    name: name.into(),
+                })
+                .await?
+                .done();
+        }
         self.transaction(|v| async move { v.unlink_inner(parent, name).await })
             .await
     }
@@ -464,6 +523,15 @@ impl Volume {
 
 impl Volume {
     pub async fn rmdir(&self, parent: [u8; 16], name: &str) -> Result<()> {
+        if let Some(queue) = self.commit_queue() {
+            return queue
+                .submit(super::commit_queue::Mutation::Rmdir {
+                    parent,
+                    name: name.into(),
+                })
+                .await?
+                .done();
+        }
         self.transaction(|v| async move { v.rmdir_inner(parent, name).await })
             .await
     }
@@ -478,6 +546,18 @@ impl Volume {
         new_name: &str,
         no_replace: bool,
     ) -> Result<Entry> {
+        if let Some(queue) = self.commit_queue() {
+            return queue
+                .submit(super::commit_queue::Mutation::Rename {
+                    parent,
+                    name: name.into(),
+                    new_parent,
+                    new_name: new_name.into(),
+                    no_replace,
+                })
+                .await?
+                .entry();
+        }
         self.transaction(|v| async move {
             v.rename_entry_inner(parent, name, new_parent, new_name, no_replace)
                 .await

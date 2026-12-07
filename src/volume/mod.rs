@@ -16,7 +16,7 @@ use std::{
     fs::OpenOptions,
     os::unix::fs::{FileExt, OpenOptionsExt},
     path::Path,
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 
 #[derive(Debug)]
@@ -134,6 +134,7 @@ mod gc;
 pub mod resources;
 pub use fsck::{FsckOptions, FsckReport};
 pub use gc::{GcOptions, GcReport};
+pub mod commit_queue;
 mod cow;
 
 mod metadata;
@@ -164,6 +165,7 @@ pub struct Volume {
     pub writer: WriterPolicy,
     pub resources: Arc<resources::Resources>,
     packs: Arc<packs::PackWriter>,
+    commits: Arc<Mutex<Option<Arc<commit_queue::CommitQueue>>>>,
 }
 #[derive(Clone)]
 pub struct Loaded {
@@ -265,6 +267,7 @@ impl Volume {
             writer: self.writer,
             resources: self.resources.clone(),
             packs: self.packs.clone(),
+            commits: self.commits.clone(),
         }
     }
     pub(super) async fn load_writable(&self, id: [u8; 16]) -> Result<Loaded> {
@@ -397,6 +400,7 @@ impl Volume {
             writer,
             resources: Arc::new(resources::Resources::default()),
             packs: Arc::default(),
+            commits: Arc::default(),
         });
         volume
             .create_inode(root, inode::DIRECTORY, metadata)
@@ -465,6 +469,7 @@ impl Volume {
             writer,
             resources: Arc::new(resources::Resources::default()),
             packs: Arc::default(),
+            commits: Arc::default(),
         });
         volume.load(volume.root).await?;
         volume.read_snapshot_catalog().await?;
@@ -626,6 +631,16 @@ impl Volume {
         update: &MetadataUpdate,
         actor: (u32, u32),
     ) -> Result<Loaded> {
+        if let Some(queue) = self.commit_queue() {
+            return queue
+                .submit(commit_queue::Mutation::Metadata {
+                    id,
+                    update: update.clone(),
+                    actor,
+                })
+                .await?
+                .loaded();
+        }
         // Capture the baseline in the first transaction's pinned root, and
         // retain it across retries so overlapping edits and ABA still conflict.
         let baseline = tokio::sync::OnceCell::new();

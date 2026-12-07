@@ -134,6 +134,16 @@ impl Drop for Waiter {
 }
 
 impl Writeback {
+    /// Metadata already queued for publication also drains ready close writes.
+    pub(crate) fn request_flush(&self) {
+        let mut state = self.state.lock().unwrap();
+        if !state.ready.is_empty() {
+            state.force = true;
+            drop(state);
+            self.changed.notify_waiters();
+        }
+    }
+
     pub fn new(resources: Arc<Resources>, inode_cache: Arc<InodeCache>) -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(State {

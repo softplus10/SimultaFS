@@ -393,13 +393,23 @@ impl Volume {
         body: inode::InodeBody,
         expected: Option<&str>,
     ) -> Result<Loaded> {
+        if let Some(queue) = self.commit_queue() {
+            return queue
+                .submit(super::commit_queue::Mutation::Publish {
+                    base: Box::new(l.clone()),
+                    body: Box::new(body),
+                    expected: expected.map(str::to_owned),
+                })
+                .await?
+                .loaded();
+        }
         self.transaction(|v| {
             let body = body.clone();
             async move { v.publish_file_expected_inner(l, body, expected).await }
         })
         .await
     }
-    async fn publish_file_expected_inner(
+    pub(super) async fn publish_file_expected_inner(
         &self,
         l: &Loaded,
         body: inode::InodeBody,
