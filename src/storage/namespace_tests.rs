@@ -29,8 +29,13 @@ struct Memory {
     reject_page: AtomicBool,
     value_gate: Mutex<Option<Arc<tokio::sync::Barrier>>>,
     reject_value: AtomicBool,
+    ambiguous_conflict: AtomicBool,
 }
 impl ObjectStore for Memory {
+    fn root_cas_conflicts_are_definitive(&self) -> bool {
+        !self.ambiguous_conflict.load(Ordering::SeqCst)
+    }
+
     fn get<'a>(
         &'a self,
         key: &'a str,
@@ -347,7 +352,7 @@ async fn root_and_page_encryption_bind_filesystem_key_and_physical_name() {
 }
 
 #[tokio::test]
-async fn preflight_rebases_disjoint_work_before_uploading_pages() {
+async fn a_stale_first_cas_rebases_disjoint_work_and_reuses_preparations() {
     let (m, n) = setup().await;
     let seed = n.begin().await.unwrap();
     for i in 0..160 {
@@ -383,13 +388,14 @@ async fn preflight_rebases_disjoint_work_before_uploading_pages() {
     };
     let before = pages();
     assert!(n.commit(&b).await.unwrap());
-    // Preflight skips the obsolete root: only the private leaf + current root page.
-    assert_eq!(pages() - before, 2);
+    // The stale attempt uploads a leaf/root pair; rebase reuses the private
+    // leaf and uploads just the new root page. Its revision is also reused.
+    assert_eq!(pages() - before, 3);
     assert_eq!(bytes(&n, &ka).await, Some(vec![1]));
     assert_eq!(bytes(&n, &kb).await, Some(vec![2]));
     assert_eq!(n.metrics().rebases, 1);
 
-    // Force both clients past preflight and preparation before either root PUT.
+    // Force both clients past preparation before either root PUT.
     // A real CAS loser must reuse its revision and unchanged private leaf.
     let a = n.begin().await.unwrap();
     let b = n.begin().await.unwrap();
@@ -420,7 +426,7 @@ async fn preflight_rebases_disjoint_work_before_uploading_pages() {
         2,
         "no revision reupload after CAS failure"
     );
-    assert_eq!(n.metrics().cas_conflicts, 1);
+    assert_eq!(n.metrics().cas_conflicts, 2);
     assert_eq!(bytes(&n, &ka).await, Some(vec![3]));
     assert_eq!(bytes(&n, &kb).await, Some(vec![4]));
 }
@@ -443,7 +449,7 @@ async fn immutable_cache_reuses_ciphertext_but_refreshes_root_and_honors_limits(
 }
 
 #[tokio::test]
-async fn obsolete_read_set_does_not_upload_any_preparations() {
+async fn a_stale_read_set_cannot_publish_its_preparations() {
     let (m, n) = setup().await;
     n.put("unit/parent", vec![0], None).await.unwrap();
     let stale = n.begin().await.unwrap();
@@ -458,8 +464,11 @@ async fn obsolete_read_set_does_not_upload_any_preparations() {
         .unwrap();
     let before = m.serial.load(Ordering::SeqCst);
     assert!(!n.commit(&stale).await.unwrap());
-    assert_eq!(m.serial.load(Ordering::SeqCst), before);
+    assert!(m.serial.load(Ordering::SeqCst) > before);
     assert!(bytes(&n, "unit/child").await.is_none());
+    assert_eq!(bytes(&n, "unit/parent").await, Some(vec![3]));
+    assert_eq!(n.metrics().cas_conflicts, 1);
+    assert_eq!(n.metrics().read_conflicts, 1);
 }
 
 #[tokio::test]
@@ -477,7 +486,9 @@ async fn long_preparation_does_not_spend_receipt_history_before_the_first_put() 
     *m.root_gate.lock().unwrap() = Some((Arc::new(tokio::sync::Barrier::new(2)), 2));
     let (a, b) = tokio::join!(n.commit(&long), n.commit(&winner));
     assert!(a.unwrap() && b.unwrap());
-    assert_eq!(n.metrics().cas_conflicts, 1);
+    // The old transaction always loses its first CAS. Its rebased retry can
+    // also race with the other publisher, depending on task scheduling.
+    assert!((1..=2).contains(&n.metrics().cas_conflicts));
     assert_eq!(bytes(&n, "unit/long").await, Some(vec![1]));
     assert_eq!(bytes(&n, "unit/winner").await, Some(vec![2]));
 }
@@ -503,6 +514,7 @@ async fn an_unresolved_put_still_fails_closed_after_its_receipt_window_expires()
         true,
     )
     .unwrap();
+    m.ambiguous_conflict.store(true, Ordering::SeqCst);
     *m.root_replacement.lock().unwrap() = Some(bytes);
     let error = n.commit(&t).await.unwrap_err();
     assert!(error.to_string().contains("exceeds retained history"));
@@ -922,4 +934,15 @@ async fn failed_revision_upload_never_publishes_a_dangling_root() {
         root_before
     );
     assert_eq!(bytes(&n, "unit/failure").await, None);
+}
+
+#[tokio::test]
+async fn uncontended_commit_uses_no_preflight_get() {
+    let (m, n) = setup().await;
+    let t = n.begin().await.unwrap();
+    t.put("unit/fast", vec![1], None).await.unwrap();
+    let before = m.gets.load(Ordering::SeqCst);
+    assert!(n.commit(&t).await.unwrap());
+    assert_eq!(m.gets.load(Ordering::SeqCst), before);
+    assert_eq!(bytes(&n, "unit/fast").await, Some(vec![1]));
 }

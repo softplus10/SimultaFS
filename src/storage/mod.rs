@@ -11,6 +11,13 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// Provider-neutral conditional object store used by `volume`.
 pub trait ObjectStore: Send + Sync {
+    /// True only if a namespace-root CAS conflict cannot hide an earlier applied
+    /// attempt (for example, the transport never automatically retries root PUTs).
+    /// Unknown backends retain the conservative commit-receipt history guard.
+    fn root_cas_conflicts_are_definitive(&self) -> bool {
+        false
+    }
+
     fn namespace_store(&self) -> Option<namespace::NamespaceStore> {
         None
     }
@@ -125,6 +132,10 @@ pub trait ObjectStore: Send + Sync {
 }
 
 impl ObjectStore for Connection {
+    fn root_cas_conflicts_are_definitive(&self) -> bool {
+        true
+    }
+
     fn list_directory<'a>(
         &'a self,
         prefix: &'a str,

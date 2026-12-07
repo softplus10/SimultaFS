@@ -484,11 +484,16 @@ impl Connection {
             .unwrap_or_else(TimeoutConfig::builder)
             .disable_operation_attempt_timeout()
             .build();
-        let result = request
-            .customize()
-            .config_override(aws_sdk_s3::config::Builder::new().timeout_config(put_timeouts))
-            .send()
-            .await;
+        let root_cas = !data
+            && expected.is_some()
+            && (key == "namespace/root" || key.ends_with("/namespace/root"));
+        let mut overrides = aws_sdk_s3::config::Builder::new().timeout_config(put_timeouts);
+        if root_cas {
+            // A 412 must describe this attempt, not an automatic replay after a
+            // lost success. Namespace receipts resolve unknown outcomes instead.
+            overrides = overrides.retry_config(RetryConfig::standard().with_max_attempts(1));
+        }
+        let result = request.customize().config_override(overrides).send().await;
         drop(permit);
         match result {
             Ok(r) => {
@@ -516,7 +521,7 @@ impl Connection {
                 // Exact-byte readback resolves ambiguous/retried failures (including a
                 // lost 200 whose retry returned 409/412), while skipping deterministic
                 // client/auth rejections such as 400/401/403/404.
-                if should_readback(status) {
+                if should_readback(status) && !(root_cas && conflict) {
                     match self.get_class(key, bytes.len(), data, None, None).await {
                         Ok((Some(current), _)) if current.bytes.as_slice() == bytes.as_ref() => {
                             log::info!(
@@ -628,6 +633,56 @@ mod tests {
         }
         server.await.unwrap();
         drop(data);
+    }
+
+    #[tokio::test]
+    async fn root_cas_does_not_retry_or_read_back_a_definitive_conflict() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let (headers, _) = read_http_request(&mut stream).await;
+            assert!(headers.starts_with("PUT /test/unit/namespace/root"));
+            stream.write_all(b"HTTP/1.1 412 Precondition Failed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+            drop(stream);
+            assert!(
+                tokio::time::timeout(Duration::from_millis(300), listener.accept())
+                    .await
+                    .is_err()
+            );
+        });
+        let conn = prod_connection(endpoint, Duration::from_secs(2));
+        assert!(matches!(
+            conn.put("unit/namespace/root", vec![1], Some("\"old\""))
+                .await
+                .unwrap(),
+            PutResult::Conflict
+        ));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn root_cas_disables_sdk_retries_and_reads_back_an_unknown_outcome() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            for (method, response) in [
+                ("PUT", b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".as_slice()),
+                ("GET", b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".as_slice()),
+            ] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let (headers, _) = read_http_request(&mut stream).await;
+                assert!(headers.starts_with(&format!("{method} /test/unit/namespace/root")));
+                stream.write_all(response).await.unwrap();
+            }
+        });
+        let conn = prod_connection(endpoint, Duration::from_secs(3));
+        assert!(
+            conn.put("unit/namespace/root", vec![1], Some("\"old\""))
+                .await
+                .is_err()
+        );
+        server.await.unwrap();
     }
 
     fn prod_connection(endpoint: String, timeout: Duration) -> Connection {

@@ -13,9 +13,8 @@ conditional S3 endpoint. The existing Drive volume is not converted by this chan
 2. Read metadata through the root's immutable radix map. Record every observed
    revision, including missing keys. Stage inode, directory-page, file-index,
    snapshot-catalog and link-count changes in memory. Data packs upload first.
-3. Fetch the latest root and validate the read set before uploading. Reject stale
-   work without preparatory writes; otherwise upload immutable encrypted metadata
-   revisions and copy the affected radix paths.
+3. Upload immutable encrypted metadata revisions and copy the affected radix
+   paths against the pinned root, without a preflight root GET.
    Immutable revisions and COW pages share a bounded upload queue and can upload
    concurrently because their references are allocated before publication. Every
    upload must succeed before the root PUT; an upload failure leaves the old root
@@ -99,13 +98,19 @@ negative results and errors are not cached. Old pinned transactions keep their
 revision identity, while new operations always fetch the current root. Offline
 GC/fsck and offline restore start with cold namespace caches. Online capture does not scan.
 
-Before uploading preparations, commit fetches the latest root and validates the
-complete read set (including negative reads and full-inventory roots). Known-stale
-operations retry without uploading anything. An unrelated winner can be rebased
-before the first upload. Races after preflight are still fenced by root CAS;
-read-set validation and prepared-subtree reuse remain necessary after a failed
-CAS. After repeated contention (two failures), rebasable losers wait a
-transaction-specific jitter interval based on preparation cost, bounded to
+The first commit attempt uses the transaction's pinned root and ETag without
+fetching a preflight root. Successful CAS is the validation of that exact root.
+A failed CAS fetches the latest root and validates the complete read set,
+including negative reads and full-inventory roots. Disjoint work rebases and
+reuses its immutable revisions and unchanged prepared subtrees; a changed read
+set rejects the operation. Stale work can therefore upload orphan preparations.
+S3 namespace-root CAS requests disable SDK retries: a 409/412 is a definitive
+non-application and needs no backend readback before namespace revalidation.
+Unknown responses still check commit receipts and fail closed if success cannot
+be established. Backends that cannot guarantee definitive conflicts retain the
+conservative receipt-window guard. An unresolved transport/server error is surfaced
+rather than silently retrying the root PUT; retries for other S3 objects are unchanged.
+After repeated contention (two failures), rebasable losers wait a transaction-specific jitter interval based on preparation cost, bounded to
 3–502 ms, then refresh and validate again. A changed read set returns immediately.
 Online operation retries wait before acquiring the next snapshot: waiting with
 an already pinned read set can starve an operation under continuous writers.

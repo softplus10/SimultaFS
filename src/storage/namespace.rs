@@ -712,19 +712,9 @@ impl NamespaceStore {
             }
             return Ok(true);
         }
-        // Reject already-obsolete preparations before uploading any revision.
-        // This is an optimistic preflight, not a lock: the final root CAS and
-        // post-conflict read validation remain the publication authority.
-        let mut snapshot = self.snapshot().await?;
-        if !self
-            .validate_reads(&snapshot, transaction, &reads, full_scan)
-            .await?
-        {
-            return Ok(false);
-        }
-        if snapshot.etag != transaction.snapshot.etag {
-            self.inner.metrics.rebases.fetch_add(1, Ordering::Relaxed);
-        }
+        // The first CAS validates the pinned root without a preparatory GET.
+        // Only a failed CAS needs a fresh root and read-set validation.
+        let mut snapshot = transaction.snapshot.clone();
         let preparation_started = std::time::Instant::now();
         let mut changes = Changes::new();
         let mut uploads = tokio::task::JoinSet::new();
@@ -772,11 +762,12 @@ impl NamespaceStore {
                     self.finish_deletes(&data_deletes).await?;
                     return Ok(true);
                 }
-                if snapshot
-                    .root
-                    .generation
-                    .saturating_sub(attempted_generation)
-                    > snapshot.root.recent.len() as u64
+                if !self.inner.base.root_cas_conflicts_are_definitive()
+                    && snapshot
+                        .root
+                        .generation
+                        .saturating_sub(attempted_generation)
+                        > snapshot.root.recent.len() as u64
                 {
                     return Err("namespace commit outcome exceeds retained history; do not replay automatically".into());
                 }
