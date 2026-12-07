@@ -700,17 +700,28 @@ impl FileSession {
             }
         }
         if let Some(queue) = volume.commit_queue() {
-            // Enqueue every prepared member before waiting for the shared CAS.
-            let mut pending = Vec::new();
+            // Upload every member's revisions concurrently and outside the shared
+            // lane; enqueue each as soon as it is ready, then await the shared CAS.
+            let mut uploads = tokio::task::JoinSet::new();
+            let mut members = std::collections::HashMap::new();
             for (&i, (base, body)) in indices.iter().zip(prepared) {
-                let receiver = queue
-                    .enqueue(super::commit_queue::Mutation::Publish {
-                        expected: Some(base.etag.clone()),
-                        base: Box::new(base),
-                        body: Box::new(body),
-                    })
-                    .await;
-                pending.push((i, receiver));
+                let volume = volume.clone();
+                let task = uploads.spawn(async move {
+                    let etag = base.etag.clone();
+                    volume.prepare_publish(&base, body, Some(&etag)).await
+                });
+                members.insert(task.id(), i);
+            }
+            let mut pending = Vec::new();
+            while let Some(joined) = uploads.join_next_with_id().await {
+                let (i, publish) = match joined {
+                    Ok((task, publish)) => (members[&task], publish),
+                    Err(error) => (members[&error.id()], Err(Error::from(error))),
+                };
+                match publish {
+                    Ok(publish) => pending.push((i, queue.enqueue(publish).await)),
+                    Err(error) => pending.push((i, Err(error))),
+                }
             }
             for (i, receiver) in pending {
                 let result = match receiver {

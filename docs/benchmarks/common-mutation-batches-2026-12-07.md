@@ -25,7 +25,9 @@ return to the existing per-file byte/attribute merge and ABA checks. Successful
 file replies include later changes to the same inode within the batch, preserving
 link counts and final attributes. No read-only freshness TTL was added.
 
-A known rejected immutable revision fails its owning commands without silently
+File publications upload their immutable revisions before joining the queue; a
+stalled revision PUT delays only its own file, never unrelated commands in the
+lane. A known rejected immutable revision fails its owning commands without silently
 retrying those commands. Other commands are replayed in a new transaction. Root
 or page errors with an unresolved outcome fail the batch closed; dirty file state
 remains retained by writeback. The namespace layer still resolves ambiguous root

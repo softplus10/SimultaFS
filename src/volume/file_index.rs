@@ -386,6 +386,31 @@ impl Volume {
         self.publish_file_expected(l, body, Some(&l.etag)).await
     }
 
+    /// Upload a file publication's immutable revisions (inode and index pages)
+    /// before it joins the shared commit lane, so a slow revision PUT delays only
+    /// its own file. The lane replays the references, repeats the expected-ETag
+    /// check, and publishes them with the root CAS.
+    pub(super) async fn prepare_publish(
+        &self,
+        l: &Loaded,
+        body: inode::InodeBody,
+        expected: Option<&str>,
+    ) -> Result<super::commit_queue::Mutation> {
+        let recorder = self
+            .store
+            .namespace_store()
+            .ok_or(Error::Invalid)?
+            .preupload();
+        let loaded = self
+            .view(recorder.clone())
+            .publish_file_expected_inner(l, body, expected)
+            .await?;
+        let writes = recorder.finish().await?;
+        Ok(super::commit_queue::Mutation::Publish(Box::new(
+            super::commit_queue::PreparedPublish { loaded, writes },
+        )))
+    }
+
     /// New clone inodes use create-only publication after their private pages upload.
     pub(super) async fn publish_file_expected(
         &self,
@@ -394,14 +419,8 @@ impl Volume {
         expected: Option<&str>,
     ) -> Result<Loaded> {
         if let Some(queue) = self.commit_queue() {
-            return queue
-                .submit(super::commit_queue::Mutation::Publish {
-                    base: Box::new(l.clone()),
-                    body: Box::new(body),
-                    expected: expected.map(str::to_owned),
-                })
-                .await?
-                .loaded();
+            let publish = self.prepare_publish(l, body, expected).await?;
+            return queue.submit(publish).await?.loaded();
         }
         self.transaction(|v| {
             let body = body.clone();

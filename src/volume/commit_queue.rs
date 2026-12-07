@@ -50,12 +50,13 @@ pub(crate) enum Mutation {
         update: MetadataUpdate,
         actor: (u32, u32),
     },
-    Publish {
-        base: Box<Loaded>,
-        body: Box<InodeBody>,
-        expected: Option<String>,
-    },
+    /// Built by `Volume::prepare_publish`; its revisions are already uploaded.
+    Publish(Box<PreparedPublish>),
     Barrier,
+}
+pub(crate) struct PreparedPublish {
+    pub(super) loaded: Loaded,
+    pub(super) writes: Vec<crate::storage::namespace::PreparedWrite>,
 }
 pub(crate) enum Reply {
     Loaded(Box<Loaded>),
@@ -147,7 +148,7 @@ impl CommitQueue {
         operation: Mutation,
     ) -> Result<oneshot::Receiver<Result<Reply>>> {
         let (sender, receiver) = oneshot::channel();
-        let metadata = !matches!(operation, Mutation::Publish { .. } | Mutation::Barrier);
+        let metadata = !matches!(operation, Mutation::Publish(_) | Mutation::Barrier);
         let flush_pending = metadata
             && self
                 .writeback
@@ -279,7 +280,7 @@ impl CommitQueue {
                     && state
                         .pending
                         .front()
-                        .is_some_and(|t| matches!(t.operation, Mutation::Publish { .. }))
+                        .is_some_and(|t| matches!(t.operation, Mutation::Publish(_)))
                 {
                     batch.push(state.pending.pop_front().unwrap());
                 }
@@ -296,7 +297,7 @@ impl CommitQueue {
                     continue;
                 }
                 let point = transaction.savepoint();
-                let result = apply(&view, ticket).await;
+                let result = apply(&view, &transaction, ticket).await;
                 if let Err(error) = &result {
                     let limit = matches!(error, Error::NoMemory)
                         || matches!(error,Error::Other(e) if e.downcast_ref::<crate::storage::namespace::TransactionLimit>().is_some());
@@ -360,7 +361,11 @@ impl CommitQueue {
         Err(Error::Conflict)
     }
 }
-async fn apply(view: &Volume, ticket: &mut Ticket) -> Result<Reply> {
+async fn apply(
+    view: &Volume,
+    transaction: &crate::storage::namespace::Transaction,
+    ticket: &mut Ticket,
+) -> Result<Reply> {
     use Mutation::*;
     Ok(match &ticket.operation {
         Create {
@@ -416,14 +421,13 @@ async fn apply(view: &Volume, ticket: &mut Ticket) -> Result<Reply> {
                     .await?,
             )
         }
-        Publish {
-            base,
-            body,
-            expected,
-        } => Reply::inode(
-            view.publish_file_expected_inner(base, (**body).clone(), expected.as_deref())
-                .await?,
-        ),
+        // Revisions were uploaded outside the lane; stage their references only.
+        Publish(prepared) => {
+            if !transaction.stage_prepared(&prepared.writes).await? {
+                return Err(Error::Conflict);
+            }
+            Reply::inode(prepared.loaded.clone())
+        }
         Barrier => Reply::Done,
     })
 }

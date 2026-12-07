@@ -88,6 +88,8 @@ struct Snapshot {
 struct Value {
     object: StoredObject,
     reference: Reference,
+    /// The immutable revision was uploaded before staging; commit only links it.
+    uploaded: bool,
 }
 #[derive(Clone, Default)]
 struct Staging {
@@ -836,8 +838,12 @@ impl NamespaceStore {
                     .map(|(k, v)| {
                         (
                             k.clone(),
-                            v.as_ref()
-                                .map(|v| (v.reference.clone(), v.object.bytes.clone())),
+                            v.as_ref().map(|v| {
+                                (
+                                    v.reference.clone(),
+                                    (!v.uploaded).then(|| v.object.bytes.clone()),
+                                )
+                            }),
                         )
                     })
                     .collect::<BTreeMap<_, _>>(),
@@ -867,7 +873,11 @@ impl NamespaceStore {
         let mut uploads = tokio::task::JoinSet::new();
         for (key, value) in writes {
             match value {
-                Some((reference, bytes)) => {
+                Some((reference, None)) => {
+                    // Uploaded before the transaction staged it; link only.
+                    changes.insert(key, Some(reference));
+                }
+                Some((reference, Some(bytes))) => {
                     let name = self.value_key(&key, &reference);
                     let owner = self.clone();
                     let etag = reference.etag();
@@ -1200,6 +1210,17 @@ impl Transaction {
         bytes: Vec<u8>,
         expected: Option<&str>,
     ) -> Result<PutResult> {
+        self.stage_value(key, bytes, expected, None).await
+    }
+    /// Stage a revision whose immutable object is uploaded now (`None`) or was
+    /// already uploaded under `uploaded`. Conflict checks are identical.
+    async fn stage_value(
+        &self,
+        key: &str,
+        bytes: Vec<u8>,
+        expected: Option<&str>,
+        uploaded: Option<&Reference>,
+    ) -> Result<PutResult> {
         let key = self.owner.relative(key)?.to_owned();
         let original = self.original(&key).await?;
         let mut s = self.stage.lock().unwrap();
@@ -1227,9 +1248,13 @@ impl Transaction {
                 "namespace staged-write limit exceeded",
             )));
         }
-        let reference = Reference {
-            id: crypto::random_uuid()?,
-            len: bytes.len() as u32,
+        let reference = match uploaded {
+            Some(reference) if reference.len as usize == bytes.len() => reference.clone(),
+            Some(_) => return Err("prepared namespace revision length mismatch".into()),
+            None => Reference {
+                id: crypto::random_uuid()?,
+                len: bytes.len() as u32,
+            },
         };
         let etag = reference.etag();
         s.bytes = s.bytes - old + bytes.len();
@@ -1241,6 +1266,7 @@ impl Transaction {
                     etag: etag.clone(),
                 },
                 reference,
+                uploaded: uploaded.is_some(),
             }),
         );
         Ok(PutResult::Applied(etag))
@@ -1576,6 +1602,268 @@ impl Transaction {
         }
         page.objects.sort_by(|a, b| a.key.cmp(&b.key));
         Ok(page)
+    }
+}
+
+/// A namespace write recorded outside any transaction. A put has already
+/// uploaded its immutable revision; replay stages only the reference and repeats
+/// the transaction's own conflict and resource checks.
+#[derive(Clone)]
+pub(crate) enum PreparedWrite {
+    Put {
+        key: String,
+        reference: Reference,
+        bytes: Vec<u8>,
+        expected: Option<String>,
+    },
+    Delete {
+        key: String,
+        expected: Option<String>,
+    },
+}
+#[derive(Default)]
+struct PreuploadState {
+    writes: Vec<PreparedWrite>,
+    staged: BTreeMap<String, Option<StoredObject>>,
+}
+/// Records a publication's namespace writes while uploading their immutable
+/// revisions immediately. Nothing becomes visible until a transaction replays
+/// the writes and its root CAS succeeds; an abandoned upload is an unreferenced
+/// revision, as after any failed CAS, and offline GC reclaims it.
+pub(crate) struct Preupload {
+    owner: NamespaceStore,
+    state: Mutex<PreuploadState>,
+    uploads: tokio::sync::Mutex<PageUploads>,
+}
+impl NamespaceStore {
+    pub(crate) fn preupload(&self) -> Arc<Preupload> {
+        Arc::new(Preupload {
+            owner: self.clone(),
+            state: Mutex::default(),
+            uploads: tokio::sync::Mutex::new(PageUploads::new()),
+        })
+    }
+}
+impl Preupload {
+    /// Wait for every revision upload; only then may the writes be staged.
+    pub(crate) async fn finish(&self) -> Result<Vec<PreparedWrite>> {
+        let mut uploads = self.uploads.lock().await;
+        while let Some(result) = uploads.join_next().await {
+            result??;
+        }
+        Ok(std::mem::take(&mut self.state.lock().unwrap().writes))
+    }
+    fn record(&self, write: PreparedWrite, staged: Option<(String, Option<StoredObject>)>) {
+        let mut state = self.state.lock().unwrap();
+        state.writes.push(write);
+        if let Some((key, value)) = staged {
+            state.staged.insert(key, value);
+        }
+    }
+}
+impl Transaction {
+    /// Stage writes prepared by [`Preupload`]. False means an expected ETag no
+    /// longer matches; the staging made by this call is then incomplete and the
+    /// caller must restore its savepoint. Deletions of retired objects stay best
+    /// effort, as in an ordinary publication.
+    pub(crate) async fn stage_prepared(&self, writes: &[PreparedWrite]) -> Result<bool> {
+        for write in writes {
+            match write {
+                PreparedWrite::Put {
+                    key,
+                    reference,
+                    bytes,
+                    expected,
+                } => {
+                    if let PutResult::Conflict = self
+                        .stage_value(key, bytes.clone(), expected.as_deref(), Some(reference))
+                        .await?
+                    {
+                        return Ok(false);
+                    }
+                }
+                PreparedWrite::Delete { key, expected } => {
+                    if let Err(error) = self.stage_delete(key, expected.as_deref()).await {
+                        log::warn!("retired object deletion failed for {key}: {error}");
+                    }
+                }
+            }
+        }
+        Ok(true)
+    }
+}
+impl ObjectStore for Preupload {
+    fn namespace_store(&self) -> Option<NamespaceStore> {
+        Some(self.owner.clone())
+    }
+    fn is_transaction_view(&self) -> bool {
+        true
+    }
+    fn get<'a>(
+        &'a self,
+        key: &'a str,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Option<StoredObject>>> {
+        Box::pin(async move {
+            if !self.owner.direct(key) {
+                let relative = self.owner.relative(key)?;
+                if let Some(value) = self.state.lock().unwrap().staged.get(relative) {
+                    return match value {
+                        Some(v) if v.bytes.len() <= limit => Ok(Some(v.clone())),
+                        Some(_) => Err("S3 object exceeds read limit".into()),
+                        None => Ok(None),
+                    };
+                }
+            }
+            self.owner.get(key, limit).await
+        })
+    }
+    fn get_data<'a>(
+        &'a self,
+        key: &'a str,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Option<StoredObject>>> {
+        self.owner.inner.base.get_data(key, limit)
+    }
+    fn get_data_range<'a>(
+        &'a self,
+        key: &'a str,
+        offset: u64,
+        len: usize,
+    ) -> BoxFuture<'a, Result<Option<StoredObject>>> {
+        self.owner.inner.base.get_data_range(key, offset, len)
+    }
+    fn put<'a>(
+        &'a self,
+        key: &'a str,
+        bytes: Vec<u8>,
+        expected: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<PutResult>> {
+        Box::pin(async move {
+            if self.owner.direct(key) {
+                return Err("direct metadata publication inside namespace transaction".into());
+            }
+            let relative = self.owner.relative(key)?.to_owned();
+            if bytes.len()
+                > crate::format::inode::MAX_INODE_SIZE.max(crate::format::header::MAX_SIZE)
+            {
+                return Err(
+                    Box::new(TransactionLimit("namespace staged-write limit exceeded"))
+                        as ConnectionError,
+                );
+            }
+            let reference = Reference {
+                id: crypto::random_uuid()?,
+                len: bytes.len() as u32,
+            };
+            let etag = reference.etag();
+            let name = self.owner.value_key(&relative, &reference);
+            let owner = self.owner.clone();
+            let logical_key = key.to_owned();
+            let upload = bytes.clone();
+            let cached_etag = etag.clone();
+            let mut uploads = self.uploads.lock().await;
+            uploads.spawn(async move {
+                let uploaded = owner
+                    .inner
+                    .base
+                    .put_immutable(&name, upload.clone())
+                    .await
+                    .map_err(|source| {
+                        Box::new(RevisionUploadFailure {
+                            key: logical_key.clone(),
+                            source,
+                        }) as ConnectionError
+                    })?;
+                match uploaded {
+                    PutResult::Applied(_) => {
+                        owner
+                            .inner
+                            .values
+                            .lock()
+                            .unwrap()
+                            .insert(&name, &upload, &cached_etag);
+                        Ok(())
+                    }
+                    PutResult::Conflict => Err(Box::new(RevisionUploadFailure {
+                        key: logical_key,
+                        source: "immutable namespace value collision".into(),
+                    }) as ConnectionError),
+                }
+            });
+            if uploads.len() >= 4 {
+                uploads.join_next().await.unwrap()??;
+            }
+            drop(uploads);
+            self.record(
+                PreparedWrite::Put {
+                    key: key.to_owned(),
+                    reference,
+                    bytes: bytes.clone(),
+                    expected: expected.map(str::to_owned),
+                },
+                Some((
+                    relative,
+                    Some(StoredObject {
+                        bytes,
+                        etag: etag.clone(),
+                    }),
+                )),
+            );
+            Ok(PutResult::Applied(etag))
+        })
+    }
+    fn put_data<'a>(
+        &'a self,
+        key: &'a str,
+        bytes: Vec<u8>,
+        expected: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<PutResult>> {
+        self.owner.inner.base.put_data(key, bytes, expected)
+    }
+    fn head_etag<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<String>> {
+        Box::pin(async move {
+            if !self.owner.direct(key) {
+                let relative = self.owner.relative(key)?;
+                if let Some(value) = self.state.lock().unwrap().staged.get(relative) {
+                    return value
+                        .as_ref()
+                        .map(|v| v.etag.clone())
+                        .ok_or_else(|| "namespace object missing".into());
+                }
+            }
+            self.owner.head_etag(key).await
+        })
+    }
+    fn delete<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move { self.record_delete(key, None) })
+    }
+    fn delete_checked<'a>(&'a self, key: &'a str, etag: &'a str) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move { self.record_delete(key, Some(etag)) })
+    }
+    fn list_page<'a>(
+        &'a self,
+        _prefix: &'a str,
+        _token: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<ObjectPage>> {
+        Box::pin(async { Err("listing unavailable while preparing a publication".into()) })
+    }
+}
+impl Preupload {
+    fn record_delete(&self, key: &str, expected: Option<&str>) -> Result<()> {
+        let staged = if self.owner.direct(key) {
+            None
+        } else {
+            Some((self.owner.relative(key)?.to_owned(), None))
+        };
+        self.record(
+            PreparedWrite::Delete {
+                key: key.to_owned(),
+                expected: expected.map(str::to_owned),
+            },
+            staged,
+        );
+        Ok(())
     }
 }
 

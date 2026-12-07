@@ -178,14 +178,11 @@ async fn file_publication_joins_create_and_keeps_later_link_metadata() {
     let namespace = v.store.namespace_store().unwrap();
     let before = namespace.metrics().commits;
     let q = v.enable_commit_queue().unwrap();
-    let data = q
-        .enqueue(Operation::Publish {
-            base: Box::new(file.base.clone()),
-            body: Box::new(body),
-            expected: Some(file.base.etag.clone()),
-        })
+    let publish = v
+        .prepare_publish(&file.base, body, Some(&file.base.etag))
         .await
         .unwrap();
+    let data = q.enqueue(publish).await.unwrap();
     let new = q.enqueue(create(v.root, "next", FILE)).await.unwrap();
     let link = q
         .enqueue(Operation::Link {
@@ -205,6 +202,142 @@ async fn file_publication_joins_create_and_keeps_later_link_metadata() {
     let mut fresh = v.file(v.load(id).await.unwrap(), &server.cache).unwrap();
     assert_eq!(fresh.read(0, 7).await.unwrap(), b"batched");
     assert!(!file.is_dirty());
+    finish(&q, worker).await;
+}
+
+/// CI regression (check-async-close): a file revision PUT stalled at S3 must
+/// not hold the shared lane. It uploads before enqueue, so another file's create
+/// commits meanwhile, and the stalled publication still lands once released.
+#[tokio::test]
+async fn blocked_file_revision_upload_does_not_hold_other_commits() {
+    let server = Server::new();
+    let v = formatted(&server).await;
+    let loaded = v.create(v.root, "slow", FILE).await.unwrap();
+    let id = loaded.body.id;
+    let mut file = v.file(loaded, &server.cache).unwrap();
+    file.write(0, b"slow data").await.unwrap();
+    let body = file.prepare_commit().await.unwrap().unwrap();
+    let q = v.enable_commit_queue().unwrap();
+    let worker = tokio::spawn(q.clone().run());
+    *server.state.inode.lock().unwrap() = v.inode_name(&id).unwrap();
+    *server.state.block_inode.lock().unwrap() = true;
+    let before = server.state.inode_started.load(Ordering::SeqCst);
+    let publish = {
+        let v = v.clone();
+        let base = file.base.clone();
+        tokio::spawn(async move { v.publish_file_expected(&base, body, Some(&base.etag)).await })
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while server.state.inode_started.load(Ordering::SeqCst) == before {
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("revision upload never started");
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        v.create(v.root, "other", FILE),
+    )
+    .await
+    .expect("create waited for an unrelated blocked revision upload")
+    .unwrap();
+    assert!(!publish.is_finished());
+    // Nothing of the stalled publication is visible before its root CAS.
+    assert_eq!(v.load(id).await.unwrap().etag, file.base.etag);
+    server.release();
+    let committed = tokio::time::timeout(std::time::Duration::from_secs(5), publish)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    file.accept_commit(committed);
+    let mut fresh = v.file(v.load(id).await.unwrap(), &server.cache).unwrap();
+    assert_eq!(fresh.read(0, 9).await.unwrap(), b"slow data");
+    assert_eq!(v.list(v.root).await.unwrap().len(), 2);
+    finish(&q, worker).await;
+}
+
+/// Indexed (large) files prepare their file index pages with the inode: every
+/// revision object is uploaded before enqueue, the lane uploads only namespace
+/// pages and the root, and retired index pages are unlinked only by that CAS.
+#[tokio::test]
+async fn indexed_publication_uploads_index_pages_before_the_lane() {
+    let server = Server::new();
+    let (v, id) = super::scaling::large(&server).await;
+    let mut base = v.load(id).await.unwrap();
+    v.hydrate_file(&mut base).await.unwrap();
+    let old_pages = v.index_page_names(&base).unwrap();
+    assert!(!old_pages.is_empty());
+    let mut file = v.file(base.clone(), &server.cache).unwrap();
+    file.write(128 * 2500, b"middle").await.unwrap();
+    let body = file.prepare_commit().await.unwrap().unwrap();
+    let publish = v
+        .prepare_publish(&base, body, Some(&base.etag))
+        .await
+        .unwrap();
+    let Operation::Publish(prepared) = &publish else {
+        unreachable!()
+    };
+    let puts = prepared
+        .writes
+        .iter()
+        .filter(|w| matches!(w, crate::storage::namespace::PreparedWrite::Put { .. }))
+        .count();
+    let deletes = prepared.writes.len() - puts;
+    assert!(puts > 1, "index pages were not prepared with the inode");
+    assert!(deletes > 0, "retired index pages were not recorded");
+    // Prepared but unpublished: the committed inode and its pages are unchanged.
+    assert_eq!(v.load(id).await.unwrap().etag, base.etag);
+    let revisions = |server: &Server| {
+        server
+            .state
+            .objects
+            .lock()
+            .unwrap()
+            .keys()
+            .filter(|k| k.contains("/namespace/objects/"))
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let before = revisions(&server);
+    let q = v.enable_commit_queue().unwrap();
+    let worker = tokio::spawn(q.clone().run());
+    let committed = q.submit(publish).await.unwrap().loaded().unwrap();
+    assert_eq!(revisions(&server), before, "the lane uploaded a revision");
+    let new_pages = v.index_page_names(&committed).unwrap();
+    assert!(new_pages.iter().any(|p| !old_pages.contains(p)));
+    file.accept_commit(committed);
+    let mut fresh = v.file(v.load(id).await.unwrap(), &server.cache).unwrap();
+    assert_eq!(fresh.read(128 * 2500, 6).await.unwrap(), b"middle");
+    finish(&q, worker).await;
+}
+
+/// A prepared publication whose base changed before staging conflicts and
+/// publishes nothing; its uploaded revision stays unreferenced.
+#[tokio::test]
+async fn prepared_publication_rechecks_expected_etag_in_the_lane() {
+    let server = Server::new();
+    let v = formatted(&server).await;
+    let loaded = v.create(v.root, "file", FILE).await.unwrap();
+    let id = loaded.body.id;
+    let mut file = v.file(loaded, &server.cache).unwrap();
+    file.write(0, b"stale").await.unwrap();
+    let body = file.prepare_commit().await.unwrap().unwrap();
+    let publish = v
+        .prepare_publish(&file.base, body, Some(&file.base.etag))
+        .await
+        .unwrap();
+    // Another writer advances the inode after the revision was uploaded.
+    let mut other = v.file(v.load(id).await.unwrap(), &server.cache).unwrap();
+    other.write(0, b"winner").await.unwrap();
+    other.commit().await.unwrap();
+    let current = v.load(id).await.unwrap().etag;
+    let q = v.enable_commit_queue().unwrap();
+    let worker = tokio::spawn(q.clone().run());
+    assert!(matches!(q.submit(publish).await, Err(Error::Conflict)));
+    assert_eq!(v.load(id).await.unwrap().etag, current);
+    let mut fresh = v.file(v.load(id).await.unwrap(), &server.cache).unwrap();
+    assert_eq!(fresh.read(0, 6).await.unwrap(), b"winner");
     finish(&q, worker).await;
 }
 

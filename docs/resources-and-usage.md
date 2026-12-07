@@ -83,7 +83,11 @@ also drain already queued close writes, allowing pending data to join the next
 namespace commit. Independent mounts still validate by CAS. The queue admits at
 most 256 pending commands (callers wait for space rather than failing), and preserves the existing namespace staging bounds;
 combined batches split at resource limits. Per-operation savepoints temporarily
-copy bounded staged ciphertext outside managed file-memory accounting.
+copy bounded staged ciphertext outside managed file-memory accounting. File
+publications upload their immutable inode/index revisions before entering the
+queue, so a slow revision PUT delays only its own file; the queue stages the
+references, rechecks the expected inode revision, and publishes with the root CAS.
+A publication rejected there leaves an unreferenced revision for offline GC.
 
 Busy and large files use independent preparation workers before publication.
 Coalescing eligibility is capped at three quiet windows; occupied workers and
