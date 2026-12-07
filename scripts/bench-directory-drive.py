@@ -303,18 +303,21 @@ def main():
             time.sleep(.5)
         raise RuntimeError('root flush timeout')
 
-    success = False
-    try:
-        for _ in range(200):
+    def wait_gateway():
+        deadline = time.monotonic()+120
+        while time.monotonic()<deadline:
+            if gateway.poll() is not None:
+                raise RuntimeError('Gateway exited; inspect private logs')
             try:
                 with socket.create_connection(('127.0.0.1', gateway_port), timeout=.2):
-                    break
+                    return
             except OSError:
-                if gateway.poll() is not None:
-                    raise RuntimeError('Gateway exited; inspect private logs')
                 time.sleep(.05)
-        else:
-            raise RuntimeError('Gateway timed out')
+        raise RuntimeError('Gateway startup timed out')
+
+    success = False
+    try:
+        wait_gateway()
         with phase('format'):
             subprocess.run([binary, 'format', *common], env=client, check=True)
         with phase('mount_initial'):
@@ -372,11 +375,7 @@ def main():
                 '--force-path-style','--poll-interval=0','--dir-cache-time=1m',
                 '--dump=headers','--use-json-log','--log-file',str(raw_log),'-vv','--stats=0'],
                 env=env,stdout=console,stderr=console)
-            for _ in range(200):
-                try:
-                    with socket.create_connection(('127.0.0.1',gateway_port),timeout=.2):break
-                except OSError:time.sleep(.05)
-            else:raise RuntimeError('independent verifier startup failed')
+            wait_gateway()
             with phase('mount_without_gateway_cache'):
                 start()
             with phase('verify_drive_data_without_cache'):

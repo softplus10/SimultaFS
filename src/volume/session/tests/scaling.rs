@@ -557,7 +557,7 @@ async fn standalone_attribute_update_uses_one_write_transaction() {
         .await
         .unwrap();
     assert_eq!(updated.body.metadata.mode, 0o640);
-    assert_eq!(server.state.root_gets.load(Ordering::SeqCst) - before, 3);
+    assert_eq!(server.state.root_gets.load(Ordering::SeqCst) - before, 2);
     assert_eq!(
         v.load(file.body.id).await.unwrap().body.metadata.mode,
         0o640

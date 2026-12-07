@@ -16,6 +16,10 @@ conditional S3 endpoint. The existing Drive volume is not converted by this chan
 3. Fetch the latest root and validate the read set before uploading. Reject stale
    work without preparatory writes; otherwise upload immutable encrypted metadata
    revisions and copy the affected radix paths.
+   Immutable revisions and COW pages share a bounded upload queue and can upload
+   concurrently because their references are allocated before publication. Every
+   upload must succeed before the root PUT; an upload failure leaves the old root
+   authoritative.
 4. Publish the entire operation with one `If-Match` PUT of the encrypted root.
    This CAS is the operation's linearization point. Preparatory uploads are never
    namespace commits. No inode or root-directory lease is acquired.

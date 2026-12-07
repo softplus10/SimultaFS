@@ -626,13 +626,20 @@ impl Volume {
         update: &MetadataUpdate,
         actor: (u32, u32),
     ) -> Result<Loaded> {
-        let baseline = self.load(id).await?;
-        let desired = update.apply(&baseline.body.metadata, actor)?;
+        // Capture the baseline in the first transaction's pinned root, and
+        // retain it across retries so overlapping edits and ABA still conflict.
+        let baseline = tokio::sync::OnceCell::new();
         self.transaction(|v| {
             let baseline = &baseline;
-            let desired = &desired;
             async move {
-                v.update_metadata_inner(id, update, actor, baseline, desired)
+                let (loaded, desired) = baseline
+                    .get_or_try_init(|| async {
+                        let loaded = v.load(id).await?;
+                        let desired = update.apply(&loaded.body.metadata, actor)?;
+                        Ok::<_, Error>((loaded, desired))
+                    })
+                    .await?;
+                v.update_metadata_inner(id, update, actor, loaded, desired)
                     .await
             }
         })

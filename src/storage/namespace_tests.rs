@@ -27,6 +27,8 @@ struct Memory {
     root_gate: Mutex<Option<(Arc<tokio::sync::Barrier>, usize)>>,
     page_gate: Mutex<Option<(Arc<tokio::sync::Barrier>, usize)>>,
     reject_page: AtomicBool,
+    value_gate: Mutex<Option<Arc<tokio::sync::Barrier>>>,
+    reject_value: AtomicBool,
 }
 impl ObjectStore for Memory {
     fn get<'a>(
@@ -51,6 +53,15 @@ impl ObjectStore for Memory {
     ) -> BoxFuture<'a, Result<PutResult>> {
         Box::pin(async move {
             let root = key.ends_with("namespace/root");
+            if key.contains("/namespace/objects/") {
+                if self.reject_value.swap(false, Ordering::SeqCst) {
+                    return Err("injected revision failure".into());
+                }
+                let gate = self.value_gate.lock().unwrap().take();
+                if let Some(gate) = gate {
+                    gate.wait().await;
+                }
+            }
             if key.contains("/namespace/pages/") {
                 if self.reject_page.swap(false, Ordering::SeqCst) {
                     return Err("injected page failure".into());
@@ -848,6 +859,63 @@ async fn failed_page_upload_never_publishes_a_dangling_root() {
         .bytes
         .clone();
     m.reject_page.store(true, Ordering::SeqCst);
+    assert!(n.commit(&transaction).await.is_err());
+    assert_eq!(
+        m.objects.lock().unwrap()["unit/namespace/root"].bytes,
+        root_before
+    );
+    assert_eq!(bytes(&n, "unit/failure").await, None);
+}
+
+#[tokio::test]
+async fn revision_and_page_uploads_overlap_before_root_publication() {
+    let (m, n) = setup().await;
+    let transaction = n.begin().await.unwrap();
+    transaction
+        .put("unit/small", vec![7; 1024], None)
+        .await
+        .unwrap();
+    let root_before = m.objects.lock().unwrap()["unit/namespace/root"]
+        .bytes
+        .clone();
+    let gate = Arc::new(tokio::sync::Barrier::new(3));
+    *m.value_gate.lock().unwrap() = Some(gate.clone());
+    *m.page_gate.lock().unwrap() = Some((gate.clone(), 1));
+    let owner = n.clone();
+    let commit = tokio::spawn(async move { owner.commit(&transaction).await });
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if m.value_gate.lock().unwrap().is_none()
+                && m.page_gate.lock().unwrap().as_ref().unwrap().1 == 0
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("revision and page must upload concurrently");
+    assert_eq!(
+        m.objects.lock().unwrap()["unit/namespace/root"].bytes,
+        root_before
+    );
+    gate.wait().await;
+    assert!(commit.await.unwrap().unwrap());
+    assert_eq!(bytes(&n, "unit/small").await, Some(vec![7; 1024]));
+}
+
+#[tokio::test]
+async fn failed_revision_upload_never_publishes_a_dangling_root() {
+    let (m, n) = setup().await;
+    let transaction = n.begin().await.unwrap();
+    transaction
+        .put("unit/failure", vec![1], None)
+        .await
+        .unwrap();
+    let root_before = m.objects.lock().unwrap()["unit/namespace/root"]
+        .bytes
+        .clone();
+    m.reject_value.store(true, Ordering::SeqCst);
     assert!(n.commit(&transaction).await.is_err());
     assert_eq!(
         m.objects.lock().unwrap()["unit/namespace/root"].bytes,

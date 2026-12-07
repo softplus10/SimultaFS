@@ -760,9 +760,8 @@ impl NamespaceStore {
                 }
             }
         }
-        while let Some(result) = uploads.join_next().await {
-            result??;
-        }
+        // Revisions and COW pages have preallocated immutable references, so
+        // their uploads can overlap. Drain their shared queue before root CAS.
         let mut prepared = Prepared::new();
         let mut attempted_generation = snapshot.root.generation;
         for attempt in 0..ATTEMPTS {
@@ -802,17 +801,16 @@ impl NamespaceStore {
                 }
                 self.inner.metrics.rebases.fetch_add(1, Ordering::Relaxed);
             }
-            let mut page_uploads = PageUploads::new();
             let tree = self
                 .apply(
                     snapshot.root.tree.clone(),
                     Vec::new(),
                     changes.clone(),
                     &mut prepared,
-                    &mut page_uploads,
+                    &mut uploads,
                 )
                 .await?;
-            while let Some(result) = page_uploads.join_next().await {
+            while let Some(result) = uploads.join_next().await {
                 result??;
             }
             let mut recent = vec![transaction.id];
