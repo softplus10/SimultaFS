@@ -10,6 +10,8 @@ Different mounts have independent budgets; these options are not a volume quota.
 | `--spool-mib` | 4096 | Resident anonymous spool ranges across all files |
 | `--s3-requests` | 64 | Total concurrent S3 operations across the shared client |
 | `--max-cached-inodes` | 65536 | FUSE inode registry and tracked writeback sessions |
+| `--writeback-delay-ms` | 2000 | Automatic close/dirty-attribute quiet window; fsync bypasses waiting |
+| `--writeback-batch-files` | 32 | Maximum small-file candidates per writeback job (1–64) |
 | `--capacity-gib` | 1048576 (1 PiB) | Virtual display capacity only; never gates writes |
 
 `--parallelism` still bounds each file pipeline. The shared S3 request budget
@@ -58,6 +60,16 @@ when `/tmp` is tmpfs. Disk-spool failure aborts before namespace deletion, thoug
 preceding GC phases may have reclaimed other orphans. Copy-based
 subtree restores remain subject to transaction staging limits. Use an OS/container limit
 when a hard process-wide memory ceiling is required.
+
+Ordinary copies automatically coalesce background closes and dirty-file attributes.
+Eligible inline small files (up to 64 KiB, simple history, no pending pack work)
+can publish final data/attributes with one shared root CAS. Busy and large files
+use independent workers. Coalescing eligibility is capped at three quiet windows;
+occupied workers and network I/O can take longer. Explicit fsync/fdatasync,
+mount-wide barriers, shutdown and resource pressure bypass waiting. Close remains
+asynchronous. Create, rename, unlink and clean-file attribute changes retain their
+synchronous publication. No read-only metadata TTL was introduced. Use
+`--writeback-delay-ms 0 --writeback-batch-files 1` for immediate individual jobs.
 
 Spool ranges are charged in 4 KiB units, merging overlaps. Logical sparse size is
 not charged as resident bytes. Reserve space before accepting new data; exhaustion

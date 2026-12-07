@@ -42,6 +42,12 @@ pub(super) struct Args {
     s3_requests: usize,
     #[arg(long, default_value_t = 65_536)]
     max_cached_inodes: usize,
+    /// Coalesce background closes/attributes; fsync bypasses this delay.
+    #[arg(long, default_value_t = 2000, value_parser = clap::value_parser!(u64).range(0..=5000))]
+    writeback_delay_ms: u64,
+    /// Maximum small-file publications in one namespace commit.
+    #[arg(long, default_value_t = 32, value_parser = clap::value_parser!(u32).range(1..=64))]
+    writeback_batch_files: u32,
 }
 
 pub(super) fn run(args: Args) -> Result<(), ConnectionError> {
@@ -59,6 +65,8 @@ pub(super) fn run(args: Args) -> Result<(), ConnectionError> {
         spool_mib,
         s3_requests,
         max_cached_inodes,
+        writeback_delay_ms,
+        writeback_batch_files,
     } = args;
     let writer = args.writer_policy();
     writer.validate_sizes()?;
@@ -107,6 +115,10 @@ pub(super) fn run(args: Args) -> Result<(), ConnectionError> {
         Duration::from_secs(inode_poll_seconds),
         shutdown.clone(),
     );
+    filesystem.writeback_status().set_batch_policy(
+        Duration::from_millis(writeback_delay_ms),
+        writeback_batch_files as usize,
+    )?;
     if let Some(bytes) = capacity_bytes {
         filesystem.set_capacity_bytes(bytes);
     }

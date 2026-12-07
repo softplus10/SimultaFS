@@ -31,6 +31,23 @@ type PageCache = VecDeque<(([u8; 16], u32, Vec<u8>), Page)>;
 type Prepared = BTreeMap<([u8; 16], u32, Vec<u8>, [u8; 32]), Option<Reference>>;
 type Changes = BTreeMap<String, Option<Reference>>;
 type PageUploads = tokio::task::JoinSet<Result<()>>;
+/// Identifies a failed immutable revision before any root publication. Batched
+/// independent files may fail this member without retrying it or losing others.
+#[derive(Debug)]
+pub(crate) struct RevisionUploadFailure {
+    pub key: String,
+    source: ConnectionError,
+}
+impl std::fmt::Display for RevisionUploadFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.source.fmt(f)
+    }
+}
+impl std::error::Error for RevisionUploadFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.source.as_ref())
+    }
+}
 #[derive(Default)]
 struct Counters {
     commits: AtomicU64,
@@ -724,8 +741,20 @@ impl NamespaceStore {
                     let name = self.value_key(&key, &reference);
                     let owner = self.clone();
                     let etag = reference.etag();
+                    let logical_key = format!("{}{}", owner.inner.prefix, key);
                     uploads.spawn(async move {
-                        match owner.inner.base.put_immutable(&name, bytes.clone()).await? {
+                        let uploaded = owner
+                            .inner
+                            .base
+                            .put_immutable(&name, bytes.clone())
+                            .await
+                            .map_err(|source| {
+                            Box::new(RevisionUploadFailure {
+                                key: logical_key.clone(),
+                                source,
+                            }) as ConnectionError
+                        })?;
+                        match uploaded {
                             PutResult::Applied(_) => {
                                 owner
                                     .inner
@@ -735,9 +764,11 @@ impl NamespaceStore {
                                     .insert(&name, &bytes, &etag);
                                 Ok::<(), ConnectionError>(())
                             }
-                            PutResult::Conflict => {
-                                Err("immutable namespace value collision".into())
-                            }
+                            PutResult::Conflict => Err(Box::new(RevisionUploadFailure {
+                                key: logical_key,
+                                source: "immutable namespace value collision".into(),
+                            })
+                                as ConnectionError),
                         }
                     });
                     changes.insert(key, Some(reference));

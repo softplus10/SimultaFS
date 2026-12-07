@@ -293,6 +293,27 @@ def main():
         assert (m/'copied-small').read_bytes() == payload
         assert (m/'copied-small').stat().st_mode & 0o777 == 0o640
         assert int((m/'copied-small').stat().st_mtime) == 1700000000
+        cp_source = work/'cp-source'
+        cp_source.mkdir()
+        cp_files = []
+        for i in range(8):
+            local = cp_source/f'cp-{i:02}'
+            local.write_bytes(bytes([i])*4096)
+            local.chmod(0o640)
+            os.utime(local, (1700000000+i, 1700000000+i))
+            cp_files.append(local)
+        with phase('prepare_cp_batch'):
+            (m/'cp-batch').mkdir()
+        with phase('cp_batch_8_files_fsync'):
+            subprocess.run(['cp', '--preserve=mode,timestamps', '--', *map(str, cp_files), str(m/'cp-batch')], check=True)
+            for local in cp_files:
+                with (m/'cp-batch'/local.name).open('r+b') as file:
+                    os.fsync(file.fileno())
+        for i, local in enumerate(cp_files):
+            target = m/'cp-batch'/local.name
+            assert target.read_bytes() == bytes([i])*4096
+            assert target.stat().st_mode & 0o777 == 0o640
+            assert int(target.stat().st_mtime) == 1700000000+i
         with phase('prepare_listing', setup=True):
             (m/'listing').mkdir()
             for i in range(4):
