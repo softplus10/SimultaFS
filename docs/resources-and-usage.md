@@ -43,7 +43,12 @@ The [atomic namespace](atomic-namespace.md) adds a per-volume cache of at most
 128 immutable radix pages (64 KiB encoded each), plus bounded decoded-page overhead,
 and a ciphertext revision LRU of at most 128 entries / 8 MiB / 256 KiB per entry.
 These immutable caches avoid network reads only after an authenticated root has
-selected the revision. Root reads still contact S3; no TTL hides concurrent commits.
+selected the revision. Read operations still acquire a fresh root from S3; no TTL hides concurrent commits.
+The common write coordinator may prepare against one remembered authenticated root
+and validate it by CAS. Stale precondition errors require a full-root guard and
+fresh replay before returning; metadata-update conflict baselines still start fresh.
+Successful root reads/CAS responses refresh the remembered snapshot. Its bounded
+root/receipt metadata is outside managed file-working-memory accounting.
 Offline integrity scans start with separate cold namespace caches.
 Each ordinary metadata transaction bounds staging to 32 MiB / 1,024 keys,
 ordinary online read sets to 4,096 keys, and COW memoization to 4,096 entries.
@@ -169,3 +174,8 @@ inventory budget, so GC can also prune more than 1,024 unreachable inode/index k
 in one root CAS. Ordinary writers and metadata-producing restore transactions keep
 the existing staging limits. Root ETag validation remains mandatory for the entire
 prune; prepared COW memoization stays bounded independently.
+
+Optional request attribution uses `SIMULTAFS_TRACE_REQUESTS=1`. It logs static
+operation names/call sites and timings without paths or credentials. The
+[measured root GET causes](benchmarks/root-get-causes-2026-12-07.md) explain the
+remaining callback validation costs and write-begin/read-view optimizations.

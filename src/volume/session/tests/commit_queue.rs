@@ -258,3 +258,76 @@ async fn frozen_snapshot_cannot_enqueue_a_write_into_the_live_volume() {
     assert!(v.lookup(v.root, "escape").await.unwrap().is_none());
     finish(&q, worker).await;
 }
+
+#[tokio::test]
+async fn warm_mutation_skips_root_get_but_stale_precondition_errors_retry_fresh() {
+    let server = Server::new();
+    let a = formatted(&server).await;
+    let left = a
+        .create(a.root, "left", inode::DIRECTORY)
+        .await
+        .unwrap()
+        .body
+        .id;
+    let right = a
+        .create(a.root, "right", inode::DIRECTORY)
+        .await
+        .unwrap()
+        .body
+        .id;
+    a.create(left, "gone", FILE).await.unwrap();
+    let b = Volume::open(
+        Connection::test_client(&server.endpoint),
+        "unit/".into(),
+        b"common queue",
+        None,
+        WriterPolicy::default(),
+    )
+    .await
+    .unwrap();
+    b.unlink(left, "gone").await.unwrap();
+    // A's known root still says EEXIST; a fresh guard must reject that error.
+    let q = a.enable_commit_queue().unwrap();
+    let recreate = q.enqueue(create(left, "gone", FILE)).unwrap();
+    // The healthy parent is disjoint: its read set alone cannot catch the stale error.
+    let healthy = q.enqueue(create(right, "healthy", FILE)).unwrap();
+    let worker = tokio::spawn(q.clone().run());
+    CommitQueue::receive(recreate).await.unwrap();
+    CommitQueue::receive(healthy).await.unwrap();
+    assert!(a.lookup(left, "gone").await.unwrap().is_some());
+    assert!(a.lookup(right, "healthy").await.unwrap().is_some());
+    // After the above fresh observations, an uncontended write needs no GET.
+    let before = server.state.root_gets.load(Ordering::SeqCst);
+    a.create(a.root, "without_read", FILE).await.unwrap();
+    assert_eq!(server.state.root_gets.load(Ordering::SeqCst) - before, 0);
+    finish(&q, worker).await;
+}
+
+#[tokio::test]
+async fn cached_missing_error_cannot_hide_a_remote_create() {
+    let server = Server::new();
+    let a = formatted(&server).await;
+    let b = Volume::open(
+        Connection::test_client(&server.endpoint),
+        "unit/".into(),
+        b"common queue",
+        None,
+        WriterPolicy::default(),
+    )
+    .await
+    .unwrap();
+    b.create(b.root, "remote", FILE).await.unwrap();
+    let q = a.enable_commit_queue().unwrap();
+    let worker = tokio::spawn(q.clone().run());
+    // Cached ENOENT must not be returned: the remote create preceded this call.
+    a.unlink(a.root, "remote").await.unwrap();
+    assert!(b.lookup(b.root, "remote").await.unwrap().is_none());
+    let before = server.state.root_gets.load(Ordering::SeqCst);
+    assert!(matches!(
+        a.create(a.root, "bad/name", FILE).await,
+        Err(Error::Other(_)) | Err(Error::Invalid)
+    ));
+    // Even an invalid-operation error from the cached path is freshness guarded.
+    assert!(server.state.root_gets.load(Ordering::SeqCst) > before);
+    finish(&q, worker).await;
+}

@@ -27,6 +27,7 @@ import time
 import urllib.parse
 import urllib.request
 import uuid
+import request_trace
 
 spec = importlib.util.spec_from_file_location('namespace_drive_bench', Path(__file__).with_name('bench-namespace-contention.py'))
 helpers = importlib.util.module_from_spec(spec)
@@ -67,6 +68,7 @@ def main():
     parser.add_argument('--data-parent', help='Optional temporary data parent, e.g. /dev/shm to isolate disk fsync costs.')
     parser.add_argument('--latency-ms', type=float, default=0,
                         help='Optional added round-trip delay per HTTP attempt; zero is native MinIO.')
+    parser.add_argument('--copy-only', action='store_true', help='Stop after the verified eight-file cp workload.')
     args = parser.parse_args()
     if not 1 <= args.rounds <= 20 or not 0 <= args.latency_ms <= 100:
         parser.error('rounds must be 1..20 and added latency 0..100 ms')
@@ -314,6 +316,9 @@ def main():
             assert target.read_bytes() == bytes([i])*4096
             assert target.stat().st_mode & 0o777 == 0o640
             assert int(target.stat().st_mtime) == 1700000000+i
+        if args.copy_only:
+            verified = True
+            return 0
         with phase('prepare_listing', setup=True):
             (m/'listing').mkdir()
             for i in range(4):
@@ -391,14 +396,17 @@ def main():
         password.unlink(missing_ok=True)
         # Finalize by request-start windows after clients have drained. A fast
         # client can receive its response just before the proxy records it.
+        traces = request_trace.read(work.glob('mount-*.log'))
         for row in phases:
             begin,end=row.pop('_start'),row.pop('_end')
+            if traces:
+                row['request_trace'] = request_trace.summarize(traces, begin, end)
             row['s3']=summarize([e for e in events if begin<=e['start']<end])
         version = subprocess.check_output([minio, '--version'], text=True).splitlines()[0]
         report = dict(label=args.label, measured_at=datetime.datetime.now(datetime.timezone.utc).isoformat(),
             backend='isolated local MinIO', filesystem=filesystem, minio_version=version, minio_sha256=sha256(minio),
             binary_sha256=sha256(binary), added_round_trip_ms=args.latency_ms,
-            settings=dict(clients=[1,2,4,8],rounds=args.rounds,parallelism=2,s3_requests=8,proxy_connection='close'),
+            settings=dict(clients=[1,2,4,8],rounds=args.rounds,parallelism=2,s3_requests=8,proxy_connection='close',copy_only=args.copy_only),
             verified=verified and not cleanup_errors, cleanup_errors=cleanup_errors, phases=phases)
         (work/'report.json').write_text(json.dumps(report,indent=2)+'\n')
         if not cleanup_errors:

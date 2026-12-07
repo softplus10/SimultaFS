@@ -90,6 +90,7 @@ struct Ticket {
     sender: oneshot::Sender<Result<Reply>>,
     baseline: Option<(Loaded, Metadata)>,
     failure: Option<Error>,
+    flush_pending: bool,
 }
 #[derive(Default)]
 struct State {
@@ -136,6 +137,13 @@ impl CommitQueue {
     pub(crate) fn enqueue(&self, operation: Mutation) -> Result<oneshot::Receiver<Result<Reply>>> {
         let (sender, receiver) = oneshot::channel();
         let metadata = !matches!(operation, Mutation::Publish { .. } | Mutation::Barrier);
+        let flush_pending = metadata
+            && self
+                .writeback
+                .lock()
+                .unwrap()
+                .upgrade()
+                .is_some_and(|w| w.request_flush());
         {
             let mut state = self.state.lock().unwrap();
             if state.closing {
@@ -149,10 +157,8 @@ impl CommitQueue {
                 sender,
                 baseline: None,
                 failure: None,
+                flush_pending,
             });
-        }
-        if metadata && let Some(w) = self.writeback.lock().unwrap().upgrade() {
-            w.request_flush();
         }
         self.changed.notify_one();
         Ok(receiver)
@@ -219,7 +225,30 @@ impl CommitQueue {
     async fn commit(&self, volume: &Volume, batch: &mut Vec<Ticket>) -> Result<Vec<Result<Reply>>> {
         let namespace = volume.store.namespace_store().ok_or(Error::Invalid)?;
         for attempt in 0..NAMESPACE_ATTEMPTS {
-            let transaction = namespace.begin().await?;
+            if attempt == 0 && batch.iter().any(|ticket| ticket.flush_pending) {
+                // A fresh root GET used to provide this preparation interval.
+                // Wait only for ready close writes, with a bounded deadline;
+                // metadata arriving later stays in the next invocation batch.
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(100);
+                loop {
+                    let notified = self.changed.notified();
+                    if !self.state.lock().unwrap().pending.is_empty() {
+                        break;
+                    }
+                    if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                        break;
+                    }
+                }
+            }
+            let optimistic = attempt == 0
+                && !batch
+                    .iter()
+                    .any(|t| matches!(t.operation, Mutation::Metadata { .. }));
+            let transaction = if optimistic {
+                namespace.begin_optimistic().await?
+            } else {
+                namespace.begin().await?
+            };
             // Only already-prepared publications may join a root captured before
             // their arrival. Metadata baselines must be inside their invocation.
             if attempt == 0 {
@@ -269,7 +298,9 @@ impl CommitQueue {
                     }
                 }
             }
-            if !transaction.has_changes() {
+            // Cached-root errors may predate the call (EEXIST/ENOENT, permissions,
+            // etc.). Validate the complete root before returning any such error.
+            if !transaction.has_changes() || (optimistic && results.iter().any(Result::is_err)) {
                 transaction.require_unchanged_root();
             }
             match namespace.commit(&transaction).await {

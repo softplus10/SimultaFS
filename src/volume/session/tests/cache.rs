@@ -239,3 +239,57 @@ async fn polling_advances_latest_cache_without_changing_open_snapshot() {
     registry.unpin(id);
     assert!(registry.latest(id).is_none());
 }
+
+#[tokio::test]
+async fn changed_open_and_clean_session_validation_each_use_one_fresh_root() {
+    use crate::volume::inode_cache::InodeCache;
+    let server = Server::new();
+    let (volume, mut writer) = server.file_with_single_record_packs(128 * 1024).await;
+    writer.write(0, b"old").await.unwrap();
+    writer.commit().await.unwrap();
+    let loaded = volume.load(writer.base.body.id).await.unwrap();
+    let registry = InodeCache::new(volume.clone());
+    registry.pin(&loaded);
+    let mut reader = volume.file(loaded, &server.cache).unwrap();
+    writer.write(0, b"new").await.unwrap();
+    writer.commit().await.unwrap();
+    let before = server.state.root_gets.load(Ordering::SeqCst);
+    let fresh = registry.open(writer.base.body.id).await.unwrap();
+    assert_eq!(server.state.root_gets.load(Ordering::SeqCst) - before, 1);
+    assert_eq!(fresh.etag, writer.base.etag);
+    let before = server.state.root_gets.load(Ordering::SeqCst);
+    reader.validate_open().await.unwrap();
+    assert_eq!(server.state.root_gets.load(Ordering::SeqCst) - before, 1);
+    assert_eq!(reader.read(0, 3).await.unwrap(), b"new");
+}
+
+#[tokio::test]
+async fn polling_many_open_inodes_pins_one_root_and_keeps_old_readers() {
+    use crate::volume::inode_cache::InodeCache;
+    let server = Server::new();
+    let (volume, mut writer) = server.file_with_single_record_packs(128 * 1024).await;
+    let registry = InodeCache::new(volume.clone());
+    registry.pin(&writer.base);
+    for i in 20..28 {
+        let loaded = volume
+            .create_inode([i; 16], FILE, Default::default())
+            .await
+            .unwrap();
+        registry.pin(&loaded);
+    }
+    let old = registry.latest(writer.base.body.id).unwrap();
+    writer.write(0, b"fresh").await.unwrap();
+    writer.commit().await.unwrap();
+    let before = server.state.root_gets.load(Ordering::SeqCst);
+    registry.poll_once().await;
+    assert_eq!(server.state.root_gets.load(Ordering::SeqCst) - before, 1);
+    assert_eq!(
+        registry.latest(writer.base.body.id).unwrap().etag,
+        writer.base.etag
+    );
+    assert_ne!(old.etag, writer.base.etag);
+    let empty = InodeCache::new(volume);
+    let before = server.state.root_gets.load(Ordering::SeqCst);
+    empty.poll_once().await;
+    assert_eq!(server.state.root_gets.load(Ordering::SeqCst), before);
+}

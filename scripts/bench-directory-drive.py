@@ -30,6 +30,7 @@ import threading
 import time
 import urllib.parse
 import uuid
+import request_trace
 
 
 def drive_events(path):
@@ -430,6 +431,7 @@ def main():
         console.close()
         mount_log.close()
         drive = drive_events(raw_log)
+        traces = request_trace.read([work/'mount.log'])
         report = dict(label=args.label, entries=args.entries, verified=success, added_round_trip_ms=args.latency_ms, small_bytes=args.small_bytes,
                       binary_sha256=binary_sha256,
                       drive_latency_scope='HTTP request to response headers; summed overlapping requests are not wall time',
@@ -443,6 +445,8 @@ def main():
             report['phases'].append(dict(name=window['name'], wall_seconds=round(window['wall_seconds'], 6),
                 s3=aggregate(selected(events)),
                 drive=aggregate([r for r in selected(drive) if r['category'] != 'other'])))
+            if traces:
+                report['phases'][-1]['request_trace'] = request_trace.summarize(traces, window['start'], window['end'])
         (work/'report.json').write_text(json.dumps(report, indent=2)+'\n')
         if success:
             subprocess.run([args.rclone, 'purge', args.drive_remote+args.bucket+'/'+prefix,

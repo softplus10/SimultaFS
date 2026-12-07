@@ -32,11 +32,12 @@ impl FileSession {
     /// adopt a newer server version; pending writes/errors must remain visible
     /// to all local handles until their commit barrier resolves them.
     pub async fn validate_open(&mut self) -> Result<()> {
-        if !self.edits.changed
-            && self.uploads.is_idle()
-            && self.volume.inode_etag(self.base.body.id).await? != self.base.etag
-        {
-            self.refresh(false).await?;
+        if !self.edits.changed && self.uploads.is_idle() {
+            let view = self.volume.fresh_read_view().await?;
+            if view.inode_etag(self.base.body.id).await? != self.base.etag {
+                let latest = view.load(self.base.body.id).await?;
+                self.refresh_from(false, Some(latest)).await?;
+            }
         }
         Ok(())
     }
@@ -472,10 +473,17 @@ impl FileSession {
     /// Retire cached bytes as a unit, preserving only explicit local changes.
     /// Drain uploads first so replacing the session cannot hide a latched error.
     async fn refresh(&mut self, missing_chunk: bool) -> Result<()> {
+        self.refresh_from(missing_chunk, None).await
+    }
+
+    async fn refresh_from(&mut self, missing_chunk: bool, mut first: Option<Loaded>) -> Result<()> {
         self.uploads.drain(&self.volume).await;
         let mut unavailable = None;
         for _ in 0..CAS_ATTEMPTS {
-            let latest = self.volume.load(self.base.body.id).await?;
+            let latest = match first.take() {
+                Some(latest) => latest,
+                None => self.volume.load(self.base.body.id).await?,
+            };
             if (missing_chunk && latest.etag == self.base.etag)
                 || unavailable.as_ref() == Some(&latest.etag)
             {

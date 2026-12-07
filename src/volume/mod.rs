@@ -187,6 +187,18 @@ fn pieces(body: &InodeBody) -> Vec<Piece> {
 }
 
 impl Volume {
+    pub(super) async fn fresh_read_view(&self) -> Result<Arc<Self>> {
+        let store = if self.store.is_transaction_view() {
+            self.store.clone()
+        } else {
+            self.store
+                .namespace_store()
+                .ok_or(Error::Invalid)?
+                .read_view()
+                .await?
+        };
+        Ok(Arc::new(self.view(store)))
+    }
     /// Every operation observes one root and publishes its entire write set with one CAS.
     pub(super) async fn transaction<T, F, Fut>(&self, operation: F) -> Result<T>
     where

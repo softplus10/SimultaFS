@@ -71,6 +71,7 @@ struct Inner {
     metrics: Counters,
     pages: Mutex<PageCache>,
     values: Mutex<MetadataCache>,
+    known_root: Mutex<Option<Snapshot>>,
 }
 #[derive(Clone)]
 pub struct NamespaceStore {
@@ -167,6 +168,7 @@ impl NamespaceStore {
                 metrics: Counters::default(),
                 pages: Mutex::default(),
                 values: Mutex::default(),
+                known_root: Mutex::default(),
             }),
         }
     }
@@ -183,7 +185,7 @@ impl NamespaceStore {
     #[cfg(test)]
     pub(crate) async fn physical_name(&self, key: &str) -> Result<String> {
         let relative = self.relative(key)?;
-        let root = self.snapshot().await?;
+        let root = self.snapshot("maintenance").await?;
         let reference = self
             .lookup(&root.root, relative)
             .await?
@@ -262,7 +264,8 @@ impl NamespaceStore {
             PutResult::Conflict => Err("namespace already initialized".into()),
         }
     }
-    async fn snapshot(&self) -> Result<Snapshot> {
+    async fn snapshot(&self, site: &'static str) -> Result<Snapshot> {
+        let _trace = crate::request_trace::root_read(site);
         let name = self.root_key();
         let object = self
             .inner
@@ -271,21 +274,53 @@ impl NamespaceStore {
             .await?
             .ok_or("namespace root missing")?;
         let plain = wire::open(&self.inner.key, &self.inner.fs, &name, &object.bytes, true)?;
-        Ok(Snapshot {
+        let snapshot = Snapshot {
             root: Root::decode(&plain)?,
             etag: object.etag,
-        })
+        };
+        self.remember_root(snapshot.clone());
+        Ok(snapshot)
     }
     /// The tree published by the latest root; readers pin it with `frozen`.
     pub async fn committed_tree(&self) -> Result<Option<Reference>> {
-        Ok(self.snapshot().await?.root.tree)
+        Ok(self.snapshot("maintenance").await?.root.tree)
     }
     pub async fn begin(&self) -> Result<Arc<Transaction>> {
         Ok(Arc::new(Transaction {
             owner: self.clone(),
-            snapshot: self.snapshot().await?,
+            snapshot: self.snapshot("begin").await?,
             id: crypto::random_uuid()?,
             stage: Mutex::default(),
+        }))
+    }
+    fn remember_root(&self, snapshot: Snapshot) {
+        let mut known = self.inner.known_root.lock().unwrap();
+        if known
+            .as_ref()
+            .is_none_or(|old| old.root.generation <= snapshot.root.generation)
+        {
+            *known = Some(snapshot);
+        }
+    }
+    /// Only for writes whose success is validated by CAS. Failed preconditions
+    /// must guard the entire root, then retry fresh if that guard changes.
+    pub(crate) async fn begin_optimistic(&self) -> Result<Arc<Transaction>> {
+        let known = self.inner.known_root.lock().unwrap().clone();
+        match known {
+            Some(snapshot) => Ok(Arc::new(Transaction {
+                owner: self.clone(),
+                snapshot,
+                id: crypto::random_uuid()?,
+                stage: Mutex::default(),
+            })),
+            None => self.begin().await,
+        }
+    }
+    /// Fresh immutable read view; no per-inode read-set bound and no write escape.
+    pub(crate) async fn read_view(&self) -> Result<Arc<dyn ObjectStore>> {
+        Ok(Arc::new(Frozen {
+            owner: self.clone(),
+            snapshot: self.snapshot("read_view").await?,
         }))
     }
     async fn page(&self, r: &Reference, path: &[u8]) -> Result<Page> {
@@ -764,7 +799,12 @@ impl NamespaceStore {
             // Offline read-only scans also need a stable root through completion.
             if full_scan {
                 return self
-                    .validate_reads(&self.snapshot().await?, transaction, &reads, true)
+                    .validate_reads(
+                        &self.snapshot("maintenance").await?,
+                        transaction,
+                        &reads,
+                        true,
+                    )
                     .await;
             }
             return Ok(true);
@@ -827,7 +867,7 @@ impl NamespaceStore {
         let mut attempted_generation = snapshot.root.generation;
         for attempt in 0..ATTEMPTS {
             if attempt > 0 {
-                snapshot = self.snapshot().await?;
+                snapshot = self.snapshot("maintenance").await?;
                 if snapshot.root.recent.contains(&transaction.id) {
                     self.inner.metrics.commits.fetch_add(1, Ordering::Relaxed);
                     self.finish_deletes(&data_deletes).await?;
@@ -853,7 +893,7 @@ impl NamespaceStore {
                 // so it cannot force a CAS against a root made stale meanwhile.
                 if attempt > 1 {
                     transaction.backoff(preparation_started.elapsed()).await;
-                    snapshot = self.snapshot().await?;
+                    snapshot = self.snapshot("maintenance").await?;
                     if !self
                         .validate_reads(&snapshot, transaction, &reads, full_scan)
                         .await?
@@ -910,7 +950,8 @@ impl NamespaceStore {
                 .put(&self.root_key(), bytes, Some(&snapshot.etag))
                 .await
             {
-                Ok(PutResult::Applied(_)) => {
+                Ok(PutResult::Applied(etag)) => {
+                    self.remember_root(Snapshot { root, etag });
                     self.inner.metrics.commits.fetch_add(1, Ordering::Relaxed);
                     self.finish_deletes(&data_deletes).await?;
                     return Ok(true);
@@ -923,7 +964,7 @@ impl NamespaceStore {
                 }
                 Err(error) => {
                     if self
-                        .snapshot()
+                        .snapshot("maintenance")
                         .await
                         .is_ok_and(|s| s.root.recent.contains(&transaction.id))
                     {
@@ -975,7 +1016,7 @@ impl NamespaceStore {
         if mark_limit == 0 {
             return Err("namespace sweep mark budget must be positive".into());
         }
-        let snapshot = self.snapshot().await?;
+        let snapshot = self.snapshot("maintenance").await?;
         if expected.is_some_and(|etag| etag != snapshot.etag) {
             return Err("namespace changed before offline sweep".into());
         }
@@ -1219,7 +1260,7 @@ impl ObjectStore for NamespaceStore {
                 return self.inner.base.get(key, limit).await;
             }
             let key = self.relative(key)?;
-            let snapshot = self.snapshot().await?;
+            let snapshot = self.snapshot("get").await?;
             match self.lookup(&snapshot.root, key).await? {
                 Some(r) => self.object(key, &r, limit).await,
                 None => Ok(None),
@@ -1262,7 +1303,7 @@ impl ObjectStore for NamespaceStore {
             if self.direct(key) {
                 return self.inner.base.head_etag(key).await;
             }
-            let snapshot = self.snapshot().await?;
+            let snapshot = self.snapshot("head_etag").await?;
             self.lookup(&snapshot.root, self.relative(key)?)
                 .await?
                 .map(|r| r.etag())
@@ -1307,7 +1348,7 @@ impl ObjectStore for NamespaceStore {
             if token.is_some() {
                 return Err("unexpected namespace listing token".into());
             }
-            self.inventory(&self.snapshot().await?, prefix, MAX_INVENTORY)
+            self.inventory(&self.snapshot("maintenance").await?, prefix, MAX_INVENTORY)
                 .await
         })
     }
@@ -1321,7 +1362,8 @@ impl ObjectStore for NamespaceStore {
             if token.is_some() {
                 return Err("unexpected namespace listing token".into());
             }
-            self.inventory(&self.snapshot().await?, prefix, limit).await
+            self.inventory(&self.snapshot("maintenance").await?, prefix, limit)
+                .await
         })
     }
 }

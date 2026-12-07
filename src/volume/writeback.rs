@@ -135,12 +135,15 @@ impl Drop for Waiter {
 
 impl Writeback {
     /// Metadata already queued for publication also drains ready close writes.
-    pub(crate) fn request_flush(&self) {
+    pub(crate) fn request_flush(&self) -> bool {
         let mut state = self.state.lock().unwrap();
         if !state.ready.is_empty() {
             state.force = true;
             drop(state);
             self.changed.notify_waiters();
+            true
+        } else {
+            false
         }
     }
 

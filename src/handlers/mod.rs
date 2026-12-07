@@ -11,20 +11,24 @@ pub use state::S3Filesystem;
 use std::{ffi::OsStr, time::SystemTime};
 impl Filesystem for S3Filesystem {
     fn statfs(&self, _req: &Request, _ino: INodeNo, reply: ReplyStatfs) {
+        let _trace = simultafs::request_trace::operation("statfs");
         // Virtual display capacity only; no usage requests or remote quota.
         let blocks = self.capacity_bytes / 4096;
         reply.statfs(blocks, blocks, blocks, 0, u64::MAX, 4096, 255, 4096);
     }
     fn destroy(&mut self) {
+        let _trace = simultafs::request_trace::operation("destroy");
         self.shutdown();
     }
     fn syncfs(&self, _req: &Request, _ino: INodeNo, reply: ReplyEmpty) {
+        let _trace = simultafs::request_trace::operation("syncfs");
         match self.runtime.block_on(self.writeback.sync_all()) {
             Ok(()) => reply.ok(),
             Err(error) => reply.error(state::errno(error)),
         }
     }
     fn init(&mut self, _req: &Request, config: &mut KernelConfig) -> std::io::Result<()> {
+        let _trace = simultafs::request_trace::operation("init");
         let _ = config.set_max_write(1024 * 1024);
         // Combine directory enumeration and attribute lookup when the kernel
         // requests it. Plain name-only enumeration remains available.
@@ -41,12 +45,15 @@ impl Filesystem for S3Filesystem {
         Ok(())
     }
     fn forget(&self, _req: &Request, ino: INodeNo, nlookup: u64) {
+        let _trace = simultafs::request_trace::operation("forget");
         self.forget_node(ino, nlookup);
     }
     fn lookup(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
+        let _trace = simultafs::request_trace::operation("lookup");
         self.handle_lookup(_req, parent, name, reply)
     }
     fn getattr(&self, _req: &Request, ino: INodeNo, _fh: Option<FileHandle>, reply: ReplyAttr) {
+        let _trace = simultafs::request_trace::operation("getattr");
         self.handle_getattr(_req, ino, _fh, reply)
     }
     fn create(
@@ -61,6 +68,7 @@ impl Filesystem for S3Filesystem {
         _owner: Owner,
         reply: ReplyCreate,
     ) {
+        let _trace = simultafs::request_trace::operation("create");
         self.handle_create(
             _req,
             parent,
@@ -83,6 +91,7 @@ impl Filesystem for S3Filesystem {
         _owner: Owner,
         reply: ReplyEntry,
     ) {
+        let _trace = simultafs::request_trace::operation("mkdir");
         self.handle_mkdir(_req, parent, name, _mode, _umask, _owner, reply)
     }
     fn open(
@@ -93,6 +102,7 @@ impl Filesystem for S3Filesystem {
         _kill_suid_gid: bool,
         reply: ReplyOpen,
     ) {
+        let _trace = simultafs::request_trace::operation("open");
         self.handle_open(_req, ino, _flags, _kill_suid_gid, reply)
     }
     fn read(
@@ -106,6 +116,7 @@ impl Filesystem for S3Filesystem {
         _lock_owner: Option<LockOwner>,
         reply: ReplyData,
     ) {
+        let _trace = simultafs::request_trace::operation("read");
         self.handle_read(_req, _ino, fh, offset, size, _flags, _lock_owner, reply)
     }
     fn write(
@@ -120,6 +131,7 @@ impl Filesystem for S3Filesystem {
         _lock_owner: Option<LockOwner>,
         reply: ReplyWrite,
     ) {
+        let _trace = simultafs::request_trace::operation("write");
         self.handle_write(
             _req,
             _ino,
@@ -140,6 +152,7 @@ impl Filesystem for S3Filesystem {
         _owner: LockOwner,
         reply: ReplyEmpty,
     ) {
+        let _trace = simultafs::request_trace::operation("flush");
         self.handle_flush(_req, _ino, fh, _owner, reply)
     }
     fn fsync(
@@ -150,6 +163,7 @@ impl Filesystem for S3Filesystem {
         _datasync: bool,
         reply: ReplyEmpty,
     ) {
+        let _trace = simultafs::request_trace::operation("fsync");
         self.handle_fsync(_req, _ino, fh, _datasync, reply)
     }
     fn release(
@@ -162,6 +176,7 @@ impl Filesystem for S3Filesystem {
         _flush: bool,
         reply: ReplyEmpty,
     ) {
+        let _trace = simultafs::request_trace::operation("release");
         self.handle_release(_req, _ino, fh, _flags, _owner, _flush, reply)
     }
     fn setattr(
@@ -183,6 +198,7 @@ impl Filesystem for S3Filesystem {
         _kill_suid_gid: bool,
         reply: ReplyAttr,
     ) {
+        let _trace = simultafs::request_trace::operation("setattr");
         self.handle_setattr(
             _req,
             ino,
@@ -203,9 +219,11 @@ impl Filesystem for S3Filesystem {
         )
     }
     fn unlink(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
+        let _trace = simultafs::request_trace::operation("unlink");
         self.handle_unlink(_req, parent, name, reply)
     }
     fn rmdir(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
+        let _trace = simultafs::request_trace::operation("rmdir");
         self.handle_rmdir(parent, name, reply)
     }
     fn rename(
@@ -219,6 +237,7 @@ impl Filesystem for S3Filesystem {
         _owner: Option<Owner>,
         reply: ReplyEmpty,
     ) {
+        let _trace = simultafs::request_trace::operation("rename");
         self.handle_rename(parent, name, newparent, newname, flags, reply)
     }
     fn link(
@@ -229,6 +248,7 @@ impl Filesystem for S3Filesystem {
         newname: &OsStr,
         reply: ReplyEntry,
     ) {
+        let _trace = simultafs::request_trace::operation("link");
         self.handle_link(ino, newparent, newname, reply)
     }
     fn symlink(
@@ -240,12 +260,15 @@ impl Filesystem for S3Filesystem {
         owner: Owner,
         reply: ReplyEntry,
     ) {
+        let _trace = simultafs::request_trace::operation("symlink");
         self.handle_symlink(parent, name, target, owner, reply)
     }
     fn readlink(&self, _req: &Request, ino: INodeNo, reply: ReplyData) {
+        let _trace = simultafs::request_trace::operation("readlink");
         self.handle_readlink(ino, reply)
     }
     fn opendir(&self, _req: &Request, ino: INodeNo, _flags: OpenFlags, reply: ReplyOpen) {
+        let _trace = simultafs::request_trace::operation("opendir");
         self.handle_opendir(_req, ino, _flags, reply)
     }
     fn readdir(
@@ -256,6 +279,7 @@ impl Filesystem for S3Filesystem {
         offset: u64,
         reply: ReplyDirectory,
     ) {
+        let _trace = simultafs::request_trace::operation("readdir");
         self.handle_readdir(_req, _ino, fh, offset, reply)
     }
     fn readdirplus(
@@ -266,6 +290,7 @@ impl Filesystem for S3Filesystem {
         offset: u64,
         reply: ReplyDirectoryPlus,
     ) {
+        let _trace = simultafs::request_trace::operation("readdirplus");
         self.handle_readdirplus(req, ino, fh, offset, reply)
     }
     fn releasedir(
@@ -276,6 +301,7 @@ impl Filesystem for S3Filesystem {
         _flags: OpenFlags,
         reply: ReplyEmpty,
     ) {
+        let _trace = simultafs::request_trace::operation("releasedir");
         self.handle_releasedir(_req, _ino, fh, _flags, reply)
     }
     fn fsyncdir(
@@ -286,6 +312,7 @@ impl Filesystem for S3Filesystem {
         _datasync: bool,
         reply: ReplyEmpty,
     ) {
+        let _trace = simultafs::request_trace::operation("fsyncdir");
         self.handle_fsyncdir(_req, _ino, _fh, _datasync, reply)
     }
 }
