@@ -81,7 +81,7 @@ commit coordinator. It applies up to 32 ready commands in one transaction;
 namespace replies still wait for successful root publication. Metadata arrivals
 also drain already queued close writes, allowing pending data to join the next
 namespace commit. Independent mounts still validate by CAS. The queue admits at
-most 256 pending commands, and preserves the existing namespace staging bounds;
+most 256 pending commands (callers wait for space rather than failing), and preserves the existing namespace staging bounds;
 combined batches split at resource limits. Per-operation savepoints temporarily
 copy bounded staged ciphertext outside managed file-memory accounting.
 

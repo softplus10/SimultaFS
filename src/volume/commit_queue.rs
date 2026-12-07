@@ -8,6 +8,9 @@ use std::{
 use tokio::sync::{Notify, oneshot};
 
 type Id = [u8; 16];
+/// Admission bound. Full queues make callers wait for space instead of failing:
+/// a rejected background publication would otherwise latch a writeback error.
+const PENDING_LIMIT: usize = 256;
 pub(crate) enum Mutation {
     Create {
         parent: Id,
@@ -102,6 +105,8 @@ pub struct CommitQueue {
     volume: Weak<Volume>,
     state: Mutex<State>,
     changed: Notify,
+    /// Signalled when pending tickets leave the queue or admission closes.
+    space: Notify,
     writeback: Mutex<Weak<writeback::Writeback>>,
 }
 impl Volume {
@@ -124,6 +129,7 @@ impl Volume {
             volume: Arc::downgrade(self),
             state: Mutex::new(State::default()),
             changed: Notify::new(),
+            space: Notify::new(),
             writeback: Mutex::new(Weak::new()),
         });
         *slot = Some(queue.clone());
@@ -134,7 +140,12 @@ impl CommitQueue {
     pub fn attach_writeback(&self, writeback: &Arc<writeback::Writeback>) {
         *self.writeback.lock().unwrap() = Arc::downgrade(writeback);
     }
-    pub(crate) fn enqueue(&self, operation: Mutation) -> Result<oneshot::Receiver<Result<Reply>>> {
+    /// Waits while the queue is full. The worker never waits for enqueuers, so
+    /// admission always makes progress; closing wakes waiters with an error.
+    pub(crate) async fn enqueue(
+        &self,
+        operation: Mutation,
+    ) -> Result<oneshot::Receiver<Result<Reply>>> {
         let (sender, receiver) = oneshot::channel();
         let metadata = !matches!(operation, Mutation::Publish { .. } | Mutation::Barrier);
         let flush_pending = metadata
@@ -144,27 +155,34 @@ impl CommitQueue {
                 .unwrap()
                 .upgrade()
                 .is_some_and(|w| w.request_flush());
-        {
-            let mut state = self.state.lock().unwrap();
-            if state.closing {
-                return Err(Error::Other("commit queue stopped".into()));
+        let mut ticket = Some(Ticket {
+            operation,
+            sender,
+            baseline: None,
+            failure: None,
+            flush_pending,
+        });
+        loop {
+            let space = self.space.notified();
+            tokio::pin!(space);
+            space.as_mut().enable();
+            {
+                let mut state = self.state.lock().unwrap();
+                if state.closing {
+                    return Err(Error::Other("commit queue stopped".into()));
+                }
+                if state.pending.len() < PENDING_LIMIT {
+                    state.pending.push_back(ticket.take().unwrap());
+                    break;
+                }
             }
-            if state.pending.len() >= 256 {
-                return Err(Error::NoMemory);
-            }
-            state.pending.push_back(Ticket {
-                operation,
-                sender,
-                baseline: None,
-                failure: None,
-                flush_pending,
-            });
+            space.await;
         }
         self.changed.notify_one();
         Ok(receiver)
     }
     pub(crate) async fn submit(&self, operation: Mutation) -> Result<Reply> {
-        Self::receive(self.enqueue(operation)?).await
+        Self::receive(self.enqueue(operation).await?).await
     }
     pub(crate) async fn receive(receiver: oneshot::Receiver<Result<Reply>>) -> Result<Reply> {
         receiver
@@ -177,6 +195,7 @@ impl CommitQueue {
     pub async fn shutdown(&self) {
         self.state.lock().unwrap().closing = true;
         self.changed.notify_one();
+        self.space.notify_waiters();
         loop {
             let notified = self.changed.notified();
             if self.state.lock().unwrap().stopped {
@@ -198,6 +217,9 @@ impl CommitQueue {
                 let count = state.pending.len().min(32);
                 state.pending.drain(..count).collect::<Vec<_>>()
             };
+            if !batch.is_empty() {
+                self.space.notify_waiters();
+            }
             if batch.is_empty() {
                 notified.await;
                 continue;
@@ -261,6 +283,8 @@ impl CommitQueue {
                 {
                     batch.push(state.pending.pop_front().unwrap());
                 }
+                drop(state);
+                self.space.notify_waiters();
             }
             let view = volume.view(transaction.clone());
             let mut results = Vec::new();

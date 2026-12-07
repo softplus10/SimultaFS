@@ -37,7 +37,7 @@ their read sets. Directory move-cycle checks run inside the transaction on every
 replay. Frozen snapshot and transaction views bypass the live queue and preserve
 their existing write restrictions.
 
-The queue admits at most 256 pending commands, with at most 32 active commands.
+The queue admits at most 256 pending commands (further callers wait for space), with at most 32 active commands.
 Namespace staging retains its 4,096-read / 1,024-write / 32 MiB bounds. A combined
 batch that exhausts staging/resources commits its valid prefix and defers the tail
 in FIFO order; a single oversized operation still fails. Savepoints temporarily

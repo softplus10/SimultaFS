@@ -703,11 +703,13 @@ impl FileSession {
             // Enqueue every prepared member before waiting for the shared CAS.
             let mut pending = Vec::new();
             for (&i, (base, body)) in indices.iter().zip(prepared) {
-                let receiver = queue.enqueue(super::commit_queue::Mutation::Publish {
-                    expected: Some(base.etag.clone()),
-                    base: Box::new(base),
-                    body: Box::new(body),
-                });
+                let receiver = queue
+                    .enqueue(super::commit_queue::Mutation::Publish {
+                        expected: Some(base.etag.clone()),
+                        base: Box::new(base),
+                        body: Box::new(body),
+                    })
+                    .await;
                 pending.push((i, receiver));
             }
             for (i, receiver) in pending {

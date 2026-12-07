@@ -34,7 +34,7 @@ async fn mixed_namespace_operations_publish_once_and_failures_restore_the_savepo
     let namespace = v.store.namespace_store().unwrap();
     let before = namespace.metrics().commits;
     let q = v.enable_commit_queue().unwrap();
-    let a = q.enqueue(create(v.root, "created", FILE)).unwrap();
+    let a = q.enqueue(create(v.root, "created", FILE)).await.unwrap();
     // Moving dir inside itself must not leave a partial rename in staging.
     let bad = q
         .enqueue(Operation::Rename {
@@ -44,6 +44,7 @@ async fn mixed_namespace_operations_publish_once_and_failures_restore_the_savepo
             new_name: "cycle".into(),
             no_replace: false,
         })
+        .await
         .unwrap();
     let rename = q
         .enqueue(Operation::Rename {
@@ -53,6 +54,7 @@ async fn mixed_namespace_operations_publish_once_and_failures_restore_the_savepo
             new_name: "moved".into(),
             no_replace: false,
         })
+        .await
         .unwrap();
     let link = q
         .enqueue(Operation::Link {
@@ -60,12 +62,14 @@ async fn mixed_namespace_operations_publish_once_and_failures_restore_the_savepo
             parent: v.root,
             name: "alias".into(),
         })
+        .await
         .unwrap();
     let unlink = q
         .enqueue(Operation::Unlink {
             parent: v.root,
             name: "alias".into(),
         })
+        .await
         .unwrap();
     let worker = tokio::spawn(q.clone().run());
     CommitQueue::receive(a).await.unwrap();
@@ -93,7 +97,7 @@ async fn no_acknowledgement_or_visibility_before_root_publication() {
     let server = Server::new();
     let v = formatted(&server).await;
     let q = v.enable_commit_queue().unwrap();
-    let mut pending = q.enqueue(create(v.root, "pending", FILE)).unwrap();
+    let mut pending = q.enqueue(create(v.root, "pending", FILE)).await.unwrap();
     assert!(matches!(
         pending.try_recv(),
         Err(tokio::sync::oneshot::error::TryRecvError::Empty)
@@ -110,8 +114,8 @@ async fn root_failure_does_not_acknowledge_or_publish_any_member() {
     let server = Server::new();
     let v = formatted(&server).await;
     let q = v.enable_commit_queue().unwrap();
-    let a = q.enqueue(create(v.root, "a", FILE)).unwrap();
-    let b = q.enqueue(create(v.root, "b", FILE)).unwrap();
+    let a = q.enqueue(create(v.root, "a", FILE)).await.unwrap();
+    let b = q.enqueue(create(v.root, "b", FILE)).await.unwrap();
     *server.state.deny_put_once.lock().unwrap() = Some(("unit/namespace/root".into(), 1));
     let worker = tokio::spawn(q.clone().run());
     assert!(CommitQueue::receive(a).await.is_err());
@@ -140,8 +144,16 @@ async fn independent_mount_queues_preserve_shared_parent_creates() {
     let qb = b.enable_commit_queue().unwrap();
     let mut pending = Vec::new();
     for i in 0..16 {
-        pending.push(qa.enqueue(create(a.root, &format!("a{i}"), FILE)).unwrap());
-        pending.push(qb.enqueue(create(b.root, &format!("b{i}"), FILE)).unwrap());
+        pending.push(
+            qa.enqueue(create(a.root, &format!("a{i}"), FILE))
+                .await
+                .unwrap(),
+        );
+        pending.push(
+            qb.enqueue(create(b.root, &format!("b{i}"), FILE))
+                .await
+                .unwrap(),
+        );
     }
     let wa = tokio::spawn(qa.clone().run());
     let wb = tokio::spawn(qb.clone().run());
@@ -172,14 +184,16 @@ async fn file_publication_joins_create_and_keeps_later_link_metadata() {
             body: Box::new(body),
             expected: Some(file.base.etag.clone()),
         })
+        .await
         .unwrap();
-    let new = q.enqueue(create(v.root, "next", FILE)).unwrap();
+    let new = q.enqueue(create(v.root, "next", FILE)).await.unwrap();
     let link = q
         .enqueue(Operation::Link {
             id,
             parent: v.root,
             name: "hardlink".into(),
         })
+        .await
         .unwrap();
     let worker = tokio::spawn(q.clone().run());
     let committed = CommitQueue::receive(data).await.unwrap().loaded().unwrap();
@@ -199,12 +213,12 @@ async fn shutdown_drains_and_rejects_later_requests() {
     let server = Server::new();
     let v = formatted(&server).await;
     let q = v.enable_commit_queue().unwrap();
-    let a = q.enqueue(create(v.root, "drained", FILE)).unwrap();
+    let a = q.enqueue(create(v.root, "drained", FILE)).await.unwrap();
     let worker = tokio::spawn(q.clone().run());
     q.shutdown().await;
     CommitQueue::receive(a).await.unwrap();
     worker.await.unwrap();
-    assert!(q.enqueue(create(v.root, "late", FILE)).is_err());
+    assert!(q.enqueue(create(v.root, "late", FILE)).await.is_err());
     assert!(v.lookup(v.root, "drained").await.unwrap().is_some());
 }
 
@@ -288,9 +302,9 @@ async fn warm_mutation_skips_root_get_but_stale_precondition_errors_retry_fresh(
     b.unlink(left, "gone").await.unwrap();
     // A's known root still says EEXIST; a fresh guard must reject that error.
     let q = a.enable_commit_queue().unwrap();
-    let recreate = q.enqueue(create(left, "gone", FILE)).unwrap();
+    let recreate = q.enqueue(create(left, "gone", FILE)).await.unwrap();
     // The healthy parent is disjoint: its read set alone cannot catch the stale error.
-    let healthy = q.enqueue(create(right, "healthy", FILE)).unwrap();
+    let healthy = q.enqueue(create(right, "healthy", FILE)).await.unwrap();
     let worker = tokio::spawn(q.clone().run());
     CommitQueue::receive(recreate).await.unwrap();
     CommitQueue::receive(healthy).await.unwrap();
@@ -330,4 +344,64 @@ async fn cached_missing_error_cannot_hide_a_remote_create() {
     // Even an invalid-operation error from the cached path is freshness guarded.
     assert!(server.state.root_gets.load(Ordering::SeqCst) > before);
     finish(&q, worker).await;
+}
+
+#[tokio::test]
+async fn full_queue_waits_for_space_instead_of_failing() {
+    let server = Server::new();
+    let v = formatted(&server).await;
+    let q = v.enable_commit_queue().unwrap();
+    // Eight writeback jobs of 32 files can fill the queue on their own.
+    let mut barriers = Vec::new();
+    for _ in 0..256 {
+        barriers.push(q.enqueue(Operation::Barrier).await.unwrap());
+    }
+    let waiting = {
+        let q = q.clone();
+        let root = v.root;
+        tokio::spawn(async move { q.submit(create(root, "after_full", FILE)).await })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(!waiting.is_finished(), "a full queue must wait, not fail");
+    let worker = tokio::spawn(q.clone().run());
+    waiting.await.unwrap().unwrap().loaded().unwrap();
+    for barrier in barriers {
+        CommitQueue::receive(barrier).await.unwrap();
+    }
+    assert!(v.lookup(v.root, "after_full").await.unwrap().is_some());
+    finish(&q, worker).await;
+}
+
+#[tokio::test]
+async fn shutdown_wakes_requests_waiting_for_queue_space() {
+    let server = Server::new();
+    let v = formatted(&server).await;
+    let q = v.enable_commit_queue().unwrap();
+    let mut barriers = Vec::new();
+    for _ in 0..256 {
+        barriers.push(q.enqueue(Operation::Barrier).await.unwrap());
+    }
+    let waiting = {
+        let q = q.clone();
+        let root = v.root;
+        tokio::spawn(async move { q.enqueue(create(root, "rejected", FILE)).await.is_err() })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    let closing = {
+        let q = q.clone();
+        tokio::spawn(async move { q.shutdown().await })
+    };
+    let rejected = tokio::time::timeout(std::time::Duration::from_secs(2), waiting)
+        .await
+        .expect("closing must wake a waiting enqueue")
+        .unwrap();
+    assert!(rejected);
+    // Already admitted work still drains before the worker stops.
+    let worker = tokio::spawn(q.clone().run());
+    for barrier in barriers {
+        CommitQueue::receive(barrier).await.unwrap();
+    }
+    closing.await.unwrap();
+    worker.await.unwrap();
+    assert!(v.lookup(v.root, "rejected").await.unwrap().is_none());
 }
