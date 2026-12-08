@@ -22,6 +22,9 @@ pub(super) struct SpoolStore {
     accounting: resources::Spool,
     cached: IntervalSet,
     visible_size: u64,
+    resources: Arc<resources::Resources>,
+    memory_mode: bool,
+    memory: Option<(Zeroizing<Vec<u8>>, resources::Memory)>,
 }
 
 impl SpoolStore {
@@ -30,16 +33,33 @@ impl SpoolStore {
         file: File,
         size: u64,
         inline: bool,
+        memory_mode: bool,
     ) -> Result<Self> {
-        let mut accounting = resources::Spool::new(resources);
+        let mut accounting = resources::Spool::new(resources.clone());
         if inline {
             accounting.charge(0, size)?;
         }
+        let memory = if memory_mode
+            && size <= super::super::persistent_writeback::SMALL_FILE_LIMIT as u64
+        {
+            Some((
+                Zeroizing::new(vec![
+                    0;
+                    super::super::persistent_writeback::SMALL_FILE_LIMIT
+                ]),
+                resources.memory(super::super::persistent_writeback::SMALL_FILE_LIMIT as u64)?,
+            ))
+        } else {
+            None
+        };
         Ok(Self {
             file,
             accounting,
             cached: IntervalSet::from_ranges(if inline { vec![(0, size)] } else { vec![] }),
             visible_size: size,
+            resources,
+            memory_mode,
+            memory,
         })
     }
 
@@ -55,14 +75,43 @@ impl SpoolStore {
     pub fn is_cache_empty(&self) -> bool {
         self.cached.is_empty()
     }
+    #[cfg(test)]
+    pub fn file_len(&self) -> u64 {
+        self.file.metadata().unwrap().len()
+    }
 
     pub fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> Result<()> {
+        if let Some((bytes, _)) = &self.memory {
+            let end = offset
+                .checked_add(buf.len() as u64)
+                .ok_or(Error::TooLarge)?;
+            buf.copy_from_slice(
+                bytes
+                    .get(offset as usize..end as usize)
+                    .ok_or(Error::Invalid)?,
+            );
+            return Ok(());
+        }
         self.file.read_exact_at(buf, offset)?;
         Ok(())
     }
 
     pub fn write_all_at(&mut self, bytes: &[u8], offset: u64) -> Result<()> {
-        self.file.write_all_at(bytes, offset)?;
+        let end = offset
+            .checked_add(bytes.len() as u64)
+            .ok_or(Error::TooLarge)?;
+        if self.memory.is_some()
+            && end > super::super::persistent_writeback::SMALL_FILE_LIMIT as u64
+        {
+            let (old, _) = self.memory.as_ref().unwrap();
+            self.file.write_all_at(old, 0)?;
+            self.memory = None;
+        }
+        if let Some((memory, _)) = &mut self.memory {
+            memory[offset as usize..end as usize].copy_from_slice(bytes);
+        } else {
+            self.file.write_all_at(bytes, offset)?;
+        }
         self.cached.insert(offset, offset + bytes.len() as u64);
         Ok(())
     }
@@ -72,7 +121,24 @@ impl SpoolStore {
     }
 
     pub fn set_len(&mut self, size: u64) -> Result<()> {
-        self.file.set_len(size)?;
+        let limit = super::super::persistent_writeback::SMALL_FILE_LIMIT as u64;
+        if self.memory_mode && size <= limit {
+            if self.memory.is_none() {
+                let reservation = self.resources.memory(limit)?;
+                let mut bytes = Zeroizing::new(vec![0; limit as usize]);
+                let read = size.min(self.file.metadata()?.len()) as usize;
+                self.file.read_exact_at(&mut bytes[..read], 0)?;
+                self.file.set_len(0)?;
+                self.memory = Some((bytes, reservation));
+            }
+            self.memory.as_mut().unwrap().0[size as usize..].fill(0);
+        } else {
+            if let Some((bytes, _)) = &self.memory {
+                self.file.write_all_at(bytes, 0)?;
+                self.memory = None;
+            }
+            self.file.set_len(size)?;
+        }
         self.accounting.truncate(size);
         self.cached.truncate(size);
         self.visible_size = self.visible_size.min(size);
@@ -89,6 +155,12 @@ impl SpoolStore {
     pub fn evict_clean(&mut self, size: u64) -> bool {
         if size <= inode::FILE_INLINE_SIZE as u64 {
             return false;
+        }
+        if let Some((bytes, _)) = &mut self.memory {
+            bytes.fill(0);
+            self.accounting.clear();
+            self.cached.clear();
+            return true;
         }
         // Failure to punch leaves the accounting intact; it must not turn a
         // confirmed remote commit into a failed barrier.
@@ -248,9 +320,7 @@ impl SpoolStore {
                 let source = (u64::from(piece.chunk_offset) + start - piece.offset) as usize;
                 let count = self.cached.len() + other_meta_count + 2;
                 working_memory.resize((count as u64).checked_mul(128).ok_or(Error::TooLarge)?)?;
-                self.file
-                    .write_all_at(&bytes[source..source + (end - start) as usize], start)?;
-                self.cached.insert(start, end);
+                self.write_all_at(&bytes[source..source + (end - start) as usize], start)?;
             }
         }
         Ok(())

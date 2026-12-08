@@ -14,7 +14,7 @@ use crate::{
 use std::{
     fmt,
     fs::OpenOptions,
-    os::unix::fs::{FileExt, OpenOptionsExt},
+    os::unix::fs::OpenOptionsExt,
     path::Path,
     sync::{Arc, Mutex},
 };
@@ -147,6 +147,7 @@ mod session;
 mod snapshots;
 pub use crate::format::snapshot::SnapshotInfo;
 pub use snapshots::{CommittedView, SnapshotFile, SnapshotOptions, SnapshotView};
+pub mod persistent_writeback;
 pub mod writeback;
 mod writer_policy;
 pub use metadata::MetadataUpdate;
@@ -167,6 +168,7 @@ pub struct Volume {
     pub resources: Arc<resources::Resources>,
     packs: Arc<packs::PackWriter>,
     commits: Arc<Mutex<Option<Arc<commit_queue::CommitQueue>>>>,
+    journal: Arc<Mutex<Option<Arc<persistent_writeback::Journal>>>>,
 }
 #[derive(Clone)]
 pub struct Loaded {
@@ -307,6 +309,7 @@ impl Volume {
             resources: self.resources.clone(),
             packs: self.packs.clone(),
             commits: self.commits.clone(),
+            journal: self.journal.clone(),
         }
     }
     pub(super) async fn load_writable(&self, id: [u8; 16]) -> Result<Loaded> {
@@ -440,6 +443,7 @@ impl Volume {
             resources: Arc::new(resources::Resources::default()),
             packs: Arc::default(),
             commits: Arc::default(),
+            journal: Arc::default(),
         });
         volume
             .create_inode(root, inode::DIRECTORY, metadata)
@@ -509,6 +513,7 @@ impl Volume {
             resources: Arc::new(resources::Resources::default()),
             packs: Arc::default(),
             commits: Arc::default(),
+            journal: Arc::default(),
         });
         volume.load(volume.root).await?;
         volume.read_snapshot_catalog().await?;
@@ -786,13 +791,8 @@ impl Volume {
             .open(&path)?;
         std::fs::remove_file(path)?; // anonymous plaintext spool, removed automatically on process exit
         let size = loaded.body.size()?;
-        file.set_len(size)?;
-        match &loaded.body.content {
-            InodeContent::Inline(bytes) => file.write_all_at(bytes, 0)?,
-            InodeContent::Indexed(root) if root.size <= inode::FILE_INLINE_SIZE as u64 => {
-                file.write_all_at(&root.inline, 0)?
-            }
-            _ => {}
+        if self.journal().is_none() || size > persistent_writeback::SMALL_FILE_LIMIT as u64 {
+            file.set_len(size)?;
         }
         FileSession::new(self.clone(), loaded, file, size, cache_dir.to_owned())
     }

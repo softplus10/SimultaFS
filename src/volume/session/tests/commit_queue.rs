@@ -195,7 +195,7 @@ async fn file_publication_joins_create_and_keeps_later_link_metadata() {
     let worker = tokio::spawn(q.clone().run());
     let committed = CommitQueue::receive(data).await.unwrap().loaded().unwrap();
     assert_eq!(committed.body.nlink, 2);
-    file.accept_commit(committed);
+    file.accept_commit(committed).unwrap();
     CommitQueue::receive(new).await.unwrap();
     CommitQueue::receive(link).await.unwrap();
     assert_eq!(namespace.metrics().commits - before, 1);
@@ -257,7 +257,7 @@ async fn blocked_file_revision_upload_does_not_hold_other_commits() {
         .unwrap()
         .unwrap()
         .unwrap();
-    file.accept_commit(committed);
+    file.accept_commit(committed).unwrap();
     let mut fresh = v.file(v.load(id).await.unwrap(), &server.cache).unwrap();
     assert_eq!(fresh.read(0, 9).await.unwrap(), b"slow data");
     assert_eq!(v.list(v.root).await.unwrap().len(), 2);
@@ -313,7 +313,7 @@ async fn indexed_publication_uploads_index_pages_before_the_lane() {
     assert_eq!(revisions(&server), before, "the lane uploaded a revision");
     let new_pages = v.index_page_names(&committed).unwrap();
     assert!(new_pages.iter().any(|p| !old_pages.contains(p)));
-    file.accept_commit(committed);
+    file.accept_commit(committed).unwrap();
     let mut fresh = v.file(v.load(id).await.unwrap(), &server.cache).unwrap();
     assert_eq!(fresh.read(128 * 2500, 6).await.unwrap(), b"middle");
     finish(&q, worker).await;

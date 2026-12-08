@@ -160,6 +160,14 @@ impl S3Filesystem {
                 } else {
                     offset
                 };
+                // Strip privilege before an encrypted checkpoint can make the
+                // user's new data recoverable, including after a crash.
+                if self.volume.persistent_writeback_enabled()
+                    && !data.is_empty()
+                    && _req.uid() != Some(0)
+                {
+                    session.clear_setid()?;
+                }
                 let result = match origin {
                     Some(generation) => self
                         .runtime
@@ -177,7 +185,7 @@ impl S3Filesystem {
                     other => other?,
                 };
                 if n > 0 && _req.uid() != Some(0) {
-                    session.clear_setid();
+                    session.clear_setid()?;
                 }
                 if !page_writeback && flags.0 & (libc::O_SYNC | libc::O_DSYNC) != 0 {
                     let id = session.base.body.id;
@@ -290,9 +298,12 @@ impl S3Filesystem {
             let was_dirty = session.is_dirty();
             if let Some(size) = size {
                 self.runtime.block_on(session.prepare())?;
+                if self.volume.persistent_writeback_enabled() && (_kill_suid_gid || actor.0 != 0) {
+                    session.clear_setid()?;
+                }
                 session.resize(size)?;
-                if _kill_suid_gid || actor.0 != 0 {
-                    session.clear_setid();
+                if !self.volume.persistent_writeback_enabled() && (_kill_suid_gid || actor.0 != 0) {
+                    session.clear_setid()?;
                 }
             }
             session.update_metadata(&update, actor)?;

@@ -12,6 +12,7 @@ mod metadata_cache;
 mod namespace;
 mod offline_snapshots;
 mod packs;
+mod persistent;
 mod record_keys;
 mod scaling;
 #[cfg(feature = "sharing")]

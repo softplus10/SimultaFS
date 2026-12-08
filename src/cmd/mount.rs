@@ -24,6 +24,12 @@ pub(super) struct Args {
     /// Private local directory for anonymous plaintext staging files.
     #[arg(long)]
     cache_dir: PathBuf,
+    /// Private encrypted persistent small-file writeback queue; recovered before mounting.
+    #[arg(long)]
+    writeback_cache_dir: Option<PathBuf>,
+    /// Maximum encrypted pending bytes; pending writes are never evicted.
+    #[arg(long,default_value_t=1024,value_parser=clap::value_parser!(u64).range(1..))]
+    writeback_cache_mib: u64,
     #[arg(long, default_value_t = 8)]
     threads: usize,
     /// Poll metadata for open snapshots without changing their content.
@@ -60,6 +66,8 @@ pub(super) fn run(args: Args) -> Result<(), ConnectionError> {
         slot,
         volume: args,
         cache_dir,
+        writeback_cache_dir,
+        writeback_cache_mib,
         threads,
         inode_poll_seconds,
         metadata_cache_seconds,
@@ -92,6 +100,25 @@ pub(super) fn run(args: Args) -> Result<(), ConnectionError> {
         return Err("cache directory must be outside mountpoint".into());
     }
     let runtime = tokio::runtime::Runtime::new()?;
+    let destination = format!(
+        "{:?}",
+        (
+            &args.s3.endpoint_url,
+            &args.s3.bucket,
+            &args.s3.region,
+            args.s3.force_path_style
+        )
+    );
+    let persistent = writeback_cache_dir
+        .map(|dir| prepare_private_cache_dir(&dir))
+        .transpose()?;
+    if let Some(dir) = &persistent
+        && (dir.starts_with(&mountpoint) || dir == &cache)
+    {
+        return Err(
+            "writeback cache must be outside the mount and separate from plaintext staging".into(),
+        );
+    }
     let volume = runtime.block_on(simultafs::volume::Volume::open(
         connection(args.s3)?.with_request_limit(s3_requests)?,
         args.prefix,
@@ -110,6 +137,22 @@ pub(super) fn run(args: Args) -> Result<(), ConnectionError> {
                 .ok_or("spool limit overflow")?,
         })?;
     volume.set_metadata_cache_ttl(Duration::from_secs(metadata_cache_seconds))?;
+    if let Some(directory) = persistent {
+        let pending = volume.enable_persistent_writeback(
+            simultafs::volume::persistent_writeback::Options {
+                directory,
+                destination,
+                max_bytes: writeback_cache_mib
+                    .checked_mul(1024 * 1024)
+                    .ok_or("writeback cache limit overflow")?,
+            },
+        )?;
+        if pending > 0 {
+            log::info!("recovering {pending} encrypted pending inodes before mounting");
+            let count = runtime.block_on(volume.recover_persistent_writeback(&cache))?;
+            log::info!("recovered {count} encrypted pending inodes");
+        }
+    }
     let shutdown = Arc::new(crate::shutdown::Shutdown::new(
         shutdown_timeout.map(Duration::from_secs),
     ));

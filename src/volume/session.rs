@@ -1,5 +1,6 @@
 //! Client working-state generations and bounded immutable-chunk upload pipeline.
 mod edits;
+mod persistent;
 mod spool;
 mod upload;
 
@@ -25,6 +26,11 @@ pub struct FileSession {
     spool: SpoolStore,
     uploads: UploadPipeline,
     edits: PendingEdits,
+    persistent: Option<super::persistent_writeback::Receipt>,
+    persistent_dirty: bool,
+    persistent_owner: Option<[u8; 16]>,
+    journal_suspended: bool,
+    recovering: bool,
 }
 
 impl FileSession {
@@ -51,7 +57,20 @@ impl FileSession {
     ) -> Result<Self> {
         let inline = matches!(&base.body.content, InodeContent::Inline(_))
             || matches!(&base.body.content, InodeContent::Indexed(root) if root.size <= inode::FILE_INLINE_SIZE as u64);
-        let spool = SpoolStore::new(volume.resources.clone(), file, size, inline)?;
+        let mut spool = SpoolStore::new(
+            volume.resources.clone(),
+            file,
+            size,
+            inline,
+            volume.journal().is_some(),
+        )?;
+        match &base.body.content {
+            InodeContent::Inline(bytes) => spool.write_all_at(bytes, 0)?,
+            InodeContent::Indexed(root) if root.size <= inode::FILE_INLINE_SIZE as u64 => {
+                spool.write_all_at(&root.inline, 0)?
+            }
+            _ => {}
+        }
         let metadata = base.body.metadata.clone();
         let edits = PendingEdits::new(&base);
         let working_memory = volume.resources.memory(0)?;
@@ -65,6 +84,11 @@ impl FileSession {
             spool,
             uploads: UploadPipeline::new(),
             edits,
+            persistent: None,
+            persistent_dirty: false,
+            persistent_owner: None,
+            journal_suspended: false,
+            recovering: false,
         })
     }
 
@@ -257,9 +281,17 @@ impl FileSession {
         self.metadata.mtime = Timestamp::now();
         self.metadata.ctime = self.metadata.mtime;
         self.size = self.size.max(end);
+        self.persistent_dirty = true;
+        if let Err(error) = self.checkpoint_local() {
+            self.edits.failed_barrier = true;
+            return Err(error);
+        }
         // Data was accepted locally. Any later pipeline failure must remain
         // observable at fsync/flush, even if write() itself returns success.
-        if let Err(e) = self.seal_gaps(false).await {
+        if (!self.volume.persistent_writeback_enabled()
+            || self.size > super::persistent_writeback::SMALL_FILE_LIMIT as u64)
+            && let Err(e) = self.seal_gaps(false).await
+        {
             self.uploads.record_error(e);
         }
         Ok(bytes.len())
@@ -285,7 +317,8 @@ impl FileSession {
         self.size = size;
         self.metadata.mtime = Timestamp::now();
         self.metadata.ctime = self.metadata.mtime;
-        Ok(())
+        self.persistent_dirty = true;
+        self.checkpoint_local()
     }
 
     fn reusable(&self) -> Vec<Piece> {
@@ -424,13 +457,16 @@ impl FileSession {
 
     /// Caller serializes this barrier with writes. FUSE holds the per-file
     /// session mutex through publication: later writes enter the next generation.
-    pub fn clear_setid(&mut self) {
+    pub fn clear_setid(&mut self) -> Result<()> {
         let mode = self.metadata.mode & !0o6000;
         if mode != self.metadata.mode {
             self.metadata.mode = mode;
             self.edits.attributes.mode = Some(mode);
             self.edits.changed = true;
+            self.persistent_dirty = true;
+            self.checkpoint_local()?;
         }
+        Ok(())
     }
 
     pub fn allocated_size(&self) -> u64 {
@@ -452,7 +488,8 @@ impl FileSession {
         self.edits.attributes.accumulate(update);
         self.edits.attributes_actor = Some(actor);
         self.edits.changed = true;
-        Ok(())
+        self.persistent_dirty = true;
+        self.checkpoint_local()
     }
 
     /// Append/resize conflicts retain first-CAS-wins. Ordinary disjoint byte
@@ -470,8 +507,8 @@ impl FileSession {
         for _ in 0..CAS_ATTEMPTS {
             match self.commit_once().await {
                 Ok(()) => return Ok(()),
-                Err(Error::Conflict) => self.refresh(false).await?,
-                Err(Error::ChunkMissing) => self.refresh(true).await?,
+                Err(Error::Conflict) if !self.recovering => self.refresh(false).await?,
+                Err(Error::ChunkMissing) if !self.recovering => self.refresh(true).await?,
                 Err(e) => return Err(e),
             }
         }
@@ -486,6 +523,11 @@ impl FileSession {
 
     async fn refresh_from(&mut self, missing_chunk: bool, mut first: Option<Loaded>) -> Result<()> {
         self.uploads.drain(&self.volume).await;
+        // Publication may already be known even if unlinking the local record
+        // failed. Finish that ACK before replacing a clean session/its producer.
+        if !self.edits.changed {
+            self.finish_local_ack()?;
+        }
         let mut unavailable = None;
         for _ in 0..CAS_ATTEMPTS {
             let latest = match first.take() {
@@ -498,6 +540,28 @@ impl FileSession {
                         .await?
                 }
             };
+            if let Some(receipt) = self.persistent
+                && !self.persistent_dirty
+                && super::persistent_writeback::marker(&latest.body)? == Some(receipt.intent)
+            {
+                // The receipt proves our generation was published, but another
+                // writer may since have changed size/data while preserving it.
+                // Adopt a completely fresh spool; never relabel old cached bytes
+                // with the newer baseline or treat a foreign generation as ours.
+                let mut candidate = self.volume.file(latest, &self.cache_dir)?;
+                let own_generation = self
+                    .base
+                    .body
+                    .generation
+                    .checked_add(1)
+                    .ok_or(Error::TooLarge)?;
+                candidate.edits.local_generations = self.edits.local_generations.clone();
+                candidate.edits.local_generations.insert(own_generation);
+                candidate.edits.prune_local_generations(&candidate.base);
+                self.volume.journal().ok_or(Error::Invalid)?.ack(receipt)?;
+                *self = candidate;
+                return Ok(());
+            }
             if (missing_chunk && latest.etag == self.base.etag)
                 || unavailable.as_ref() == Some(&latest.etag)
             {
@@ -521,6 +585,9 @@ impl FileSession {
                     if let Some(error) = self.uploads.take_error() {
                         candidate.uploads.record_error(error);
                     }
+                    candidate.journal_suspended = false;
+                    candidate.persistent_dirty = true;
+                    candidate.checkpoint_local()?;
                     *self = candidate;
                     return Ok(());
                 }
@@ -547,6 +614,8 @@ impl FileSession {
             &self.metadata,
         )?;
         let mut candidate = self.volume.file(latest, &self.cache_dir)?;
+        candidate.journal_suspended = true;
+        candidate.persistent_owner = self.persistent_owner;
         if self.edits.resized {
             if self.spool.visible_size() < original_size {
                 candidate.resize(self.spool.visible_size())?;
@@ -580,9 +649,10 @@ impl FileSession {
         Ok(candidate)
     }
 
-    async fn prepare_commit(&mut self) -> Result<Option<InodeBody>> {
+    async fn stage_commit(&mut self) -> Result<()> {
+        self.checkpoint_local()?;
         if !self.edits.changed && self.uploads.is_idle() {
-            return Ok(None);
+            return Ok(());
         }
         self.prepare().await?;
         self.uploads.poll();
@@ -590,6 +660,16 @@ impl FileSession {
             && let Err(e) = self.seal_gaps(true).await
         {
             self.uploads.record_error(e);
+        }
+        Ok(())
+    }
+    async fn prepare_commit(&mut self) -> Result<Option<InodeBody>> {
+        self.stage_commit().await?;
+        self.finish_commit().await
+    }
+    async fn finish_commit(&mut self) -> Result<Option<InodeBody>> {
+        if !self.edits.changed && self.uploads.is_idle() {
+            return Ok(None);
         }
         self.uploads.drain(&self.volume).await;
         if let Some(error) = self.uploads.take_error() {
@@ -606,22 +686,27 @@ impl FileSession {
         if let Some(mutation) = self.edits.build_mutation(body.generation) {
             super::record_mutation(&mut body, mutation)?;
         }
+        if let Some(receipt) = self.persistent {
+            super::persistent_writeback::mark(&mut body, receipt.intent)?;
+        }
         Ok(Some(body))
     }
 
-    fn accept_commit(&mut self, loaded: Loaded) {
+    fn accept_commit(&mut self, loaded: Loaded) -> Result<()> {
         self.metadata = loaded.body.metadata.clone();
         self.base = loaded;
         self.edits.reset_after_commit(&self.base);
         self.spool.reset_after_commit(self.size);
         self.uploads.reset();
         let _ = self.account_metadata(0);
+        self.persistent_dirty = false;
+        self.finish_local_ack()
     }
 
     async fn commit_once(&mut self) -> Result<()> {
         if let Some(body) = self.prepare_commit().await? {
             let loaded = self.volume.publish_file(&self.base, body).await?;
-            self.accept_commit(loaded);
+            self.accept_commit(loaded)?;
         }
         Ok(())
     }
@@ -629,7 +714,15 @@ impl FileSession {
     pub(crate) fn batchable(&self) -> bool {
         !self.volume.store.is_transaction_view()
             && self.size <= inode::MAX_INLINE_SIZE as u64
-            && matches!(self.base.body.content, InodeContent::Inline(_))
+            && self
+                .base
+                .body
+                .size()
+                .is_ok_and(|n| n <= inode::MAX_INLINE_SIZE as u64)
+            && matches!(
+                self.base.body.content,
+                InodeContent::Inline(_) | InodeContent::Chunks(_)
+            )
             && self.base.index.is_none()
             && self.base.body.mutations.len() < 512
             && self
@@ -683,6 +776,8 @@ impl FileSession {
         let mut results: Vec<Option<Result<()>>> = (0..sessions.len()).map(|_| None).collect();
         let mut indices = Vec::new();
         let mut prepared = Vec::new();
+        // Stage ALL eligible files before draining any pack. A per-file drain
+        // here sealed one tiny pack per file even when metadata was batched.
         for (i, s) in sessions.iter_mut().enumerate() {
             if !explicit[i] && s.edits.failed_barrier {
                 results[i] = Some(Err(Error::Other(
@@ -690,7 +785,15 @@ impl FileSession {
                 )));
                 continue;
             }
-            match s.prepare_commit().await {
+            if let Err(e) = s.stage_commit().await {
+                results[i] = Some(Err(e));
+            }
+        }
+        for (i, s) in sessions.iter_mut().enumerate() {
+            if results[i].is_some() {
+                continue;
+            }
+            match s.finish_commit().await {
                 Ok(Some(body)) => {
                     indices.push(i);
                     prepared.push((s.base.clone(), body));
@@ -731,10 +834,7 @@ impl FileSession {
                     Err(error) => Err(error),
                 };
                 results[i] = Some(match result {
-                    Ok(loaded) => {
-                        sessions[i].accept_commit(loaded);
-                        Ok(())
-                    }
+                    Ok(loaded) => sessions[i].accept_commit(loaded),
                     Err(Error::Conflict) => sessions[i].commit().await,
                     Err(error) => Err(error),
                 });
@@ -743,8 +843,7 @@ impl FileSession {
             match Self::publish_small_batch(&volume, &prepared).await {
                 Ok(loaded) => {
                     for (&i, loaded) in indices.iter().zip(loaded) {
-                        sessions[i].accept_commit(loaded);
-                        results[i] = Some(Ok(()));
+                        results[i] = Some(sessions[i].accept_commit(loaded));
                     }
                 }
                 Err((failed, error, safe_to_split)) => {

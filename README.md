@@ -205,6 +205,11 @@ forward-compatible `Extension` records, new algorithm IDs, versioned frames or
 separate reserved object namespaces, and any breaking version bump requires a
 documented compatibility or migration path.
 
+Optional [encrypted persistent small-file writeback](docs/encrypted-writeback.md)
+adds a client disk queue with restart recovery and shared-pack batching through
+`mount --writeback-cache-dir`. Successful eligible local writes are checkpointed;
+fsync still waits for S3 namespace publication. It uses the existing volume format.
+
 ## Key management
 
 See [keyslots and header recovery](docs/key-management.md) for `inspect`, `add-key`,

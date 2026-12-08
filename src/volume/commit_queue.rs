@@ -149,7 +149,18 @@ impl CommitQueue {
     ) -> Result<oneshot::Receiver<Result<Reply>>> {
         let (sender, receiver) = oneshot::channel();
         let metadata = !matches!(operation, Mutation::Publish(_) | Mutation::Barrier);
+        // A new name does not depend on another file's pending data. With a
+        // durable local queue, let those closes reach the normal pack batch
+        // deadline instead of forcing one tiny pack at every sequential CREATE.
+        let independent_create = matches!(
+            operation,
+            Mutation::Create { .. } | Mutation::Symlink { .. }
+        ) && self
+            .volume
+            .upgrade()
+            .is_some_and(|v| v.persistent_writeback_enabled());
         let flush_pending = metadata
+            && !independent_create
             && self
                 .writeback
                 .lock()

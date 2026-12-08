@@ -418,6 +418,8 @@ impl S3Filesystem {
 
     pub(super) fn flush(&self, fh: FileHandle) -> Result<(), Error> {
         let (id, session) = self.writeback_handle(fh)?;
+        // Eligible writes/truncates/attributes already checkpoint before their
+        // replies. Close must not wait on an inode mutex held by network I/O.
         self.writeback.submit(id, &session)
     }
 

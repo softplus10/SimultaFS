@@ -78,6 +78,13 @@ have at most 4,096 bytes each and otherwise follow the header extension rules;
 unknown optional extensions on both `InodeObject` and `InodeBody` are preserved
 across in-place updates and snapshot copies.
 
+Optional inode-body extension `0xb001` is the encrypted local-writeback publication
+receipt: ASCII `SMTFSWB1` followed by a 16-byte intent UUID, with `required=false`.
+The receipt commits atomically with the inode's data references through the root
+CAS. Clients preserving optional extensions can retain it across later changes;
+it proves an intent was published, not that its content is still the latest.
+See [encrypted persistent writeback](encrypted-writeback.md) for recovery rules.
+
 For an 8 MiB record A with a 4 KiB overwrite at 1 MiB, the next inode contains
 A's unchanged prefix, a new 4 KiB record B, and A's unchanged suffix. Only B uploads;
 writing this patch requires no GET of A. Multiple disjoint dirty ranges can become

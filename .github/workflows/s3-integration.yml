@@ -69,6 +69,11 @@ jobs:
           python3 scripts/bench-s3-fuse.py --binary target/debug/simultafs --password-file "$RUNNER_TEMP/password" --work-dir "$RUNNER_TEMP/fuse-test" --output "$RUNNER_TEMP/result.json"
       - name: Gated writeback and signal shutdown
         run: python3 scripts/check-async-close.py --binary target/debug/simultafs --password-file "$RUNNER_TEMP/password" --work-dir "$RUNNER_TEMP/async-close"
+      - name: Encrypted persistent writeback crash recovery
+        run: >-
+          python3 scripts/check-persistent-writeback.py --binary target/debug/simultafs
+          --password-file "$RUNNER_TEMP/password" --work-dir "$RUNNER_TEMP/persistent-writeback"
+          --output "$RUNNER_TEMP/persistent-writeback-result.json"
       - name: Upload integration logs
         if: always()
         uses: actions/upload-artifact@v4
@@ -77,3 +82,5 @@ jobs:
           path: |
             ${{ runner.temp }}/minio.log
             ${{ runner.temp }}/async-close/client.log
+            ${{ runner.temp }}/persistent-writeback-result.json
+            ${{ runner.temp }}/persistent-writeback/*/client.log
