@@ -522,6 +522,14 @@ impl Journal {
         let journal = self.clone();
         self.db.call(move |tx| work(&journal, tx))
     }
+    /// Run blocking journal work without occupying an async runtime worker.
+    pub(super) async fn blocking<T: Send + 'static>(
+        self: &Arc<Self>,
+        work: impl FnOnce(Arc<Self>) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let journal = self.clone();
+        tokio::task::spawn_blocking(move || work(journal)).await?
+    }
     fn open_record(&self, kind: i64, key: &str, bytes: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
         self.cipher.open(
             &if kind == DATA {
@@ -832,15 +840,7 @@ impl Journal {
         if self.uploaded.lock().unwrap().contains(&id) {
             return Ok(());
         }
-        let bytes = self.with_db(move |j, tx| {
-            let key = id_string(id);
-            get(tx, PACK, &key)?
-                .map(|cipher| {
-                    j.decode::<(Id, Vec<u8>)>(PACK, &key, &cipher)
-                        .map(|(_, bytes)| bytes)
-                })
-                .transpose()
-        })?;
+        let bytes = self.blocking(move |j| j.cached_object(id)).await?;
         let Some(bytes) = bytes else { return Ok(()) };
         let key = volume.data_name(&id);
         match volume.store.put_data(&key, bytes.clone(), None).await? {
@@ -964,7 +964,7 @@ impl Volume {
     pub async fn recover_persistent_writeback(self: &Arc<Self>, spool: &Path) -> Result<usize> {
         let journal = self.journal().ok_or(Error::Invalid)?;
         let _recovery = journal.recovery.lock().await;
-        let receipts = journal.receipts()?;
+        let receipts = journal.blocking(|j| j.receipts()).await?;
         let mut recovered = 0;
         for group in receipts.chunks(64) {
             let view = self.fresh_read_view().await?;
@@ -973,20 +973,27 @@ impl Volume {
                 if journal.conflict(receipt.inode)?.is_some() {
                     continue;
                 }
-                let intent = journal.intent(*receipt)?;
+                let receipt = *receipt;
+                let intent = journal.blocking(move |j| j.intent(receipt)).await?;
                 let latest = match view.load(intent.inode).await {
                     Ok(loaded) => loaded,
                     Err(Error::Missing) => {
-                        journal.mark_conflicts(
-                            vec![intent.inode],
-                            "remote inode is missing; encrypted pending bytes preserved".into(),
-                        )?;
+                        let id = intent.inode;
+                        journal
+                            .blocking(move |j| {
+                                j.mark_conflicts(
+                                    vec![id],
+                                    "remote inode is missing; encrypted pending bytes preserved"
+                                        .into(),
+                                )
+                            })
+                            .await?;
                         continue;
                     }
                     Err(error) => return Err(error),
                 };
                 if marker(&latest.body)? == Some(intent.intent) {
-                    journal.ack(*receipt)?;
+                    journal.blocking(move |j| j.ack(receipt)).await?;
                     recovered += 1;
                     continue;
                 }
@@ -995,10 +1002,15 @@ impl Volume {
                     || latest.body.deleted
                     || latest.body.nlink == 0
                 {
-                    journal.mark_conflicts(
-                        vec![intent.inode],
-                        "remote inode changed; encrypted pending bytes preserved".into(),
-                    )?;
+                    let id = intent.inode;
+                    journal
+                        .blocking(move |j| {
+                            j.mark_conflicts(
+                                vec![id],
+                                "remote inode changed; encrypted pending bytes preserved".into(),
+                            )
+                        })
+                        .await?;
                     log::warn!(
                         "writeback recovery isolated conflicting inode {}",
                         uuid::Uuid::from_bytes(intent.inode)
@@ -1018,10 +1030,16 @@ impl Volume {
             {
                 match result {
                     Ok(()) => recovered += 1,
-                    Err(Error::Conflict) => journal.mark_conflicts(
-                        vec![id],
-                        "inode changed during recovery; local bytes preserved".into(),
-                    )?,
+                    Err(Error::Conflict) => {
+                        journal
+                            .blocking(move |j| {
+                                j.mark_conflicts(
+                                    vec![id],
+                                    "inode changed during recovery; local bytes preserved".into(),
+                                )
+                            })
+                            .await?
+                    }
                     Err(error) => return Err(error),
                 }
             }

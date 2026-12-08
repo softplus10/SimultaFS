@@ -212,7 +212,7 @@ impl CommitQueue {
                     changed.await;
                     continue;
                 }
-                let (reply, record) = local.admit(prepared)?;
+                let (reply, record) = local.admit(prepared).await?;
                 let (dummy, _) = oneshot::channel();
                 let mut state = self.state.lock().unwrap();
                 state
@@ -570,7 +570,7 @@ impl CommitQueue {
                                 }
                             })
                             .collect::<Vec<_>>();
-                        local.acknowledged(&records)?;
+                        local.acknowledged(&records).await?;
                         local.rebuild(volume, false).await?;
                     }
                     if let Some(index) = split {

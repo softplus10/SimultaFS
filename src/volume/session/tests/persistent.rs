@@ -526,3 +526,42 @@ async fn failed_checkpoint_syncs_never_retire_the_previous_acknowledged_record()
     file.commit().await.unwrap();
     assert_eq!(v.journal().unwrap().pending(), 0);
 }
+
+#[tokio::test]
+async fn encrypted_write_yields_the_single_runtime_thread_while_sqlite_is_busy() {
+    let server = Server::new();
+    let (v, mut file) = configured(&server).await;
+    let journal = v.journal().unwrap();
+    let (started, ready) = tokio::sync::oneshot::channel();
+    let (release, gate) = std::sync::mpsc::channel();
+    let held = tokio::task::spawn_blocking(move || {
+        journal.with_db(move |_, _| {
+            let _ = started.send(());
+            gate.recv().unwrap();
+            Ok(())
+        })
+    });
+    ready.await.unwrap();
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(350));
+        release.send(()).unwrap();
+    });
+    let write = tokio::spawn(async move {
+        file.write(0, b"durable").await.unwrap();
+        file
+    });
+    let before = std::time::Instant::now();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(
+        before.elapsed() < Duration::from_millis(250),
+        "journal wait blocked the runtime timer"
+    );
+    assert!(
+        !write.is_finished(),
+        "write acknowledged before the WAL job could commit"
+    );
+    release.join().unwrap();
+    held.await.unwrap().unwrap();
+    let mut file = write.await.unwrap();
+    file.commit().await.unwrap();
+}

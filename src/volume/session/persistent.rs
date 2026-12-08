@@ -1,38 +1,96 @@
 //! Serialize only explicit local patches; close never fetches unchanged data.
 use super::*;
-use crate::volume::persistent_writeback::{self as disk, Intent, Patch, SMALL_FILE_LIMIT};
+use crate::volume::persistent_writeback::{self as disk, Intent, Patch, Receipt, SMALL_FILE_LIMIT};
 
-impl FileSession {
-    /// Fsync-backed local checkpoint for eligible dirty generations. Upload and
-    /// root publication remain a separate barrier, never acknowledged by this.
-    pub fn checkpoint_local(&mut self) -> Result<()> {
-        let result = self.checkpoint_local_inner();
-        if result.is_err() {
-            self.edits.failed_barrier = true;
+struct Checkpoint {
+    journal: Arc<disk::Journal>,
+    save: Option<(Intent, [u8; 16])>,
+    receipt: Option<Receipt>,
+    _memory: Option<super::super::resources::Memory>,
+}
+impl Checkpoint {
+    fn run(self) -> Result<Option<Receipt>> {
+        if let Some((intent, owner)) = self.save {
+            self.journal.save(intent, owner).map(Some)
+        } else {
+            self.journal.ack(self.receipt.ok_or(Error::Invalid)?)?;
+            Ok(None)
         }
-        // A checkpoint error can occur after bytes entered the working state.
-        // Do not expose the pre-acceptance resource variants that FUSE retries
-        // automatically (notably O_APPEND would otherwise append twice).
-        result.map_err(|e| match e {
-            Error::NoSpace => std::io::Error::from_raw_os_error(libc::ENOSPC).into(),
-            Error::NoMemory => std::io::Error::from_raw_os_error(libc::ENOMEM).into(),
-            other => other,
-        })
     }
-    fn checkpoint_local_inner(&mut self) -> Result<()> {
+}
+impl FileSession {
+    /// Synchronous durability API; async callers should use checkpoint_local_async.
+    pub fn checkpoint_local(&mut self) -> Result<()> {
+        let result = self
+            .checkpoint_job()
+            .and_then(|job| job.map(Checkpoint::run).transpose());
+        self.checkpoint_result(result)
+    }
+    pub async fn checkpoint_local_async(&mut self) -> Result<()> {
+        let result = match self.checkpoint_job() {
+            Ok(Some(job)) => tokio::task::spawn_blocking(move || job.run())
+                .await
+                .map_err(Error::from)
+                .and_then(|r| r)
+                .map(Some),
+            Ok(None) => Ok(None),
+            Err(error) => Err(error),
+        };
+        self.checkpoint_result(result)
+    }
+    fn checkpoint_result(&mut self, result: Result<Option<Option<Receipt>>>) -> Result<()> {
+        match result {
+            Ok(Some(receipt)) => {
+                self.persistent = receipt;
+                self.persistent_dirty = false;
+                Ok(())
+            }
+            Ok(None) => Ok(()),
+            Err(error) => {
+                self.edits.failed_barrier = true;
+                Err(match error {
+                    Error::NoSpace => std::io::Error::from_raw_os_error(libc::ENOSPC).into(),
+                    Error::NoMemory => std::io::Error::from_raw_os_error(libc::ENOMEM).into(),
+                    other => other,
+                })
+            }
+        }
+    }
+    fn ack_job(&self) -> Result<Option<Checkpoint>> {
+        let Some(receipt) = self.persistent else {
+            return Ok(None);
+        };
+        if disk::marker(&self.base.body)? != Some(receipt.intent) {
+            return Err(Error::Conflict);
+        }
+        Ok(Some(Checkpoint {
+            journal: self.volume.journal().ok_or(Error::Invalid)?,
+            save: None,
+            receipt: Some(receipt),
+            _memory: None,
+        }))
+    }
+    pub(super) async fn finish_local_ack_async(&mut self) -> Result<()> {
+        let result = match self.ack_job()? {
+            Some(job) => Some(tokio::task::spawn_blocking(move || job.run()).await??),
+            None => None,
+        };
+        self.checkpoint_result(Ok(result))
+    }
+    fn checkpoint_job(&mut self) -> Result<Option<Checkpoint>> {
         if self.journal_suspended || self.volume.store.is_transaction_view() {
-            return Ok(());
+            return Ok(None);
         }
         let Some(journal) = self.volume.journal() else {
-            return Ok(());
+            return Ok(None);
         };
         if !self.edits.changed {
-            return self.finish_local_ack();
+            return self.ack_job();
         }
         if self.size > SMALL_FILE_LIMIT as u64
             || (!self.persistent_dirty && self.persistent.is_some())
         {
-            return Ok(());
+            return Ok(None);
         }
         disk::marker(&self.base.body)?;
         if self.edits.ranges.len() > 4096 || self.edits.resize_ranges.len() > 4096 {
@@ -43,7 +101,7 @@ impl FileSession {
         {
             return Err(Error::TooLarge);
         }
-        let _memory = self
+        let memory = self
             .volume
             .resources
             .work_memory(16 * SMALL_FILE_LIMIT as u64)?;
@@ -79,20 +137,12 @@ impl FileSession {
                 id
             }
         };
-        let receipt = journal.save(intent, owner)?;
-        self.persistent = Some(receipt);
-        self.persistent_dirty = false;
-        Ok(())
-    }
-    pub(super) fn finish_local_ack(&mut self) -> Result<()> {
-        if let Some(receipt) = self.persistent {
-            if disk::marker(&self.base.body)? != Some(receipt.intent) {
-                return Err(Error::Conflict);
-            }
-            self.volume.journal().ok_or(Error::Invalid)?.ack(receipt)?;
-            self.persistent = None;
-        }
-        Ok(())
+        Ok(Some(Checkpoint {
+            journal,
+            save: Some((intent, owner)),
+            receipt: None,
+            _memory: Some(memory),
+        }))
     }
     pub(in crate::volume) async fn restore_intent(&mut self, intent: Intent) -> Result<()> {
         self.journal_suspended = true;

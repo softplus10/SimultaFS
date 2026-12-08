@@ -284,7 +284,7 @@ impl FileSession {
         self.metadata.ctime = self.metadata.mtime;
         self.size = self.size.max(end);
         self.persistent_dirty = true;
-        if let Err(error) = self.checkpoint_local() {
+        if let Err(error) = self.checkpoint_local_async().await {
             self.edits.failed_barrier = true;
             return Err(error);
         }
@@ -534,7 +534,7 @@ impl FileSession {
         // Publication may already be known even if unlinking the local record
         // failed. Finish that ACK before replacing a clean session/its producer.
         if !self.edits.changed {
-            self.finish_local_ack()?;
+            self.finish_local_ack_async().await?;
         }
         let mut unavailable = None;
         for _ in 0..CAS_ATTEMPTS {
@@ -566,7 +566,11 @@ impl FileSession {
                 candidate.edits.local_generations = self.edits.local_generations.clone();
                 candidate.edits.local_generations.insert(own_generation);
                 candidate.edits.prune_local_generations(&candidate.base);
-                self.volume.journal().ok_or(Error::Invalid)?.ack(receipt)?;
+                self.volume
+                    .journal()
+                    .ok_or(Error::Invalid)?
+                    .blocking(move |j| j.ack(receipt))
+                    .await?;
                 *self = candidate;
                 return Ok(());
             }
@@ -595,14 +599,15 @@ impl FileSession {
                     }
                     candidate.journal_suspended = false;
                     candidate.persistent_dirty = true;
-                    candidate.checkpoint_local()?;
+                    candidate.checkpoint_local_async().await?;
                     if self.volume.local_namespace().is_some()
                         && let Some(old) = self.persistent
                     {
                         self.volume
                             .journal()
                             .ok_or(Error::Invalid)?
-                            .abandon_objects(old)?;
+                            .blocking(move |j| j.abandon_objects(old))
+                            .await?;
                     }
                     *self = candidate;
                     return Ok(());
@@ -667,7 +672,7 @@ impl FileSession {
 
     async fn stage_commit(&mut self) -> Result<()> {
         self.volume.ensure_usable(self.base.body.id)?;
-        self.checkpoint_local()?;
+        self.checkpoint_local_async().await?;
         if !self.edits.changed && self.uploads.is_idle() {
             return Ok(());
         }
@@ -709,7 +714,7 @@ impl FileSession {
         Ok(Some(body))
     }
 
-    fn accept_commit(&mut self, loaded: Loaded) -> Result<()> {
+    async fn accept_commit(&mut self, loaded: Loaded) -> Result<()> {
         self.metadata = loaded.body.metadata.clone();
         self.base = loaded;
         self.edits.reset_after_commit(&self.base);
@@ -717,13 +722,13 @@ impl FileSession {
         self.uploads.reset();
         let _ = self.account_metadata(0);
         self.persistent_dirty = false;
-        self.finish_local_ack()
+        self.finish_local_ack_async().await
     }
 
     async fn commit_once(&mut self) -> Result<()> {
         if let Some(body) = self.prepare_commit().await? {
             let loaded = self.volume.publish_file(&self.base, body).await?;
-            self.accept_commit(loaded)?;
+            self.accept_commit(loaded).await?;
         }
         Ok(())
     }
@@ -851,7 +856,7 @@ impl FileSession {
                     Err(error) => Err(error),
                 };
                 results[i] = Some(match result {
-                    Ok(loaded) => sessions[i].accept_commit(loaded),
+                    Ok(loaded) => sessions[i].accept_commit(loaded).await,
                     Err(Error::Conflict) => sessions[i].commit().await,
                     Err(error) => Err(error),
                 });
@@ -860,7 +865,7 @@ impl FileSession {
             match Self::publish_small_batch(&volume, &prepared).await {
                 Ok(loaded) => {
                     for (&i, loaded) in indices.iter().zip(loaded) {
-                        results[i] = Some(sessions[i].accept_commit(loaded));
+                        results[i] = Some(sessions[i].accept_commit(loaded).await);
                     }
                 }
                 Err((failed, error, safe_to_split)) => {

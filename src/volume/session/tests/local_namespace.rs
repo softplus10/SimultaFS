@@ -43,6 +43,38 @@ async fn finish(queue: &Arc<CommitQueue>, worker: tokio::task::JoinHandle<()>) {
     worker.await.unwrap();
 }
 #[tokio::test]
+async fn encrypted_cache_read_yields_while_sqlite_is_busy() {
+    let server = Server::new();
+    let v = configured(&server).await;
+    let journal = v.journal().unwrap();
+    let (started, ready) = tokio::sync::oneshot::channel();
+    let (release, gate) = std::sync::mpsc::channel();
+    let held = tokio::task::spawn_blocking(move || {
+        journal.with_db(move |_, _| {
+            let _ = started.send(());
+            gate.recv().unwrap();
+            Ok(())
+        })
+    });
+    ready.await.unwrap();
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(350));
+        release.send(()).unwrap();
+    });
+    let read =
+        tokio::spawn(async move { v.store.get_data_range(&v.data_name(&[9; 16]), 0, 1).await });
+    let before = std::time::Instant::now();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(
+        before.elapsed() < Duration::from_millis(250),
+        "cache read blocked the runtime timer"
+    );
+    assert!(!read.is_finished());
+    release.join().unwrap();
+    held.await.unwrap().unwrap();
+    assert!(read.await.unwrap().unwrap().is_none());
+}
+#[tokio::test]
 async fn local_namespace_ack_precedes_remote_cas_and_barrier_publishes_all_operations() {
     let server = Server::new();
     let v = configured(&server).await;

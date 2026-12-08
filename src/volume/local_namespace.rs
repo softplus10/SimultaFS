@@ -121,7 +121,7 @@ impl Volume {
         let journal = self.journal().ok_or(Error::Invalid)?;
         let namespace = self.store.namespace_store().ok_or(Error::Invalid)?;
         let transaction = namespace.begin().await?.fork_workspace()?;
-        let (records, sequence) = journal.namespace_records()?;
+        let (records, sequence) = journal.blocking(|j| j.namespace_records()).await?;
         let local = Arc::new(LocalNamespace {
             admission: tokio::sync::Mutex::new(()),
             state: Mutex::new(State {
@@ -372,7 +372,11 @@ impl LocalNamespace {
             && matches!(kind, Kind::Publish { .. })
         {
             match super::persistent_writeback::marker(&loaded.body)? {
-                Some(intent) => self.journal.find_receipt(intent)?,
+                Some(intent) => {
+                    self.journal
+                        .blocking(move |j| j.find_receipt(intent))
+                        .await?
+                }
                 None => None,
             }
         } else {
@@ -415,7 +419,7 @@ impl LocalNamespace {
         })
     }
     /// Caller holds admission and checked the preparation version. No remote I/O.
-    pub fn admit(&self, mut prepared: Prepared) -> Result<(Reply, Arc<Record>)> {
+    pub async fn admit(&self, mut prepared: Prepared) -> Result<(Reply, Arc<Record>)> {
         let sequence = self
             .state
             .lock()
@@ -425,7 +429,10 @@ impl LocalNamespace {
             .ok_or(Error::TooLarge)?;
         prepared.record.sequence = sequence;
         let record = Arc::new(prepared.record);
-        self.journal.save_namespace(record.as_ref().clone())?;
+        let durable = record.as_ref().clone();
+        self.journal
+            .blocking(move |j| j.save_namespace(durable))
+            .await?;
         let mut state = self.state.lock().unwrap();
         state.sequence = sequence;
         state.version += 1;
@@ -559,11 +566,11 @@ impl LocalNamespace {
                 ids.push(entry.id);
             }
         }
-        self.journal.fail_namespace(
-            record.sequence,
-            ids,
-            format!("namespace publication conflict: {error}"),
-        )
+        let sequence = record.sequence;
+        let reason = format!("namespace publication conflict: {error}");
+        self.journal
+            .blocking(move |j| j.fail_namespace(sequence, ids, reason))
+            .await
     }
     pub async fn refresh_if_needed(&self, volume: &Volume, fresh: bool) -> Result<()> {
         let ttl = self.namespace.read_cache_ttl();
@@ -633,18 +640,19 @@ impl LocalNamespace {
                 continue;
             }
             for (record, error) in rejected {
-                self.journal.fail_namespace(
-                    record.sequence,
-                    record.affected.clone(),
-                    format!("namespace recovery conflict: {error}"),
-                )?;
+                let sequence = record.sequence;
+                let ids = record.affected.clone();
+                let reason = format!("namespace recovery conflict: {error}");
+                self.journal
+                    .blocking(move |j| j.fail_namespace(sequence, ids, reason))
+                    .await?;
             }
             let applied = records
                 .into_iter()
                 .filter(|r| r.sequence <= ledger)
                 .collect::<Vec<_>>();
             if !applied.is_empty() {
-                self.acknowledged(&applied)?;
+                self.acknowledged(&applied).await?;
             }
             let mut state = self.state.lock().unwrap();
             state.view = transaction;
@@ -678,9 +686,11 @@ impl LocalNamespace {
             PutResult::Conflict => Err(Error::Conflict),
         }
     }
-    pub fn acknowledged(&self, records: &[Arc<Record>]) -> Result<()> {
+    pub async fn acknowledged(&self, records: &[Arc<Record>]) -> Result<()> {
+        let sequences = records.iter().map(|r| r.sequence).collect();
         self.journal
-            .ack_namespace(records.iter().map(|r| r.sequence).collect())?;
+            .blocking(move |j| j.ack_namespace(sequences))
+            .await?;
         let mut state = self.state.lock().unwrap();
         for record in records {
             state.records.remove(&record.sequence);
@@ -709,14 +719,17 @@ struct LocalStore {
     base: Arc<dyn ObjectStore>,
 }
 impl LocalStore {
-    fn cached_data(&self, key: &str) -> Result<Option<Vec<u8>>> {
+    async fn cached_data(&self, key: &str) -> Result<Option<Vec<u8>>> {
         let Some((_, id)) = key.rsplit_once("/packs/") else {
             return Ok(None);
         };
         let Ok(id) = uuid::Uuid::parse_str(id) else {
             return Ok(None);
         };
-        self.local.journal.cached_object(id.into_bytes())
+        self.local
+            .journal
+            .blocking(move |j| j.cached_object(id.into_bytes()))
+            .await
     }
 }
 impl ObjectStore for LocalStore {
@@ -761,6 +774,7 @@ impl ObjectStore for LocalStore {
         Box::pin(async move {
             if let Some(bytes) = self
                 .cached_data(key)
+                .await
                 .map_err(|e| Box::new(e) as ConnectionError)?
             {
                 if bytes.len() > limit {
@@ -783,6 +797,7 @@ impl ObjectStore for LocalStore {
         Box::pin(async move {
             if let Some(bytes) = self
                 .cached_data(key)
+                .await
                 .map_err(|e| Box::new(e) as ConnectionError)?
             {
                 let start = usize::try_from(offset)?;
