@@ -92,13 +92,16 @@ async fn thirty_two_durable_files_use_independent_objects_and_one_root_commit() 
         file.write(0, &vec![i as u8; 4096]).await.unwrap();
     }
     let packs = server.state.pack_puts.load(Ordering::SeqCst);
-    let roots = server.state.root_puts.load(Ordering::SeqCst);
+    let namespace = v.store.namespace_store().unwrap();
+    let commits = namespace.metrics().commits;
     let mut refs = files.iter_mut().collect::<Vec<_>>();
     for result in FileSession::commit_small_batch(&mut refs, &[false; 32]).await {
         result.unwrap();
     }
     assert_eq!(server.state.pack_puts.load(Ordering::SeqCst) - packs, 32);
-    assert_eq!(server.state.root_puts.load(Ordering::SeqCst) - roots, 1);
+    // Heartbeats may publish control-only roots during a slow CI run. The batch
+    // must still linearize all 32 files through exactly one content commit.
+    assert_eq!(namespace.metrics().commits - commits, 1);
     assert_eq!(v.journal().unwrap().pending(), 0);
     let mut objects = BTreeSet::new();
     for (i, f) in files.iter().enumerate() {

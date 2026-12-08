@@ -1052,9 +1052,15 @@ async fn snapshots_rebase_while_independent_clients_continuously_publish_metadat
     )
     .await
     .unwrap();
-    let observer = Volume::open(c, prefix, b"snapshot rebase", None, WriterPolicy::default())
-        .await
-        .unwrap();
+    let observer = Volume::open(
+        c.clone(),
+        prefix.clone(),
+        b"snapshot rebase",
+        None,
+        WriterPolicy::default(),
+    )
+    .await
+    .unwrap();
     let id = volume
         .create(volume.root, "file", inode::FILE)
         .await
@@ -1099,12 +1105,16 @@ async fn snapshots_rebase_while_independent_clients_continuously_publish_metadat
         "capture must overlap the writer rather than only run after it finishes"
     );
     writing.await.unwrap();
-    // Physical GC is exclusive: stop the writer and drop all readers first.
+    // Offline maintenance fences every previous registration. Reopen readers.
+    drop(observer);
     volume
         .collect_garbage(GcOptions {
             delete: true,
             ..Default::default()
         })
+        .await
+        .unwrap();
+    let observer = Volume::open(c, prefix, b"snapshot rebase", None, WriterPolicy::default())
         .await
         .unwrap();
     for (info, body) in saved {
@@ -1165,7 +1175,7 @@ async fn gc_reclaims_over_100k_retired_objects_with_more_than_4096_live_inodes()
             .unwrap()
             .encode()
             .unwrap();
-        (name, bytes)
+        (volume.inode_name(&body.id).unwrap(), bytes)
     };
     let mut revisions = Vec::new();
     let mut parents = Vec::new();
@@ -1227,6 +1237,7 @@ async fn gc_reclaims_over_100k_retired_objects_with_more_than_4096_live_inodes()
         namespace.put(&name, bytes, Some(&root.etag)).await.unwrap(),
         PutResult::Applied(_)
     ));
+    drop(root); // offline sweep requires every previous reader handle closed
     let snapshot = volume
         .create_snapshot("large", SnapshotOptions::default())
         .await
@@ -1351,6 +1362,7 @@ async fn gc_prunes_more_than_1024_unreachable_logical_revisions_atomically() {
         .unwrap();
     assert_eq!(report.deleted_objects, 1350);
     assert_eq!(report.live_inodes, 2);
+    let namespace = namespace.with_empty_caches(); // new registration after exclusive maintenance
     let scan = namespace.begin().await.unwrap();
     for index in 0..1350 {
         assert!(
@@ -1523,7 +1535,7 @@ async fn canonical_revisions_rebase_across_root_collapse_without_reupload_and_su
         n.sweep_versions(&[snapshot_tree], None, 10000)
             .await
             .unwrap(),
-        1
+        5 // one old metadata page and four obsolete/prepared history objects
     );
     assert_eq!(
         frozen.get(&key, 8).await.unwrap().unwrap().bytes,

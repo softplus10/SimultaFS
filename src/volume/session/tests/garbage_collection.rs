@@ -293,6 +293,8 @@ async fn gc_preserves_partial_objects_through_index_promotion_and_deletes_last_r
     let loaded = v.load(id).await.unwrap();
     let mut reader = v.file(loaded, &server.cache).unwrap();
     assert_eq!(reader.read(0, expected.len()).await.unwrap(), expected);
+    drop(reader);
+    drop(file); // all handles are closed during exclusive offline maintenance
     assert_eq!(
         v.collect_garbage(sweep())
             .await
@@ -301,9 +303,11 @@ async fn gc_preserves_partial_objects_through_index_promotion_and_deletes_last_r
         0
     );
     assert!(server.state.objects.lock().unwrap().contains_key(&original));
+    let mut file = v.file(v.load(id).await.unwrap(), &server.cache).unwrap();
     file.write(0, &vec![9; 128 * 1024]).await.unwrap();
     file.commit().await.unwrap();
     assert!(server.state.objects.lock().unwrap().contains_key(&original));
+    drop(file);
     // A collapsing COW tree can leave unpublished intermediate pages. Offline
     // GC may sweep those, but must keep every currently referenced object.
     v.collect_garbage(sweep()).await.unwrap();
@@ -383,14 +387,18 @@ async fn volume_gc_keeps_shared_packs_until_the_last_inode_reference_is_removed(
     ));
     a.resize(0).unwrap();
     a.commit().await.unwrap();
+    let bid = b.base.body.id;
+    drop(a);
+    drop(b);
     v.collect_garbage(sweep()).await.unwrap();
     assert!(server.state.objects.lock().unwrap().contains_key(&name));
-    let mut reader = v
-        .file(v.load(b.base.body.id).await.unwrap(), &server.cache)
-        .unwrap();
+    let mut reader = v.file(v.load(bid).await.unwrap(), &server.cache).unwrap();
     assert_eq!(reader.read(0, 96 * 1024).await.unwrap(), vec![2; 96 * 1024]);
+    drop(reader);
+    let mut b = v.file(v.load(bid).await.unwrap(), &server.cache).unwrap();
     b.resize(0).unwrap();
     b.commit().await.unwrap();
+    drop(b);
     v.collect_garbage(sweep()).await.unwrap();
     assert!(!server.state.objects.lock().unwrap().contains_key(&name));
 }
