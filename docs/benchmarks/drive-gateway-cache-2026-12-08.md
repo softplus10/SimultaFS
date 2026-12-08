@@ -37,7 +37,8 @@ ordered inode B+Tree, so the earlier radix-to-B+Tree read gains are not measured
   server power loss cannot discard acknowledged cache state. A gateway used as
   primary storage needs a durable local commit protocol in addition to root CAS.
 - After verification, test clients and gateways stop and only disposable UUID
-  volumes/caches are removed. Remote flush/readback is a separate background run.
+  volumes/caches are removed. The separate [remote flush/readback run](drive-clustered-metadata-2026-12-08.md)
+  has also completed; it observes a slower cache-disabled first scan in one run.
 - Production already had a large upload backlog. A separate test volume was also
   draining in the background during both selected runs. These are single runs on
   a shared host/account/network, not controlled-WAN or p95 claims.
