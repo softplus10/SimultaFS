@@ -607,3 +607,44 @@ fn nested_queue_creation_is_private_and_does_not_chmod_existing_directories() {
     );
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[tokio::test]
+async fn small_spools_allocate_written_bytes_and_release_clean_buffers() {
+    let server = Server::new();
+    let (v, mut file) = configured(&server).await;
+    assert_eq!(file.spool.memory_len(), 0);
+    file.write(13, b"secret").await.unwrap();
+    assert_eq!(file.spool.memory_len(), 19);
+    file.resize(64 * 1024).unwrap();
+    assert_eq!(file.spool.memory_len(), 19);
+    file.resize(3).unwrap();
+    assert_eq!(file.spool.memory_len(), 3);
+    file.resize(64 * 1024).unwrap();
+    assert_eq!(file.read(13, 6).await.unwrap(), vec![0; 6]);
+    file.write(5, b"kept").await.unwrap();
+    file.commit().await.unwrap();
+    file.evict_clean_spool().unwrap();
+    assert_eq!(file.spool.memory_len(), 0);
+    assert_eq!(file.read(5, 4).await.unwrap(), b"kept");
+    let mut empty = v
+        .file(
+            v.create_inode([97; 16], FILE, Default::default())
+                .await
+                .unwrap(),
+            &server.cache,
+        )
+        .unwrap();
+    empty.commit().await.unwrap();
+    v.resources
+        .configure(crate::volume::resources::Limits {
+            memory_bytes: 256 * 1024,
+            spool_bytes: 1024 * 1024,
+        })
+        .unwrap();
+    let before = v.resources.usage().0;
+    let readers = (0..96)
+        .map(|_| v.file(empty.base.clone(), &server.cache).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(v.resources.usage().0, before);
+    assert!(readers.iter().all(|f| f.spool.memory_len() == 0));
+}
