@@ -110,7 +110,7 @@ pub(super) fn run(args: Args) -> Result<(), ConnectionError> {
         )
     );
     let persistent = writeback_cache_dir
-        .map(|dir| prepare_private_cache_dir(&dir))
+        .map(|dir| simultafs::volume::persistent_writeback::prepare_directory(&dir))
         .transpose()?;
     if let Some(dir) = &persistent
         && (dir.starts_with(&mountpoint) || dir == &cache)

@@ -243,6 +243,48 @@ fn atomic_create(directory: &Path, dir: &File, path: &Path, bytes: &[u8]) -> Res
 fn id_string(id: Id) -> String {
     uuid::Uuid::from_bytes(id).simple().to_string()
 }
+/// Prepare and durably create a private queue directory. Existing ancestors
+/// need only search permission; only newly created links require parent fsync.
+pub fn prepare_directory(path: &Path) -> Result<PathBuf> {
+    let absolute = std::path::absolute(path)?;
+    let mut missing = Vec::new();
+    let mut ancestor = absolute.as_path();
+    loop {
+        match fs::symlink_metadata(ancestor) {
+            Ok(_) => break,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                missing.push(ancestor.to_path_buf());
+                ancestor = ancestor.parent().ok_or(Error::Invalid)?;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    for directory in missing.iter().rev() {
+        match DirBuilder::new().mode(0o700).create(directory) {
+            Ok(()) => {
+                File::open(directory)?.sync_all()?;
+                File::open(directory.parent().ok_or(Error::Invalid)?)?.sync_all()?;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    let validate = |path: &Path| -> Result<()> {
+        let m = fs::symlink_metadata(path)?;
+        if !m.is_dir()
+            || m.file_type().is_symlink()
+            || m.uid() != unsafe { libc::geteuid() }
+            || m.mode() & 0o077 != 0
+        {
+            return Err(Error::Other("writeback directory must be a private real directory owned by this user (chmod 700)".into()));
+        }
+        Ok(())
+    };
+    validate(&absolute)?;
+    let canonical = absolute.canonicalize()?;
+    validate(&canonical)?;
+    Ok(canonical)
+}
 impl Journal {
     fn build(volume: &Volume, options: Options) -> Result<Arc<Self>> {
         if options.destination.is_empty()
@@ -251,26 +293,7 @@ impl Journal {
         {
             return Err(Error::Invalid);
         }
-        if !options.directory.exists() {
-            DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(&options.directory)?;
-        }
-        let m = fs::symlink_metadata(&options.directory)?;
-        if !m.is_dir()
-            || m.file_type().is_symlink()
-            || m.uid() != unsafe { libc::geteuid() }
-            || m.mode() & 0o077 != 0
-        {
-            return Err(Error::Other(
-                "writeback directory must be private and owned by this user (chmod 700)".into(),
-            ));
-        }
-        let directory = options.directory.canonicalize()?;
-        for parent in directory.ancestors() {
-            File::open(parent)?.sync_all()?;
-        }
+        let directory = prepare_directory(&options.directory)?;
         let dir = File::open(&directory)?;
         let lock = OpenOptions::new()
             .read(true)

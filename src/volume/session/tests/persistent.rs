@@ -565,3 +565,45 @@ async fn encrypted_write_yields_the_single_runtime_thread_while_sqlite_is_busy()
     let mut file = write.await.unwrap();
     file.commit().await.unwrap();
 }
+
+#[tokio::test]
+async fn existing_private_queue_needs_no_read_permission_on_its_ancestors() {
+    use std::os::unix::fs::PermissionsExt;
+    let server = Server::new();
+    let (v, _) = server.file_with_single_record_packs(128 * 1024).await;
+    let parent = server.cache.join("search-only");
+    let path = parent.join("private");
+    std::fs::create_dir_all(&path).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o111)).unwrap();
+    let result = v.enable_persistent_writeback(Options {
+        directory: path,
+        destination: server.endpoint.clone(),
+        max_bytes: 1024 * 1024,
+    });
+    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+    result.unwrap();
+}
+#[test]
+fn nested_queue_creation_is_private_and_does_not_chmod_existing_directories() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = std::env::temp_dir().join(format!(
+        "simultafs-durable-dir-{}",
+        uuid::Uuid::from_bytes(crypto::random_uuid().unwrap())
+    ));
+    let path = root.join("a/b");
+    crate::volume::persistent_writeback::prepare_directory(&path).unwrap();
+    for p in [&root, &root.join("a"), &path] {
+        assert_eq!(
+            std::fs::metadata(p).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+    }
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(crate::volume::persistent_writeback::prepare_directory(&path).is_err());
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o755
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
