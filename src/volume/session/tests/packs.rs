@@ -44,7 +44,7 @@ async fn separated_patches_share_one_uuid_pack_and_keep_nonce_in_record_headers(
 }
 
 #[tokio::test]
-async fn concurrent_inodes_share_a_pack_and_each_reads_only_its_own_authenticated_record() {
+async fn concurrent_inodes_use_independent_objects_and_each_reads_its_own_authenticated_record() {
     let server = Server::new();
     let (v, mut a) = server.file_with_single_record_packs(1024 * 1024).await;
     let mut b = v
@@ -61,11 +61,12 @@ async fn concurrent_inodes_share_a_pack_and_each_reads_only_its_own_authenticate
     let (x, y) = tokio::join!(a.commit(), b.commit());
     x.unwrap();
     y.unwrap();
-    assert_eq!(server.state.pack_puts.load(Ordering::SeqCst) - puts, 1);
+    assert_eq!(server.state.pack_puts.load(Ordering::SeqCst) - puts, 2);
     let pa = pieces(&a.base.body).remove(0);
     let pb = pieces(&b.base.body).remove(0);
-    assert_eq!(pa.object, pb.object);
-    assert_ne!(pa.record_offset, pb.record_offset);
+    assert_ne!(pa.object, pb.object);
+    assert_eq!(pa.record_offset, 0);
+    assert_eq!(pb.record_offset, 0);
     let before = server.state.pack_get_bytes.load(Ordering::SeqCst);
     let mut reader = v
         .file(v.load(b.base.body.id).await.unwrap(), &server.cache)
@@ -89,7 +90,7 @@ async fn concurrent_inodes_share_a_pack_and_each_reads_only_its_own_authenticate
 }
 
 #[tokio::test]
-async fn one_inode_cas_failure_does_not_delete_shared_data_or_fail_the_other_inode() {
+async fn one_inode_cas_failure_does_not_delete_data_or_fail_the_other_inode() {
     let server = Server::new();
     let (v, mut a) = server.file_with_single_record_packs(1024 * 1024).await;
     let mut b = v
@@ -127,8 +128,8 @@ async fn one_inode_cas_failure_does_not_delete_shared_data_or_fail_the_other_ino
     );
     assert_eq!(server.state.delete_started.load(Ordering::SeqCst), 0);
     b.commit().await.unwrap();
-    assert_eq!(pieces(&b.base.body)[0].object, object);
-    assert_eq!(server.state.pack_puts.load(Ordering::SeqCst) - puts, 1);
+    assert_ne!(pieces(&b.base.body)[0].object, object);
+    assert_eq!(server.state.pack_puts.load(Ordering::SeqCst) - puts, 2);
     let mut reader = v
         .file(v.load(b.base.body.id).await.unwrap(), &server.cache)
         .unwrap();
@@ -136,7 +137,7 @@ async fn one_inode_cas_failure_does_not_delete_shared_data_or_fail_the_other_ino
 }
 
 #[tokio::test]
-async fn failed_shared_upload_is_reported_to_all_inodes_and_retry_preserves_local_bytes() {
+async fn independent_upload_failures_preserve_each_inodes_local_bytes() {
     let server = Server::new();
     let (v, mut a) = server.file_with_single_record_packs(1024 * 1024).await;
     let mut b = v
@@ -167,7 +168,7 @@ async fn failed_shared_upload_is_reported_to_all_inodes_and_retry_preserves_loca
     let (x, y) = tokio::join!(a.commit(), b.commit());
     x.unwrap();
     y.unwrap();
-    assert_eq!(
+    assert_ne!(
         pieces(&a.base.body)[0].object,
         pieces(&b.base.body)[0].object
     );

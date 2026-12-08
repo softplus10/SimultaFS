@@ -1,4 +1,5 @@
-//! One mount-local publication lane. Replies follow the root CAS, never staging.
+//! One publication lane. Default replies follow root CAS; opt-in durable local
+//! records acknowledge their WAL commit and publish through the same lane.
 use super::*;
 use crate::format::metadata::Metadata;
 use std::{
@@ -11,6 +12,7 @@ type Id = [u8; 16];
 /// Admission bound. Full queues make callers wait for space instead of failing:
 /// a rejected background publication would otherwise latch a writeback error.
 const PENDING_LIMIT: usize = 256;
+#[derive(Clone)]
 pub(crate) enum Mutation {
     Create {
         parent: Id,
@@ -52,8 +54,10 @@ pub(crate) enum Mutation {
     },
     /// Built by `Volume::prepare_publish`; its revisions are already uploaded.
     Publish(Box<PreparedPublish>),
+    Local(Arc<super::local_namespace::Record>),
     Barrier,
 }
+#[derive(Clone)]
 pub(crate) struct PreparedPublish {
     pub(super) loaded: Loaded,
     pub(super) writes: Vec<crate::storage::namespace::PreparedWrite>,
@@ -101,6 +105,7 @@ struct State {
     pending: VecDeque<Ticket>,
     closing: bool,
     stopped: bool,
+    local_queued_at: Option<tokio::time::Instant>,
 }
 pub struct CommitQueue {
     volume: Weak<Volume>,
@@ -133,6 +138,22 @@ impl Volume {
             space: Notify::new(),
             writeback: Mutex::new(Weak::new()),
         });
+        if let Some(local) = self.local_namespace() {
+            for record in local.pending() {
+                let (sender, _) = oneshot::channel();
+                let mut state = queue.state.lock().unwrap();
+                state
+                    .local_queued_at
+                    .get_or_insert_with(tokio::time::Instant::now);
+                state.pending.push_back(Ticket {
+                    operation: Mutation::Local(record),
+                    sender,
+                    baseline: None,
+                    failure: None,
+                    flush_pending: false,
+                });
+            }
+        }
         *slot = Some(queue.clone());
         Ok(queue)
     }
@@ -148,8 +169,81 @@ impl CommitQueue {
         operation: Mutation,
     ) -> Result<oneshot::Receiver<Result<Reply>>> {
         let (sender, receiver) = oneshot::channel();
+        if let Some(volume) = self.volume.upgrade()
+            && let Some(local) = volume.local_namespace()
+            && !matches!(operation, Mutation::Barrier)
+        {
+            loop {
+                let changed = local.busy_changed.notified();
+                if let Mutation::Publish(p) = &operation
+                    && p.loaded.body.size()? > super::persistent_writeback::SMALL_FILE_LIMIT as u64
+                {
+                    let _admission = local.admission.lock().await;
+                    if self.state.lock().unwrap().closing {
+                        return Err(Error::Other("commit queue stopped".into()));
+                    }
+                    if local.busy([p.loaded.body.id]) {
+                        drop(_admission);
+                        changed.await;
+                        continue;
+                    }
+                    local.begin_direct(p.loaded.body.id);
+                    self.state.lock().unwrap().pending.push_back(Ticket {
+                        operation,
+                        sender,
+                        baseline: None,
+                        failure: None,
+                        flush_pending: false,
+                    });
+                    self.changed.notify_one();
+                    return Ok(receiver);
+                }
+                let (version, prepared) = local.prepare(&volume, operation.clone()).await;
+                let _admission = local.admission.lock().await;
+                if self.state.lock().unwrap().closing {
+                    return Err(Error::Other("commit queue stopped".into()));
+                }
+                if !local.version_matches(version) {
+                    continue;
+                }
+                let prepared = prepared?;
+                if local.prepared_busy(&prepared) {
+                    drop(_admission);
+                    changed.await;
+                    continue;
+                }
+                let (reply, record) = local.admit(prepared).await?;
+                let (dummy, _) = oneshot::channel();
+                let mut state = self.state.lock().unwrap();
+                state
+                    .local_queued_at
+                    .get_or_insert_with(tokio::time::Instant::now);
+                state.pending.push_back(Ticket {
+                    operation: Mutation::Local(record),
+                    sender: dummy,
+                    baseline: None,
+                    failure: None,
+                    flush_pending: false,
+                });
+                drop(state);
+                let _ = sender.send(Ok(reply));
+                self.changed.notify_one();
+                return Ok(receiver);
+            }
+        }
         let metadata = !matches!(operation, Mutation::Publish(_) | Mutation::Barrier);
+        // A new name does not depend on another file's pending data. With a
+        // durable local queue, let those closes reach the normal pack batch
+        // deadline instead of forcing one tiny pack at every sequential CREATE.
+        let independent_create = matches!(
+            operation,
+            Mutation::Create { .. } | Mutation::Symlink { .. }
+        ) && self
+            .volume
+            .upgrade()
+            .is_some_and(|v| v.persistent_writeback_enabled());
         let flush_pending = metadata
+            && !independent_create
             && self
                 .writeback
                 .lock()
@@ -193,8 +287,19 @@ impl CommitQueue {
     pub async fn barrier(&self) -> Result<()> {
         self.submit(Mutation::Barrier).await?.done()
     }
+    pub(super) fn is_stopped(&self) -> bool {
+        self.state.lock().unwrap().stopped
+    }
     pub async fn shutdown(&self) {
-        self.state.lock().unwrap().closing = true;
+        {
+            let volume = self.volume.upgrade();
+            let local = volume.as_ref().and_then(|v| v.local_namespace());
+            let _admission = match &local {
+                Some(l) => Some(l.admission.lock().await),
+                None => None,
+            };
+            self.state.lock().unwrap().closing = true;
+        }
         self.changed.notify_one();
         self.space.notify_waiters();
         loop {
@@ -208,6 +313,39 @@ impl CommitQueue {
     pub async fn run(self: Arc<Self>) {
         loop {
             let notified = self.changed.notified();
+            if self
+                .volume
+                .upgrade()
+                .is_some_and(|v| v.local_namespace().is_some())
+            {
+                let delay = self
+                    .writeback
+                    .lock()
+                    .unwrap()
+                    .upgrade()
+                    .map(|w| w.batch_policy().0)
+                    .unwrap_or(std::time::Duration::from_secs(2));
+                let deadline = {
+                    let state = self.state.lock().unwrap();
+                    if !state.closing
+                        && state.pending.len() < 32
+                        && state
+                            .pending
+                            .iter()
+                            .all(|t| matches!(t.operation, Mutation::Local(_)))
+                    {
+                        state.local_queued_at.map(|at| at + delay)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(deadline) = deadline
+                    && deadline > tokio::time::Instant::now()
+                {
+                    let _ = tokio::time::timeout_at(deadline, self.changed.notified()).await;
+                    continue;
+                }
+            }
             let mut batch = {
                 let mut state = self.state.lock().unwrap();
                 if state.pending.is_empty() && state.closing {
@@ -216,6 +354,9 @@ impl CommitQueue {
                     return;
                 }
                 let count = state.pending.len().min(32);
+                if count == state.pending.len() {
+                    state.local_queued_at = None;
+                }
                 state.pending.drain(..count).collect::<Vec<_>>()
             };
             if !batch.is_empty() {
@@ -231,11 +372,60 @@ impl CommitQueue {
             };
             match result {
                 Ok(results) => {
+                    if let Some(volume) = self.volume.upgrade()
+                        && let Some(local) = volume.local_namespace()
+                    {
+                        for ticket in &batch {
+                            if let Mutation::Publish(p) = &ticket.operation {
+                                local.end_direct(p.loaded.body.id);
+                            }
+                        }
+                    }
                     for (ticket, result) in batch.into_iter().zip(results) {
                         let _ = ticket.sender.send(result);
                     }
                 }
                 Err(error) => {
+                    if let Some(volume) = self.volume.upgrade()
+                        && let Some(local) = volume.local_namespace()
+                    {
+                        let _ = local.rebuild(&volume, true).await;
+                        let closing =
+                            {
+                                let mut state = self.state.lock().unwrap();
+                                let closing = state.closing;
+                                for ticket in batch.into_iter().rev() {
+                                    match &ticket.operation {
+                                        Mutation::Local(_) if !closing => {
+                                            state.pending.push_front(ticket)
+                                        }
+                                        Mutation::Publish(p) => {
+                                            local.end_direct(p.loaded.body.id);
+                                            let _ = ticket.sender.send(Err(error
+                                                .clone_preserving_errno("namespace publication")));
+                                        }
+                                        _ => {
+                                            let _ = ticket.sender.send(Err(error
+                                                .clone_preserving_errno("namespace publication")));
+                                        }
+                                    }
+                                }
+                                state.local_queued_at = Some(tokio::time::Instant::now());
+                                if closing {
+                                    state.stopped = true;
+                                    if let Some(w) = self.writeback.lock().unwrap().upgrade() {
+                                        w.fail_shutdown(error);
+                                    }
+                                }
+                                closing
+                            };
+                        if closing {
+                            self.changed.notify_waiters();
+                            return;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                        continue;
+                    }
                     for ticket in batch {
                         let _ = ticket
                             .sender
@@ -246,6 +436,16 @@ impl CommitQueue {
         }
     }
     async fn commit(&self, volume: &Volume, batch: &mut Vec<Ticket>) -> Result<Vec<Result<Reply>>> {
+        // This single worker has already completed every earlier publication.
+        // A clean local barrier proves ordering, not that no foreign client has
+        // subsequently committed; it does not need another remote root GET.
+        if volume.local_namespace().is_some()
+            && batch
+                .iter()
+                .all(|t| matches!(t.operation, Mutation::Barrier))
+        {
+            return Ok(batch.iter().map(|_| Ok(Reply::Done)).collect());
+        }
         let namespace = volume.store.namespace_store().ok_or(Error::Invalid)?;
         for attempt in 0..NAMESPACE_ATTEMPTS {
             if attempt == 0 && batch.iter().any(|ticket| ticket.flush_pending) {
@@ -288,6 +488,12 @@ impl CommitQueue {
                 self.space.notify_waiters();
             }
             let view = volume.view(transaction.clone());
+            let local = volume.local_namespace();
+            let ledger = if let Some(local) = &local {
+                local.read_ledger(&view).await?
+            } else {
+                0
+            };
             let mut results = Vec::new();
             let mut owners: BTreeMap<String, Vec<usize>> = BTreeMap::new();
             let mut split = None;
@@ -313,6 +519,31 @@ impl CommitQueue {
                 }
                 results.push(result);
             }
+            if let Some(local) = &local {
+                if optimistic && results.iter().any(Result::is_err) {
+                    continue;
+                }
+                for (ticket, result) in batch.iter().zip(&results) {
+                    if let (Mutation::Local(record), Err(error)) = (&ticket.operation, result) {
+                        local.reject(&view, record, error).await?;
+                    }
+                }
+                if let Some(sequence) = batch
+                    .iter()
+                    .take(results.len())
+                    .filter_map(|t| {
+                        if let Mutation::Local(r) = &t.operation {
+                            Some(r.sequence)
+                        } else {
+                            None
+                        }
+                    })
+                    .max()
+                    && sequence > ledger
+                {
+                    local.write_ledger(&view, sequence).await?;
+                }
+            }
             // Return a final staged inode, including later link/attribute edits.
             for result in &mut results {
                 if let Ok(Reply::Loaded(loaded)) = result {
@@ -330,6 +561,21 @@ impl CommitQueue {
             }
             match namespace.commit(&transaction).await {
                 Ok(true) => {
+                    if let Some(local) = &local {
+                        let records = batch
+                            .iter()
+                            .take(results.len())
+                            .filter_map(|t| {
+                                if let Mutation::Local(r) = &t.operation {
+                                    Some(r.clone())
+                                } else {
+                                    None
+                                }
+                            })
+                            .collect::<Vec<_>>();
+                        local.acknowledged(&records).await?;
+                        local.rebuild(volume, false).await?;
+                    }
                     if let Some(index) = split {
                         let tail = batch.split_off(index);
                         let mut state = self.state.lock().unwrap();
@@ -345,8 +591,9 @@ impl CommitQueue {
                     }
                 }
                 Err(error) => {
-                    if let Some(failure) =
-                        error.downcast_ref::<crate::storage::namespace::RevisionUploadFailure>()
+                    if local.is_none()
+                        && let Some(failure) =
+                            error.downcast_ref::<crate::storage::namespace::RevisionUploadFailure>()
                         && let Some(indices) = owners.get(&failure.key)
                     {
                         for &i in indices {
@@ -428,6 +675,34 @@ async fn apply(
             }
             Reply::inode(prepared.loaded.clone())
         }
+        Local(record) => {
+            let local = view.local.as_ref().ok_or(Error::Invalid)?;
+            if local.read_ledger(view).await? >= record.sequence {
+                Reply::Done
+            } else {
+                local.replay_remote(view, transaction, record).await?
+            }
+        }
         Barrier => Reply::Done,
     })
+}
+
+pub(super) async fn apply_local(
+    view: &Volume,
+    transaction: &crate::storage::namespace::Transaction,
+    operation: Mutation,
+) -> Result<Reply> {
+    let (sender, _) = oneshot::channel();
+    Box::pin(apply(
+        view,
+        transaction,
+        &mut Ticket {
+            operation,
+            sender,
+            baseline: None,
+            failure: None,
+            flush_pending: false,
+        },
+    ))
+    .await
 }

@@ -1,4 +1,4 @@
-//! Mount-local immutable UUID packs shared by concurrently committing inodes.
+//! Immutable UUID objects. A new object contains records from one inode only.
 //! Records retain their data context, independent nonce/tag and authenticated offset.
 use super::{Error, Loaded, Piece, Result, Volume, resources};
 use crate::{
@@ -19,6 +19,7 @@ pub(super) struct RecordSnapshot {
     pub offset: u64,
     pub bytes: Zeroizing<Vec<u8>>,
     pub memory: resources::Memory,
+    pub journal_receipt: Option<super::persistent_writeback::Receipt>,
 }
 struct Record {
     piece: Piece,
@@ -27,6 +28,8 @@ struct Record {
 }
 struct Pack {
     id: [u8; 16],
+    inode: [u8; 16],
+    owner: Option<super::persistent_writeback::Receipt>,
     plaintext_bytes: usize,
     encoded_bytes: u32,
     records: Vec<Record>,
@@ -66,6 +69,10 @@ impl PackWriter {
             return Err(Error::Invalid);
         }
         let nonce_size = crypto::encryption::nonce_size(&base.suite)?;
+        let owner = snapshots[0].journal_receipt;
+        if snapshots.iter().any(|s| s.journal_receipt != owner) {
+            return Err(Error::Invalid);
+        }
         // Allocate all record capabilities before changing the pending pack. An
         // RNG failure must not strand an earlier submission or its receipt.
         let contexts = snapshots
@@ -79,16 +86,19 @@ impl PackWriter {
             .collect::<Result<Vec<_>>>()?;
         let fresh_id = crypto::random_uuid()?;
         let mut pending = self.pending.lock().unwrap();
-        let previous = if pending
-            .as_ref()
-            .is_some_and(|p| !Self::fits(p, bytes, snapshots.len(), volume.writer.pack_size))
-        {
+        let previous = if pending.as_ref().is_some_and(|p| {
+            p.inode != base.body.id
+                || p.owner != owner
+                || !Self::fits(p, bytes, snapshots.len(), volume.writer.pack_size)
+        }) {
             pending.take()
         } else {
             None
         };
         let pack = pending.get_or_insert_with(|| Pack {
             id: fresh_id,
+            inode: base.body.id,
+            owner,
             plaintext_bytes: 0,
             encoded_bytes: 0,
             records: vec![],
@@ -163,6 +173,8 @@ impl PackWriter {
             let result = async {
                 let name = volume.data_name(&pack.id);
                 let fs = volume.fs_id;
+                let journal_owner = pack.owner;
+                let object_id = pack.id;
                 let encrypt_name = name.clone();
                 let (bytes, _memory) = tokio::task::spawn_blocking(move || {
                     let mut encoded = Vec::with_capacity(pack.encoded_bytes as usize);
@@ -188,8 +200,26 @@ impl PackWriter {
                     Ok::<_, Error>((encoded, memory))
                 })
                 .await??;
+                if volume.local_namespace().is_some()
+                    && let Some(owner) = journal_owner
+                {
+                    let journal = volume.journal().ok_or(Error::Invalid)?;
+                    let _work = volume
+                        .resources
+                        .work_memory(bytes.len() as u64 * 2 + 4096)?;
+                    let cached = bytes.clone();
+                    tokio::task::spawn_blocking(move || {
+                        journal.cache_object(object_id, owner, cached)
+                    })
+                    .await??;
+                }
                 match volume.store.put_data(&name, bytes, None).await? {
-                    PutResult::Applied(_) => Ok(()),
+                    PutResult::Applied(_) => {
+                        if let Some(journal) = volume.journal() {
+                            journal.uploaded(object_id);
+                        }
+                        Ok(())
+                    }
                     PutResult::Conflict => {
                         Err(Error::Other("immutable UUID pack collision".into()))
                     }

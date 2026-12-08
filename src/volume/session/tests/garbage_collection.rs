@@ -338,9 +338,43 @@ async fn volume_gc_keeps_shared_packs_until_the_last_inode_reference_is_removed(
     let (x, y) = tokio::join!(a.commit(), b.commit());
     x.unwrap();
     y.unwrap();
-    let pa = pieces(&a.base.body)[0].object;
-    assert_eq!(pa, pieces(&b.base.body)[0].object);
-    let name = v.data_name(&pa);
+    // Construct an old two-inode pack explicitly. New writers isolate inodes,
+    // but GC must continue preserving legacy multi-record shared objects.
+    let id = crypto::random_uuid().unwrap();
+    let name = v.data_name(&id);
+    let mut encoded = Vec::new();
+    for (file, value) in [(&mut a, 1u8), (&mut b, 2u8)] {
+        let mut piece = pieces(&file.base.body)[0].clone();
+        piece.object = id;
+        piece.record_offset = encoded.len() as u32;
+        let context = crate::format::data_chunk::RecordContext {
+            filesystem_id: &v.fs_id,
+            data_id: &piece.data.id,
+            object_key: &name,
+            offset: piece.record_offset,
+        };
+        encoded.extend(
+            objects::seal_record(
+                &SecretKey::from_bytes(piece.data.key),
+                &context,
+                &file.base.suite,
+                &vec![value; 96 * 1024],
+            )
+            .unwrap(),
+        );
+        let mut body = file.base.body.clone();
+        let inode::InodeContent::Chunks(chunks) = &mut body.content else {
+            panic!("chunked fixture")
+        };
+        chunks.extents = vec![piece];
+        body.generation += 1;
+        let loaded = v.publish_file(&file.base, body).await.unwrap();
+        *file = v.file(loaded, &server.cache).unwrap();
+    }
+    assert!(matches!(
+        v.store.put_data(&name, encoded, None).await.unwrap(),
+        PutResult::Applied(_)
+    ));
     a.resize(0).unwrap();
     a.commit().await.unwrap();
     v.collect_garbage(sweep()).await.unwrap();

@@ -134,6 +134,14 @@ impl Drop for Waiter {
 }
 
 impl Writeback {
+    pub(crate) fn batch_policy(&self) -> (Duration, usize) {
+        let state = self.state.lock().unwrap();
+        (state.delay, state.batch_files)
+    }
+    pub(crate) fn fail_shutdown(&self, error: Error) {
+        self.state.lock().unwrap().fatal = Some(Arc::new(error));
+        self.changed.notify_waiters();
+    }
     /// Metadata already queued for publication also drains ready close writes.
     pub(crate) fn request_flush(&self) -> bool {
         let mut state = self.state.lock().unwrap();

@@ -65,6 +65,12 @@ impl S3Filesystem {
                 polling.poll_once().await;
             }
         });
+        if volume.local_namespace_enabled() {
+            let recovered = runtime.block_on(volume.recover_persistent_writeback(&cache))?;
+            log::info!(
+                "recovered {recovered} encrypted pending file generations; conflicts remain isolated"
+            );
+        }
         Ok(Self {
             volume,
             runtime,
@@ -215,7 +221,20 @@ impl S3Filesystem {
             Some(loaded) => loaded,
             None => self.runtime.block_on(self.inode_cache.open(node.id))?,
         };
-        let candidate = Arc::new(Mutex::new(self.volume.file(loaded, &self.cache)?));
+        let candidate = match self
+            .runtime
+            .block_on(self.volume.open_file(loaded, &self.cache))
+        {
+            Ok(candidate) => Arc::new(Mutex::new(candidate)),
+            Err(error) => {
+                // Another first opener may have installed and dirtied the
+                // shared session while this opener loaded its baseline.
+                if let Some(session) = self.active_session(&node.id) {
+                    return Ok((session, true));
+                }
+                return Err(error);
+            }
+        };
         loop {
             let mut handles = self.handles.lock().unwrap();
             if let Some(session) = handles.active_session(&node.id) {
@@ -409,7 +428,12 @@ impl S3Filesystem {
 
     pub(super) fn commit(&self, fh: FileHandle) -> Result<(), Error> {
         let (id, _session) = self.writeback_handle(fh)?;
-        self.runtime.block_on(self.writeback.sync(id))
+        self.volume.check_file_usable(id)?;
+        self.runtime.block_on(self.writeback.sync(id))?;
+        if self.volume.local_namespace_enabled() {
+            self.runtime.block_on(self.commits.barrier())?;
+        }
+        self.volume.check_file_usable(id)
     }
 
     fn writeback_handle(&self, fh: FileHandle) -> Result<([u8; 16], Session), Error> {
@@ -418,6 +442,8 @@ impl S3Filesystem {
 
     pub(super) fn flush(&self, fh: FileHandle) -> Result<(), Error> {
         let (id, session) = self.writeback_handle(fh)?;
+        // Eligible writes/truncates/attributes already checkpoint before their
+        // replies. Close must not wait on an inode mutex held by network I/O.
         self.writeback.submit(id, &session)
     }
 
@@ -428,10 +454,18 @@ impl S3Filesystem {
     pub(super) fn shutdown(&self) {
         self.shutdown.begin(crate::shutdown::Phase::Writeback);
         self.poller.abort();
-        if let Err(error) = self.runtime.block_on(self.writeback.shutdown()) {
-            log::error!("mount shutdown has uncommitted data: {error}");
-        }
+        let drained = match self.runtime.block_on(self.writeback.shutdown()) {
+            Ok(()) => true,
+            Err(error) => {
+                log::error!("mount shutdown has uncommitted data: {error}");
+                false
+            }
+        };
         self.runtime.block_on(self.commits.shutdown());
+        if drained && let Err(error) = self.runtime.block_on(self.volume.retire_writeback_ledger())
+        {
+            log::warn!("could not retire empty writeback receipt; retained safely: {error}");
+        }
     }
 }
 

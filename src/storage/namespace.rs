@@ -138,7 +138,7 @@ struct Value {
 #[derive(Clone, Default)]
 struct Staging {
     reads: BTreeMap<String, Option<Reference>>,
-    writes: BTreeMap<String, Option<Value>>,
+    writes: BTreeMap<String, Option<Arc<Value>>>,
     bytes: usize,
     full_scan: bool,
     delete_budget: usize,
@@ -159,8 +159,12 @@ pub struct Transaction {
     snapshot: Snapshot,
     id: [u8; 16],
     stage: Mutex<Staging>,
+    workspace: bool,
 }
 impl Transaction {
+    pub(crate) fn generation(&self) -> u64 {
+        self.snapshot.root.generation
+    }
     pub(crate) fn savepoint(&self) -> Savepoint {
         Savepoint(self.stage.lock().unwrap().clone())
     }
@@ -370,6 +374,7 @@ impl NamespaceStore {
             snapshot: self.snapshot("begin").await?,
             id: crypto::random_uuid()?,
             stage: Mutex::default(),
+            workspace: false,
         }))
     }
     fn remember_root(&self, snapshot: Snapshot, checked_at: std::time::Instant) {
@@ -391,6 +396,9 @@ impl NamespaceStore {
             .read_cache_ms
             .store(ttl.as_millis().try_into()?, Ordering::Relaxed);
         Ok(())
+    }
+    pub(crate) fn read_cache_ttl(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.inner.read_cache_ms.load(Ordering::Relaxed))
     }
     fn cached_read_root(&self) -> Option<Snapshot> {
         let millis = self.inner.read_cache_ms.load(Ordering::Relaxed);
@@ -436,6 +444,7 @@ impl NamespaceStore {
                 snapshot,
                 id: crypto::random_uuid()?,
                 stage: Mutex::default(),
+                workspace: false,
             })),
             None => self.begin().await,
         }
@@ -735,6 +744,9 @@ impl NamespaceStore {
     /// Publish staged metadata atomically. False means the read set changed and
     /// the complete high-level operation must rerun against a fresh snapshot.
     pub async fn commit(&self, transaction: &Transaction) -> Result<bool> {
+        if transaction.workspace {
+            return Err("local workspace must be published through its durable journal".into());
+        }
         if !Arc::ptr_eq(&self.inner, &transaction.owner.inner) {
             return Err("transaction belongs to another namespace".into());
         }
@@ -832,11 +844,18 @@ impl NamespaceStore {
                                     .insert(&name, &bytes, &etag);
                                 Ok::<(), ConnectionError>(())
                             }
-                            PutResult::Conflict => Err(Box::new(RevisionUploadFailure {
-                                key: logical_key,
-                                source: "immutable namespace value collision".into(),
-                            })
-                                as ConnectionError),
+                            PutResult::Conflict => {
+                                let existing =
+                                    owner.inner.base.get_immutable(&name, bytes.len()).await?;
+                                if existing.is_some_and(|o| o.bytes == bytes) {
+                                    Ok(())
+                                } else {
+                                    Err(Box::new(RevisionUploadFailure {
+                                        key: logical_key,
+                                        source: "immutable namespace value collision".into(),
+                                    }) as ConnectionError)
+                                }
+                            }
                         }
                     });
                     changes.insert(
@@ -1117,8 +1136,133 @@ impl NamespaceStore {
     }
 }
 impl Transaction {
+    /// Copy-on-write local namespace view. It can never be committed directly.
+    pub(crate) fn fork_workspace(&self) -> Result<Arc<Self>> {
+        let mut stage = self.stage.lock().unwrap().clone();
+        stage.closed = false;
+        stage.full_scan = false;
+        stage.reads.clear();
+        Ok(Arc::new(Self {
+            owner: self.owner.clone(),
+            snapshot: self.snapshot.clone(),
+            id: crypto::random_uuid()?,
+            stage: Mutex::new(stage),
+            workspace: true,
+        }))
+    }
+    pub(crate) fn export_since(&self, point: &Savepoint) -> Vec<PreparedWrite> {
+        let stage = self.stage.lock().unwrap();
+        stage
+            .writes
+            .keys()
+            .chain(point.0.writes.keys())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .filter_map(|key| {
+                let old = point.0.writes.get(key).and_then(|v| v.as_ref());
+                let current = stage.writes.get(key).and_then(|v| v.as_ref());
+                if old.map(|v| v.reference.id) == current.map(|v| v.reference.id) {
+                    return None;
+                }
+                let expected = point
+                    .0
+                    .writes
+                    .get(key)
+                    .map(|v| v.as_ref().map(|v| v.reference.etag()))
+                    .unwrap_or_else(|| {
+                        stage
+                            .reads
+                            .get(key)
+                            .and_then(|v| v.as_ref().map(Reference::etag))
+                    });
+                let key = format!("{}{}", self.owner.inner.prefix, key);
+                Some(match current {
+                    Some(v) => PreparedWrite::Put {
+                        key,
+                        reference: v.reference.clone(),
+                        bytes: v.object.bytes.clone(),
+                        expected,
+                    },
+                    None => PreparedWrite::Delete { key, expected },
+                })
+            })
+            .collect()
+    }
+    pub(crate) async fn replace_journaled(&self, writes: &[PreparedWrite]) -> Result<()> {
+        for write in writes {
+            let key = match write {
+                PreparedWrite::Put { key, .. } | PreparedWrite::Delete { key, .. } => key,
+            };
+            let expected = self
+                .current(self.owner.relative(key)?)
+                .await?
+                .map(|r| r.etag());
+            match write {
+                PreparedWrite::Put {
+                    key,
+                    reference,
+                    bytes,
+                    ..
+                } => {
+                    if matches!(
+                        self.stage_value(key, bytes.clone(), expected.as_deref(), Some(reference))
+                            .await?,
+                        PutResult::Conflict
+                    ) {
+                        return Err("staged namespace replacement changed".into());
+                    }
+                    if let Some(Some(v)) = self
+                        .stage
+                        .lock()
+                        .unwrap()
+                        .writes
+                        .get_mut(self.owner.relative(key)?)
+                    {
+                        Arc::make_mut(v).uploaded = false;
+                    }
+                }
+                PreparedWrite::Delete { key, .. } => {
+                    self.stage_delete(key, expected.as_deref()).await?
+                }
+            }
+        }
+        Ok(())
+    }
+    /// Local ciphertext has not been preuploaded. Preserve its logical revision
+    /// IDs while letting the ordinary commit upload any external values.
+    pub(crate) async fn stage_journaled(&self, writes: &[PreparedWrite]) -> Result<bool> {
+        for write in writes {
+            match write {
+                PreparedWrite::Put {
+                    key,
+                    reference,
+                    bytes,
+                    expected,
+                } => {
+                    if matches!(
+                        self.stage_value(key, bytes.clone(), expected.as_deref(), Some(reference))
+                            .await?,
+                        PutResult::Conflict
+                    ) {
+                        return Ok(false);
+                    }
+                    let relative = self.owner.relative(key)?;
+                    if let Some(Some(value)) = self.stage.lock().unwrap().writes.get_mut(relative) {
+                        Arc::make_mut(value).uploaded = false;
+                    }
+                }
+                PreparedWrite::Delete { key, expected } => {
+                    self.stage_delete(key, expected.as_deref()).await?
+                }
+            }
+        }
+        Ok(true)
+    }
     async fn original(&self, key: &str) -> Result<Option<Reference>> {
         let value = self.owner.lookup(&self.snapshot.root, key).await?;
+        if self.workspace {
+            return Ok(value);
+        }
         let mut stage = self.stage.lock().unwrap();
         if stage.full_scan {
             return Ok(value);
@@ -1163,6 +1307,11 @@ impl Transaction {
         let key = self.owner.relative(key)?.to_owned();
         let original = self.original(&key).await?;
         let mut s = self.stage.lock().unwrap();
+        if self.workspace {
+            s.reads
+                .entry(key.clone())
+                .or_insert_with(|| original.clone());
+        }
         if s.closed {
             return Err("namespace transaction already closed".into());
         }
@@ -1180,8 +1329,14 @@ impl Transaction {
             .and_then(|v| v.as_ref())
             .map_or(0, |v| v.object.bytes.len());
         if bytes.len() > crate::format::inode::MAX_INODE_SIZE.max(crate::format::header::MAX_SIZE)
-            || s.bytes - old + bytes.len() > MAX_STAGED
-            || (!s.writes.contains_key(&key) && s.writes.len() >= MAX_WRITES)
+            || s.bytes - old + bytes.len()
+                > if self.workspace {
+                    64 * 1024 * 1024
+                } else {
+                    MAX_STAGED
+                }
+            || (!s.writes.contains_key(&key)
+                && s.writes.len() >= if self.workspace { 65_536 } else { MAX_WRITES })
         {
             return Err(Box::new(TransactionLimit(
                 "namespace staged-write limit exceeded",
@@ -1199,14 +1354,14 @@ impl Transaction {
         s.bytes = s.bytes - old + bytes.len();
         s.writes.insert(
             key,
-            Some(Value {
+            Some(Arc::new(Value {
                 object: StoredObject {
                     bytes,
                     etag: etag.clone(),
                 },
                 reference,
                 uploaded: uploaded.is_some(),
-            }),
+            })),
         );
         Ok(PutResult::Applied(etag))
     }
@@ -1224,6 +1379,11 @@ impl Transaction {
         let key = self.owner.relative(key)?.to_owned();
         let original = self.original(&key).await?;
         let mut s = self.stage.lock().unwrap();
+        if self.workspace {
+            s.reads
+                .entry(key.clone())
+                .or_insert_with(|| original.clone());
+        }
         if s.closed {
             return Err("namespace transaction already closed".into());
         }
@@ -1241,7 +1401,7 @@ impl Transaction {
         let delete_limit = if s.full_scan && s.delete_budget > 0 {
             s.delete_budget
         } else {
-            MAX_WRITES
+            if self.workspace { 65_536 } else { MAX_WRITES }
         };
         if !absent_originally && !s.writes.contains_key(&key) && s.writes.len() >= delete_limit {
             return Err(Box::new(TransactionLimit(
@@ -1551,7 +1711,7 @@ impl Transaction {
 /// A namespace write recorded outside any transaction. External spills finish
 /// uploading before replay; embedded ciphertext stays local until the leaf PUT.
 /// Replay repeats the transaction's own conflict and resource checks.
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) enum PreparedWrite {
     Put {
         key: String,
@@ -1575,6 +1735,8 @@ struct PreuploadState {
 /// remain unreachable and are reclaimed by exclusive offline GC.
 pub(crate) struct Preupload {
     owner: NamespaceStore,
+    reader: Arc<dyn ObjectStore>,
+    deferred: bool,
     state: Mutex<PreuploadState>,
     uploads: tokio::sync::Mutex<PageUploads>,
 }
@@ -1582,6 +1744,17 @@ impl NamespaceStore {
     pub(crate) fn preupload(&self) -> Arc<Preupload> {
         Arc::new(Preupload {
             owner: self.clone(),
+            reader: Arc::new(self.clone()),
+            deferred: false,
+            state: Mutex::default(),
+            uploads: tokio::sync::Mutex::new(PageUploads::new()),
+        })
+    }
+    pub(crate) fn preupload_deferred(&self, reader: Arc<dyn ObjectStore>) -> Arc<Preupload> {
+        Arc::new(Preupload {
+            owner: self.clone(),
+            reader,
+            deferred: true,
             state: Mutex::default(),
             uploads: tokio::sync::Mutex::new(PageUploads::new()),
         })
@@ -1658,7 +1831,7 @@ impl ObjectStore for Preupload {
                     };
                 }
             }
-            self.owner.get(key, limit).await
+            self.reader.get(key, limit).await
         })
     }
     fn get_data<'a>(
@@ -1700,7 +1873,7 @@ impl ObjectStore for Preupload {
                 len: bytes.len() as u32,
             };
             let etag = reference.etag();
-            if bytes.is_empty() || bytes.len() > wire::MAX_INLINE {
+            if !self.deferred && (bytes.is_empty() || bytes.len() > wire::MAX_INLINE) {
                 let name = self.owner.value_key(&relative, &reference);
                 let owner = self.owner.clone();
                 let logical_key = key.to_owned();
@@ -1777,7 +1950,7 @@ impl ObjectStore for Preupload {
                         .ok_or_else(|| "namespace object missing".into());
                 }
             }
-            self.owner.head_etag(key).await
+            self.reader.head_etag(key).await
         })
     }
     fn delete<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<()>> {

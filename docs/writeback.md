@@ -3,17 +3,24 @@
 This document fixes the current write/fsync/append/error/close contract. The selected [concurrency and metadata policies](concurrency-and-metadata.md)
 extend this contract. Namespace transactions remain separate work; orphan/inode
 sweeping is provided by the [offline collector](garbage-collection.md).
-Inode v12 stores ownership, permissions and timestamps.
+Inode v13 stores ownership, permissions and timestamps.
 
 ## write
 
-Ordinary successful `write()` means the bytes are accepted into the client's
+By default, ordinary successful `write()` means the bytes are accepted into the client's
 anonymous plaintext spool. It does not promise remote durability or publish a new
 inode version. New append data is sealed into immutable snapshots as complete
 writer-policy-sized records become available. Records accumulate across write
 calls in a pack. Full packs start encryption and create-only S3 PUTs in the
 background while subsequent writes proceed; barriers or resource pressure also
 flush partial packs.
+
+With optional [encrypted persistent writeback](encrypted-writeback.md), accepted
+file-session mutations leaving files at 64 KiB or less first sync an encrypted
+local checkpoint. Small working spools use RAM, and complete small-file records
+wait for the shared batch/barrier rather than uploading per file during write.
+Startup recovers the local queue before mounting. The fsync publication boundary
+below remains the same; files outside this opt-in scope keep the default behavior.
 
 The per-file upload window is bounded by `--parallelism`; a full window applies
 backpressure before taking another chunk snapshot. Snapshot data is owned by the
@@ -29,7 +36,7 @@ records together, including concurrent submissions from different inodes. See
 The spool retains accepted uncommitted bytes locally. Managed
 [resource budgets](resources-and-usage.md) bound resident spool ranges and buffers.
 Clean committed ranges can be evicted; unpublished dirty data is preserved. There
-is no encrypted local cache or crash recovery of uncommitted writes. Reads and local spool writes may fail directly. A failure
+is no crash recovery of uncommitted writes without the persistent option. Reads and local spool writes may fail directly. A failure
 discovered after bytes were buffered is latched for fsync and already-known close errors, even
 when the corresponding write returned its accepted byte count.
 

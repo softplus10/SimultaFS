@@ -1,7 +1,7 @@
 //! Numeric ownership checks and independent attribute updates.
 use super::{Error, Result};
 use crate::format::metadata::{Metadata, Timestamp};
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct MetadataUpdate {
     pub mode: Option<u16>,
     pub uid: Option<u32>,

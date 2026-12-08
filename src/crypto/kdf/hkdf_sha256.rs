@@ -12,6 +12,7 @@ pub enum Purpose {
     FileIndexNaming,
     Namespace,
     ShareManifest,
+    LocalWriteback,
 }
 impl Purpose {
     fn label(&self) -> &'static [u8] {
@@ -25,6 +26,7 @@ impl Purpose {
             Self::Namespace => b"SimultaFS/v1/namespace",
             Self::ShareManifest => b"SimultaFS/v1/share-manifest",
             Self::FileIndexNaming => b"SimultaFS/v1/file-index-name",
+            Self::LocalWriteback => b"SimultaFS/v1/local-writeback",
         }
     }
 }

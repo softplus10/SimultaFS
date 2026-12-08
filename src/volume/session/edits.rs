@@ -62,6 +62,7 @@ impl PendingEdits {
                 let end = end.min(limit);
                 (start < end).then_some((start, end))
             }));
+        self.holes.subtract(&self.ranges);
     }
 
     pub fn check_cached_origin_conflict(

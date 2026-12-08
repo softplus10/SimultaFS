@@ -14,7 +14,7 @@ use crate::{
 use std::{
     fmt,
     fs::OpenOptions,
-    os::unix::fs::{FileExt, OpenOptionsExt},
+    os::unix::fs::OpenOptionsExt,
     path::Path,
     sync::{Arc, Mutex},
 };
@@ -147,6 +147,8 @@ mod session;
 mod snapshots;
 pub use crate::format::snapshot::SnapshotInfo;
 pub use snapshots::{CommittedView, SnapshotFile, SnapshotOptions, SnapshotView};
+mod local_namespace;
+pub mod persistent_writeback;
 pub mod writeback;
 mod writer_policy;
 pub use metadata::MetadataUpdate;
@@ -167,6 +169,8 @@ pub struct Volume {
     pub resources: Arc<resources::Resources>,
     packs: Arc<packs::PackWriter>,
     commits: Arc<Mutex<Option<Arc<commit_queue::CommitQueue>>>>,
+    journal: Arc<Mutex<Option<Arc<persistent_writeback::Journal>>>>,
+    local: Option<Arc<local_namespace::LocalNamespace>>,
 }
 #[derive(Clone)]
 pub struct Loaded {
@@ -196,7 +200,10 @@ impl Volume {
         Ok(())
     }
     pub(super) async fn metadata_read_view(&self) -> Result<Arc<Self>> {
-        let store = if self.store.is_transaction_view() {
+        let store = if let Some(local) = self.local_namespace() {
+            local.refresh_if_needed(self, false).await?;
+            local.read_view()
+        } else if self.store.is_transaction_view() {
             self.store.clone()
         } else {
             self.store
@@ -215,7 +222,11 @@ impl Volume {
         operation(self.metadata_read_view().await?).await
     }
     pub(super) async fn fresh_read_view(&self) -> Result<Arc<Self>> {
-        let store = if self.store.is_transaction_view() {
+        let store = if let Some(local) = self.local_namespace() {
+            // Deferred writes validate this local baseline at the remote root CAS.
+            // A synchronous remote refresh here would serialize every cached write.
+            local.read_view()
+        } else if self.store.is_transaction_view() {
             self.store.clone()
         } else {
             self.store
@@ -307,6 +318,8 @@ impl Volume {
             resources: self.resources.clone(),
             packs: self.packs.clone(),
             commits: self.commits.clone(),
+            journal: self.journal.clone(),
+            local: self.local.clone(),
         }
     }
     pub(super) async fn load_writable(&self, id: [u8; 16]) -> Result<Loaded> {
@@ -440,6 +453,8 @@ impl Volume {
             resources: Arc::new(resources::Resources::default()),
             packs: Arc::default(),
             commits: Arc::default(),
+            journal: Arc::default(),
+            local: None,
         });
         volume
             .create_inode(root, inode::DIRECTORY, metadata)
@@ -509,6 +524,8 @@ impl Volume {
             resources: Arc::new(resources::Resources::default()),
             packs: Arc::default(),
             commits: Arc::default(),
+            journal: Arc::default(),
+            local: None,
         });
         volume.load(volume.root).await?;
         volume.read_snapshot_catalog().await?;
@@ -769,7 +786,24 @@ impl Volume {
         })
         .await
     }
+    /// Async session opening, including a possible durable owner handoff.
+    pub async fn open_file(
+        self: &Arc<Self>,
+        loaded: Loaded,
+        cache_dir: &Path,
+    ) -> Result<FileSession> {
+        let volume = self.clone();
+        let cache_dir = cache_dir.to_owned();
+        tokio::task::spawn_blocking(move || volume.file(loaded, &cache_dir)).await?
+    }
+    /// Synchronous variant; async callers should use open_file.
     pub fn file(self: &Arc<Self>, loaded: Loaded, cache_dir: &Path) -> Result<FileSession> {
+        let mut session = self.file_unrestored(loaded, cache_dir)?;
+        session.adopt_pending()?;
+        Ok(session)
+    }
+    fn file_unrestored(self: &Arc<Self>, loaded: Loaded, cache_dir: &Path) -> Result<FileSession> {
+        self.ensure_usable(loaded.body.id)?;
         if loaded.body.kind != inode::FILE {
             return Err(Error::IsDirectory);
         }
@@ -786,13 +820,8 @@ impl Volume {
             .open(&path)?;
         std::fs::remove_file(path)?; // anonymous plaintext spool, removed automatically on process exit
         let size = loaded.body.size()?;
-        file.set_len(size)?;
-        match &loaded.body.content {
-            InodeContent::Inline(bytes) => file.write_all_at(bytes, 0)?,
-            InodeContent::Indexed(root) if root.size <= inode::FILE_INLINE_SIZE as u64 => {
-                file.write_all_at(&root.inline, 0)?
-            }
-            _ => {}
+        if self.journal().is_none() || size > persistent_writeback::SMALL_FILE_LIMIT as u64 {
+            file.set_len(size)?;
         }
         FileSession::new(self.clone(), loaded, file, size, cache_dir.to_owned())
     }

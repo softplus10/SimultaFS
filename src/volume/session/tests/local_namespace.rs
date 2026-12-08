@@ -1,0 +1,387 @@
+use super::*;
+use crate::volume::{commit_queue::CommitQueue, persistent_writeback::Options};
+
+fn options(server: &Server) -> Options {
+    Options {
+        directory: server.cache.join("local-journal"),
+        destination: server.endpoint.clone(),
+        max_bytes: 16 * 1024 * 1024,
+    }
+}
+async fn remote(server: &Server) -> Arc<Volume> {
+    Volume::open(
+        Connection::test_client(&server.endpoint),
+        "unit/".into(),
+        b"local WAL",
+        None,
+        WriterPolicy::default(),
+    )
+    .await
+    .unwrap()
+}
+async fn configured(server: &Server) -> Arc<Volume> {
+    let base = Volume::format(
+        Connection::test_client(&server.endpoint),
+        "unit/".into(),
+        b"local WAL",
+        WriterPolicy::default(),
+    )
+    .await
+    .unwrap();
+    attach(server, base).await
+}
+async fn attach(server: &Server, base: Arc<Volume>) -> Arc<Volume> {
+    base.set_metadata_cache_ttl(Duration::from_secs(300))
+        .unwrap();
+    base.enable_persistent_writeback(options(server)).unwrap();
+    let local = base.with_local_namespace().await.unwrap();
+    drop(base);
+    local
+}
+async fn finish(queue: &Arc<CommitQueue>, worker: tokio::task::JoinHandle<()>) {
+    queue.shutdown().await;
+    worker.await.unwrap();
+}
+#[tokio::test]
+async fn encrypted_cache_read_yields_while_sqlite_is_busy() {
+    let server = Server::new();
+    let v = configured(&server).await;
+    let journal = v.journal().unwrap();
+    let (started, ready) = tokio::sync::oneshot::channel();
+    let (release, gate) = std::sync::mpsc::channel();
+    let held = tokio::task::spawn_blocking(move || {
+        journal.with_db(move |_, _| {
+            let _ = started.send(());
+            gate.recv().unwrap();
+            Ok(())
+        })
+    });
+    ready.await.unwrap();
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(350));
+        release.send(()).unwrap();
+    });
+    let read =
+        tokio::spawn(async move { v.store.get_data_range(&v.data_name(&[9; 16]), 0, 1).await });
+    let before = std::time::Instant::now();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(
+        before.elapsed() < Duration::from_millis(250),
+        "cache read blocked the runtime timer"
+    );
+    assert!(!read.is_finished());
+    release.join().unwrap();
+    held.await.unwrap().unwrap();
+    assert!(read.await.unwrap().unwrap().is_none());
+}
+#[tokio::test]
+async fn local_namespace_ack_precedes_remote_cas_and_barrier_publishes_all_operations() {
+    let server = Server::new();
+    let v = configured(&server).await;
+    let q = v.enable_commit_queue().unwrap();
+    let puts = server.state.root_puts.load(Ordering::SeqCst);
+    let dir = v
+        .create(v.root, "directory", inode::DIRECTORY)
+        .await
+        .unwrap();
+    let file = v.create(dir.body.id, "original", FILE).await.unwrap();
+    v.link(file.body.id, v.root, "alias").await.unwrap();
+    v.rename(dir.body.id, "original", dir.body.id, "renamed", false)
+        .await
+        .unwrap();
+    v.unlink(v.root, "alias").await.unwrap();
+    assert_eq!(v.load(file.body.id).await.unwrap().body.nlink, 1);
+    assert!(v.lookup(dir.body.id, "renamed").await.unwrap().is_some());
+    assert_eq!(server.state.root_puts.load(Ordering::SeqCst), puts);
+    let observer = remote(&server).await;
+    assert!(
+        observer
+            .lookup(observer.root, "directory")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let worker = tokio::spawn(q.clone().run());
+    q.barrier().await.unwrap();
+    assert!(
+        observer
+            .lookup(dir.body.id, "renamed")
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(observer.load(file.body.id).await.unwrap().body.nlink, 1);
+    assert_eq!(server.state.root_puts.load(Ordering::SeqCst) - puts, 1);
+    let gets = server.state.root_gets.load(Ordering::SeqCst);
+    q.barrier().await.unwrap();
+    assert_eq!(server.state.root_gets.load(Ordering::SeqCst), gets);
+    finish(&q, worker).await;
+}
+#[tokio::test]
+async fn local_namespace_and_dirty_file_survive_restart_before_any_remote_upload() {
+    let server = Server::new();
+    let v = configured(&server).await;
+    let q = v.enable_commit_queue().unwrap();
+    let dir = v
+        .create(v.root, "private-directory", inode::DIRECTORY)
+        .await
+        .unwrap();
+    let file = v.create(dir.body.id, "secret-name", FILE).await.unwrap();
+    let id = file.body.id;
+    let mut file = v.file(file, &server.cache).unwrap();
+    file.write(0, &vec![71; 4096]).await.unwrap();
+    assert_eq!(server.state.pack_puts.load(Ordering::SeqCst), 0);
+    drop(file);
+    drop(q);
+    drop(v);
+    let v = attach(&server, remote(&server).await).await;
+    assert_eq!(
+        v.lookup(dir.body.id, "secret-name")
+            .await
+            .unwrap()
+            .unwrap()
+            .id,
+        id
+    );
+    let q = v.enable_commit_queue().unwrap();
+    let worker = tokio::spawn(q.clone().run());
+    assert_eq!(
+        v.recover_persistent_writeback(&server.cache).await.unwrap(),
+        1
+    );
+    q.barrier().await.unwrap();
+    let observer = remote(&server).await;
+    let mut file = observer
+        .file(observer.load(id).await.unwrap(), &server.cache)
+        .unwrap();
+    assert_eq!(file.read(0, 4096).await.unwrap(), vec![71; 4096]);
+    assert_eq!(v.journal().unwrap().pending(), 0);
+    finish(&q, worker).await;
+}
+#[tokio::test]
+async fn local_name_conflict_isolated_and_unrelated_local_create_merges_with_remote() {
+    let server = Server::new();
+    let v = configured(&server).await;
+    let q = v.enable_commit_queue().unwrap();
+    let bad = v.create(v.root, "same", FILE).await.unwrap();
+    let good = v.create(v.root, "healthy", FILE).await.unwrap();
+    let observer = remote(&server).await;
+    let winner = observer.create(observer.root, "same", FILE).await.unwrap();
+    observer
+        .create(observer.root, "remote-only", FILE)
+        .await
+        .unwrap();
+    let worker = tokio::spawn(q.clone().run());
+    q.barrier().await.unwrap();
+    assert!(v.check_file_usable(bad.body.id).is_err());
+    assert!(v.check_file_usable(winner.body.id).is_err());
+    assert!(v.check_file_usable(good.body.id).is_ok());
+    assert_eq!(
+        observer
+            .lookup(observer.root, "same")
+            .await
+            .unwrap()
+            .unwrap()
+            .id,
+        winner.body.id
+    );
+    assert_eq!(
+        observer
+            .lookup(observer.root, "healthy")
+            .await
+            .unwrap()
+            .unwrap()
+            .id,
+        good.body.id
+    );
+    assert!(v.lookup(v.root, "remote-only").await.unwrap().is_some());
+    finish(&q, worker).await;
+    assert!(
+        !v.retire_writeback_ledger().await.unwrap(),
+        "conflicted records lost their replay receipt"
+    );
+    drop(q);
+    drop(v);
+    let v = attach(&server, remote(&server).await).await;
+    assert!(v.check_file_usable(bad.body.id).is_err());
+    assert!(v.check_file_usable(good.body.id).is_ok());
+}
+#[tokio::test]
+async fn failed_remote_publication_does_not_block_independent_local_admission() {
+    let server = Server::new();
+    let v = configured(&server).await;
+    let q = v.enable_commit_queue().unwrap();
+    v.create(v.root, "first", FILE).await.unwrap();
+    server.state.deny_chunks.store(true, Ordering::SeqCst);
+    let worker = tokio::spawn(q.clone().run());
+    assert!(q.barrier().await.is_err());
+    tokio::time::timeout(Duration::from_secs(2), v.create(v.root, "second", FILE))
+        .await
+        .unwrap()
+        .unwrap();
+    server.state.deny_chunks.store(false, Ordering::SeqCst);
+    q.barrier().await.unwrap();
+    let observer = remote(&server).await;
+    assert!(
+        observer
+            .lookup(observer.root, "first")
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        observer
+            .lookup(observer.root, "second")
+            .await
+            .unwrap()
+            .is_some()
+    );
+    finish(&q, worker).await;
+}
+
+#[tokio::test]
+async fn deferred_cached_page_write_avoids_root_get_and_cannot_overwrite_a_foreign_edit() {
+    let server = Server::new();
+    let v = configured(&server).await;
+    let q = v.enable_commit_queue().unwrap();
+    let loaded = v.create(v.root, "cached", FILE).await.unwrap();
+    let id = loaded.body.id;
+    let mut file = v.file(loaded, &server.cache).unwrap();
+    file.write(0, &vec![1; 4096]).await.unwrap();
+    file.commit().await.unwrap();
+    let worker = tokio::spawn(q.clone().run());
+    q.barrier().await.unwrap();
+    finish(&q, worker).await;
+    drop(q);
+    let origin = file.base.body.generation;
+    let observer = remote(&server).await;
+    let mut other = observer
+        .file(observer.load(id).await.unwrap(), &server.cache)
+        .unwrap();
+    other.write(0, &vec![2; 4096]).await.unwrap();
+    other.commit().await.unwrap();
+    let q = v.enable_commit_queue().unwrap();
+    let gets = server.state.root_gets.load(Ordering::SeqCst);
+    file.write_cached(0, &vec![3; 4096], origin).await.unwrap();
+    assert_eq!(server.state.root_gets.load(Ordering::SeqCst), gets);
+    file.commit().await.unwrap();
+    let worker = tokio::spawn(q.clone().run());
+    q.barrier().await.unwrap();
+    assert!(v.check_file_usable(id).is_err());
+    let mut reader = observer
+        .file(observer.load(id).await.unwrap(), &server.cache)
+        .unwrap();
+    assert_eq!(reader.read(0, 4096).await.unwrap(), vec![2; 4096]);
+    assert!(
+        v.journal()
+            .unwrap()
+            .namespace_records()
+            .unwrap()
+            .0
+            .is_empty()
+    );
+    finish(&q, worker).await;
+}
+
+#[tokio::test]
+async fn cold_metadata_get_does_not_hold_admission_and_stale_preparation_retries() {
+    let server = Server::new();
+    let base = Volume::format(
+        Connection::test_client(&server.endpoint),
+        "unit/".into(),
+        b"local WAL",
+        WriterPolicy::default(),
+    )
+    .await
+    .unwrap();
+    let cold = base
+        .create(base.root, "cold", inode::DIRECTORY)
+        .await
+        .unwrap()
+        .body
+        .id;
+    let warm = base
+        .create(base.root, "warm", inode::DIRECTORY)
+        .await
+        .unwrap()
+        .body
+        .id;
+    server.externalize(&base, cold).await;
+    let key = base.physical_name(&base.inode_name(&cold).unwrap()).await;
+    let v = attach(&server, remote(&server).await).await;
+    v.load(warm).await.unwrap();
+    let q = v.enable_commit_queue().unwrap();
+    *server.state.block_get.lock().unwrap() = Some(key);
+    let slow = tokio::spawn({
+        let v = v.clone();
+        async move { v.create(cold, "slow", FILE).await }
+    });
+    wait_for(|| server.state.get_started.load(Ordering::SeqCst) > 0).await;
+    tokio::time::timeout(Duration::from_secs(1), v.create(warm, "fast", FILE))
+        .await
+        .unwrap()
+        .unwrap();
+    server.release();
+    slow.await.unwrap().unwrap();
+    let (a, b) = tokio::join!(v.create(warm, "same", FILE), v.create(warm, "same", FILE));
+    assert_eq!(usize::from(a.is_ok()) + usize::from(b.is_ok()), 1);
+    let worker = tokio::spawn(q.clone().run());
+    q.barrier().await.unwrap();
+    let observer = remote(&server).await;
+    assert_eq!(observer.list(cold).await.unwrap().len(), 1);
+    assert_eq!(observer.list(warm).await.unwrap().len(), 2);
+    finish(&q, worker).await;
+}
+
+#[tokio::test]
+async fn clean_shutdown_retires_the_ledger_and_the_same_cache_can_publish_again() {
+    let server = Server::new();
+    let v = configured(&server).await;
+    let observer = remote(&server).await;
+    let key = v.local_namespace().unwrap().ledger_key(&v.prefix);
+    for i in 0..3 {
+        let q = v.enable_commit_queue().unwrap();
+        let worker = tokio::spawn(q.clone().run());
+        v.create(v.root, &format!("entry-{i}"), FILE).await.unwrap();
+        q.barrier().await.unwrap();
+        assert!(
+            v.retire_writeback_ledger().await.is_err(),
+            "active publication lane retired its receipt"
+        );
+        assert!(observer.store.get(&key, 4096).await.unwrap().is_some());
+        finish(&q, worker).await;
+        assert!(v.retire_writeback_ledger().await.unwrap());
+        assert!(observer.store.get(&key, 4096).await.unwrap().is_none());
+        assert!(!v.retire_writeback_ledger().await.unwrap());
+    }
+    assert_eq!(observer.list(observer.root).await.unwrap().len(), 3);
+}
+#[tokio::test]
+async fn lost_local_ack_preserves_the_ledger_until_recovery_retires_the_pending_record() {
+    let server = Server::new();
+    let v = configured(&server).await;
+    let q = v.enable_commit_queue().unwrap();
+    v.create(v.root, "applied", FILE).await.unwrap();
+    let local = v.local_namespace().unwrap();
+    let record = local.pending().pop().unwrap();
+    let ns = v.store.namespace_store().unwrap();
+    let tx = ns.begin().await.unwrap();
+    let view = v.view(tx.clone());
+    local.replay_remote(&view, &tx, &record).await.unwrap();
+    local.write_ledger(&view, record.sequence).await.unwrap();
+    assert!(ns.commit(&tx).await.unwrap());
+    assert!(
+        !local.retire_ledger(&v).await.unwrap(),
+        "deleted replay proof while a local record remained"
+    );
+    let puts = server.state.root_puts.load(Ordering::SeqCst);
+    let worker = tokio::spawn(q.clone().run());
+    q.barrier().await.unwrap();
+    assert_eq!(
+        server.state.root_puts.load(Ordering::SeqCst),
+        puts,
+        "replayed an already published operation"
+    );
+    finish(&q, worker).await;
+    assert!(v.retire_writeback_ledger().await.unwrap());
+}

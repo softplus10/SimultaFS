@@ -205,6 +205,12 @@ forward-compatible `Extension` records, new algorithm IDs, versioned frames or
 separate reserved object namespaces, and any breaking version bump requires a
 documented compatibility or migration path.
 
+Optional [encrypted persistent small-file writeback](docs/encrypted-writeback.md)
+adds an encrypted WAL with restart recovery and local namespace acknowledgement
+through `mount --writeback-cache-dir`. Conflicting files are isolated while healthy
+changes continue. Data objects remain private to each inode; fsync waits for S3
+namespace publication. It uses the existing volume format.
+
 ## Key management
 
 See [keyslots and header recovery](docs/key-management.md) for `inspect`, `add-key`,

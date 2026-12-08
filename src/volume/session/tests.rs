@@ -8,10 +8,12 @@ mod fixture;
 mod fsck;
 mod garbage_collection;
 mod keys;
+mod local_namespace;
 mod metadata_cache;
 mod namespace;
 mod offline_snapshots;
 mod packs;
+mod persistent;
 mod record_keys;
 mod scaling;
 #[cfg(feature = "sharing")]

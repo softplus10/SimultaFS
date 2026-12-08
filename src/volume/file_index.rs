@@ -396,11 +396,14 @@ impl Volume {
         body: inode::InodeBody,
         expected: Option<&str>,
     ) -> Result<super::commit_queue::Mutation> {
-        let recorder = self
-            .store
-            .namespace_store()
-            .ok_or(Error::Invalid)?
-            .preupload();
+        let namespace = self.store.namespace_store().ok_or(Error::Invalid)?;
+        let recorder = if self.local_namespace().is_some()
+            && body.size()? <= super::persistent_writeback::SMALL_FILE_LIMIT as u64
+        {
+            namespace.preupload_deferred(self.store.clone())
+        } else {
+            namespace.preupload()
+        };
         let loaded = self
             .view(recorder.clone())
             .publish_file_expected_inner(l, body, expected)

@@ -38,6 +38,8 @@ pub(super) struct State {
     pub(super) deny_inode: AtomicBool,
     pub(super) deny_delete: AtomicBool,
     pub(super) block_delete: Mutex<bool>,
+    pub(super) block_get: Mutex<Option<String>>,
+    pub(super) get_started: AtomicUsize,
     pub(super) delete_started: AtomicUsize,
     pub(super) missing_gets: AtomicUsize,
     // Logical metadata revisions and data GETs; namespace traversal is measured separately by the HTTP benchmark.
@@ -87,6 +89,8 @@ impl Server {
             deny_inode: AtomicBool::new(false),
             deny_delete: AtomicBool::new(false),
             block_delete: Mutex::new(false),
+            block_get: Mutex::new(None),
+            get_started: AtomicUsize::new(0),
             delete_started: AtomicUsize::new(0),
             missing_gets: AtomicUsize::new(0),
             payload_gets: AtomicUsize::new(0),
@@ -153,6 +157,7 @@ impl Server {
         *self.state.block.lock().unwrap() = false;
         *self.state.block_inode.lock().unwrap() = false;
         *self.state.block_delete.lock().unwrap() = false;
+        *self.state.block_get.lock().unwrap() = None;
         self.state.gate.notify_all();
     }
     /// Keep request-count and upload-window tests at one full record per pack.
@@ -215,6 +220,8 @@ impl Server {
             resources: Arc::new(Resources::default()),
             packs: PackWriter::default().into(),
             commits: Arc::default(),
+            journal: Arc::default(),
+            local: None,
         });
         let mut loaded = Loaded {
             body: InodeBody {
@@ -292,6 +299,15 @@ fn serve(mut stream: TcpStream, s: &State) -> std::io::Result<()> {
     reader.read_exact(&mut body)?;
     if method == "GET" && fields[1].contains("list-type=2") {
         return serve_list(&mut stream, fields[1], s);
+    }
+    if method == "GET" {
+        let mut blocked = s.block_get.lock().unwrap();
+        if blocked.as_deref() == Some(&key) {
+            s.get_started.fetch_add(1, Ordering::SeqCst);
+            while blocked.as_deref() == Some(&key) && !s.stop.load(Ordering::SeqCst) {
+                blocked = s.gate.wait(blocked).unwrap();
+            }
+        }
     }
     let inode_key = s.inode.lock().unwrap().clone();
     let relative = inode_key.split_once('/').map(|(_, r)| r).unwrap_or("");
