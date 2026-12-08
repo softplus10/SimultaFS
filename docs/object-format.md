@@ -1,10 +1,10 @@
 # Inode v13 and data-chunk v2 formats
 
-Frozen baseline inode and chunk schemas; previous inode v1–v11 are rejected. Inode v13 stores independent record
+Frozen baseline inode and chunk schemas; previous inode v1–v12 are rejected. Inode v13 stores independent record
 IDs/keys in encrypted extent metadata so clones never retain a future-write key.
 It retains UUID packs, authenticated slice extents,
 encrypted file extent/version trees, sparse holes, link counts, symbolic links,
-numeric POSIX metadata. Header is v8; publication uses the [atomic namespace](atomic-namespace.md).
+numeric POSIX metadata. Header is v9; publication uses the [atomic namespace](atomic-namespace.md).
 Code lives in `src/format/{header,inode,data_chunk}.rs`. The
 [S3/FUSE layer](s3-fuse.md) implements inline directory entries, conditional
 object publication and basic POSIX metadata. Multi-object metadata changes commit through one root CAS.
@@ -82,7 +82,7 @@ For an 8 MiB record A with a 4 KiB overwrite at 1 MiB, the next inode contains
 A's unchanged prefix, a new 4 KiB record B, and A's unchanged suffix. Only B uploads;
 writing this patch requires no GET of A. Multiple disjoint dirty ranges can become
 independent records in one UUID pack. Concurrent inodes can share a pack as well.
-Packs upload before inode If-Match publication. Runtime commits retain all data
+Packs upload before the root CAS publishes their inode extent metadata. Runtime commits retain all data
 packs; only exclusive volume-wide offline GC can prove a pack has no remaining
 references. Automatic data compaction is not performed on fsync.
 
@@ -94,7 +94,7 @@ logical range. Adjacent slices of one record with contiguous source offsets merg
 ## Complete object hierarchy
 
 ```text
-Volume header (v8)
+Volume header (v9)
 ├── filesystem_id, keyslots -> master key
 └── encrypted config -> root_inode, global naming config
     └── immutable inode revision (v13; mapped through namespace root CAS)
@@ -118,9 +118,11 @@ Data pack: independently encrypted records, each nonce | ciphertext | tag
 Directory payload: name -> child inode id/kind (inline or directory index)
 ```
 
-The v5 header selects atomic namespace storage; directory payload encodings are unchanged. Inode v1–v11 and
-file-index page v2 are rejected; development volumes must be recreated or exported
-using their old client. There is no compatibility reader or automatic migration.
+The v9 header requires namespace v4 with canonical embedded revisions;
+directory payload encodings are unchanged. Inode v1–v12 and file-index pages
+v1–v3 are rejected. Existing volumes require explicit offline conversion,
+recreation, or export/import using separate old and new clients. The filesystem
+client has no compatibility reader or automatic migration.
 
 ## Compact records and metadata chunks
 
@@ -138,9 +140,9 @@ Chunks are borrowed slices when parsed; authentication produces owned plaintext.
 All chunks referenced by an inode use its common encryption profile. Changing
 that profile requires rewriting the referenced chunks. Each encryption uses a
 fresh OS-generated nonce. Nonce/tag bytes are per record; profile parameters are
-fixed per inode. Shared recipients need the inode location, inode key, filesystem
-ID and expected inode ID; the encrypted inode gives them UUID pack and record references.
-No sharing service or grant serialization is implemented.
+fixed per inode. The [UUID sharing service](sharing.md) exports independently
+encrypted manifests and pack records; its tickets do not expose source inode IDs
+or inode keys.
 
 ## Authentication context
 
