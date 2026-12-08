@@ -5,7 +5,9 @@ Requires a local HTTP MinIO endpoint and a disposable bucket configured by S3_*.
 Uses a unique volume prefix. No existing mounted volume is accessed.
 """
 import argparse
+import collections
 import concurrent.futures
+import contextlib
 import errno
 import http.client
 import http.server
@@ -34,9 +36,8 @@ cache.mkdir(mode=0o700, exist_ok=True)
 cache.chmod(0o700)
 upstream = urllib.parse.urlsplit(os.environ['S3_ENDPOINT_URL'])
 assert upstream.scheme == 'http' and not upstream.path.strip('/'), 'local HTTP S3 endpoint required'
-known = set()
 gates = {}
-denied = set()
+armed = collections.deque()
 lock = threading.Lock()
 active_requests = {}
 expected_disconnects = set()
@@ -54,24 +55,29 @@ class Proxy(http.server.BaseHTTPRequestHandler):
     def forward(self):
         body = self.rfile.read(int(self.headers.get('Content-Length', '0')))
         request_id = object()
-        identity = None
-        if self.command == 'PUT' and body.startswith(b'SMTFSINO'):
-            # Revisions have fresh UUID suffixes. Gate the stable logical inode
-            # prefix, excluding namespace pages and the shared root register.
-            path=urllib.parse.urlsplit(self.path).path
-            identity, separator, revision=path.rpartition('.')
-            assert separator and len(revision)==32, 'unexpected inode revision path'
+        path = urllib.parse.urlsplit(self.path).path
+        kind = None
+        if self.command == 'PUT':
+            if '/namespace/pages/' in path:
+                kind = 'page'
+            elif '/packs/' in path:
+                kind = 'pack'
+            elif path.endswith('/namespace/root'):
+                kind = 'root'
         with lock:
-            if identity is not None:
-                known.add(identity)
-            gate = gates.get(identity) if identity is not None else None
-            deny = identity is not None and identity in denied
-            if gate:
-                active_requests[request_id] = identity
+            if armed and armed[0].kind == kind:
+                publication = armed.popleft()
+                gates[path] = publication
+            else:
+                publication = gates.get(path) if kind is not None else None
+            if publication:
+                active_requests[request_id] = publication
         try:
-            if gate:
-                gate[0].set()
-                assert gate[1].wait(timeout=30), 'test gate was never released'
+            if publication:
+                publication.entered.set()
+                assert publication.release.wait(timeout=30), 'test gate was never released'
+            with lock:
+                deny = publication is not None and publication.denied
             if deny:
                 data = b'<Error><Code>AccessDenied</Code></Error>'
                 self.send_response(403)
@@ -130,21 +136,42 @@ def wait(predicate, message):
         time.sleep(.01)
 
 def create(name, flags=0):
-    with lock:
-        before = set(known)
-    fd = os.open(mount/name, os.O_CREAT | os.O_EXCL | os.O_RDWR | flags, 0o600)
-    with lock:
-        new = known-before
-    if len(new)!=1:
-        os.close(fd)
-        raise AssertionError(new)
-    return fd, new.pop()  # one new logical child inode; parent revisions reuse its identity
+    return os.open(mount/name, os.O_CREAT | os.O_EXCL | os.O_RDWR | flags, 0o600)
 
-def gate(path):
-    pair = threading.Event(), threading.Event()
+class PublicationGate:
+    def __init__(self, kind, denied):
+        self.kind = kind
+        self.denied = denied
+        self.entered = threading.Event()
+        self.release = threading.Event()
+        if denied:
+            self.release.set()
+
+def gate(kind='page', denied=False):
+    # Compact inodes have no external revision PUT. Select one immutable COW
+    # page in the next publication instead; its unique physical name keeps the
+    # gate scoped to that preparation while another inode can still commit.
+    publication = PublicationGate(kind, denied)
     with lock:
-        gates[path] = pair
-    return pair
+        assert not armed, 'previous publication gate was never reached'
+        armed.append(publication)
+    return publication
+
+def release_gates():
+    with lock:
+        for publication in [*gates.values(), *armed]:
+            publication.release.set()
+
+@contextlib.contextmanager
+def workers(max_workers):
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=max_workers)
+    try:
+        yield pool
+    finally:
+        # Release blocked HTTP requests before waiting for worker futures, also
+        # when an assertion fails, so test failures cannot hang pool teardown.
+        release_gates()
+        pool.shutdown(wait=True)
 
 def blocked(future):
     try:
@@ -166,26 +193,34 @@ def stop(expect_error=False, sig=None):
 
 try:
     start()
-    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-        fd, key = create('closed')
-        os.write(fd, b'closed data')
-        entered, release = gate(key)
+    with workers(max_workers=4) as pool:
+        fd = create('closed')
+        # Keep the independent-inode progress check in data preupload, before
+        # the shared metadata commit lane. Small inode headers now live in COW
+        # leaves; their obsolete external PUT is no longer a valid gate.
+        closed_data = b'closed data'.ljust(512, b'\0')
+        publication = gate('pack')
+        os.write(fd, closed_data)
+        entered, release = publication.entered, publication.release
         timestamps = pool.submit(os.utime, mount/'closed', ns=(1_000_000_000, 2_000_000_000))
         assert entered.wait(timeout=10)
         timestamps.result(timeout=.5)  # metadata after buffered data is not fsync
         closed = pool.submit(os.close, fd)
         assert entered.wait(timeout=10)
         closed.result(timeout=.5)  # final close returns before S3 acknowledges
-        other, _ = create('independent')
+        other = pool.submit(create, 'independent').result(timeout=5)
         os.write(other, b'other data')
         pool.submit(os.fsync, other).result(timeout=5)  # another inode progresses
         os.close(other)
         release.set()
-        assert (mount/'closed').read_bytes() == b'closed data'
+        with (mount/'closed').open('r+b') as settled:
+            os.fsync(settled.fileno())
+        assert (mount/'closed').read_bytes() == closed_data
 
-        fd, key = create('barrier')
+        fd = create('barrier')
+        publication = gate()
         os.write(fd, b'barrier data')
-        entered, release = gate(key)
+        entered, release = publication.entered, publication.release
         synced = pool.submit(os.fsync, fd)
         assert entered.wait(timeout=10)
         blocked(synced)
@@ -193,9 +228,21 @@ try:
         synced.result(timeout=10)
         os.close(fd)
 
+        # Preparations finishing must not acknowledge fsync before the root CAS.
+        fd = create('root-barrier')
+        publication = gate('root')
+        os.write(fd, b'root-published data')
+        synced = pool.submit(os.fsync, fd)
+        assert publication.entered.wait(timeout=10)
+        blocked(synced)
+        publication.release.set()
+        synced.result(timeout=10)
+        os.close(fd)
+
         for name, flags in [('sync', os.O_SYNC), ('dsync', os.O_DSYNC)]:
-            fd, key = create(name, flags)
-            entered, release = gate(key)
+            fd = create(name, flags)
+            publication = gate()
+            entered, release = publication.entered, publication.release
             written = pool.submit(os.write, fd, b'synchronous')
             assert entered.wait(timeout=10)
             blocked(written)
@@ -203,9 +250,10 @@ try:
             assert written.result(timeout=10) == len(b'synchronous')
             os.close(fd)
 
-        fd, key = create('unmount')
+        fd = create('unmount')
+        publication = gate()
         os.write(fd, b'drained data')
-        entered, release = gate(key)
+        entered, release = publication.entered, publication.release
         os.close(fd)
         assert entered.wait(timeout=10)
         subprocess.run(['fusermount3', '-u', str(mount)], check=True)
@@ -215,10 +263,11 @@ try:
         assert exited.result(timeout=10) == 0
         process = None
     start()
-    assert (mount/'closed').read_bytes() == b'closed data'
+    assert (mount/'closed').read_bytes() == closed_data
     assert (mount/'closed').stat().st_mtime_ns == 2_000_000_000
     assert (mount/'independent').read_bytes() == b'other data'
     assert (mount/'barrier').read_bytes() == b'barrier data'
+    assert (mount/'root-barrier').read_bytes() == b'root-published data'
     assert (mount/'unmount').read_bytes() == b'drained data'
     assert (mount/'sync').read_bytes() == b'synchronous'
     assert (mount/'dsync').read_bytes() == b'synchronous'
@@ -227,16 +276,17 @@ try:
     # during the drain. Verify remote publication by starting a fresh mount.
     for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         name = 'signal-'+str(sig)
-        fd, key = create(name)
+        fd = create(name)
+        publication = gate()
         os.write(fd, b'signal-drained data')
-        entered, release = gate(key)
+        entered, release = publication.entered, publication.release
         os.close(fd)
         assert entered.wait(timeout=10)
         before_drain = log_path.read_text().count('mount shutdown: draining writeback')
         before_report = log_path.read_text().count('mount shutdown still in progress: draining writeback')
         process.send_signal(sig)
         wait(lambda: not os.path.ismount(mount), 'signal did not unmount')
-        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        with workers(max_workers=1) as pool:
             exited = pool.submit(process.wait, timeout=30)
             blocked(exited)
             wait(lambda: log_path.read_text().count('mount shutdown: draining writeback') > before_drain,
@@ -252,16 +302,15 @@ try:
         start()
         assert (mount/name).read_bytes() == b'signal-drained data'
 
-    fd, key = create('failed')
+    fd = create('failed')
+    publication = gate(denied=True)
     os.write(fd, b'retained after error')
-    with lock:
-        denied.add(key)
     os.close(fd)
     wait(lambda: 'background inode commit failed' in log_path.read_text(), 'failure not latched')
     fd = os.open(mount/'failed', os.O_RDWR)
     assert os.pread(fd, 20, 0) == b'retained after error'
     with lock:
-        denied.remove(key)
+        publication.denied = False
     try:
         os.fsync(fd)
     except OSError as error:
@@ -272,10 +321,9 @@ try:
     os.close(fd)
 
     for sig in (None, signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
-        fd, key = create('failed-unmount-'+str(sig))
+        fd = create('failed-unmount-'+str(sig))
+        publication = gate(denied=True)
         os.write(fd, b'cannot be acknowledged')
-        with lock:
-            denied.add(key)
         before = log_path.read_text().count('background inode commit failed')
         os.close(fd)
         wait(lambda: log_path.read_text().count('background inode commit failed') > before,
@@ -289,16 +337,17 @@ try:
     # for both signal shutdown and an external unmount.
     for sig in (signal.SIGTERM, None):
         start('--shutdown-timeout', '1')
-        fd, key = create('deadline-'+str(sig))
+        fd = create('deadline-'+str(sig))
+        publication = gate()
         os.write(fd, b'deadline may discard this generation')
-        entered, release = gate(key)
+        entered, release = publication.entered, publication.release
         os.close(fd)
         assert entered.wait(timeout=10)
         before = log_path.read_text().count('mount shutdown deadline exceeded')
         started = time.monotonic()
         try:
             with lock:
-                expected = {request for request, path in active_requests.items() if path == key}
+                expected = {request for request, selected in active_requests.items() if selected is publication}
                 assert expected, 'deadline PUT is no longer blocked'
                 expected_disconnects.update(expected)  # Only these live requests may disconnect.
             stop(expect_error=True, sig=sig)
@@ -310,20 +359,18 @@ try:
                 with lock:
                     return expected.isdisjoint(active_requests)
             wait(completed, 'deadline PUT did not finish or clear its disconnect expectation')
-    assert not expected_disconnects
+    assert not expected_disconnects and not armed
     start()
-    fd, _ = create('after-deadline')
+    fd = create('after-deadline')
     os.write(fd, b'normal I/O after expected disconnects')
     os.fsync(fd)
     os.close(fd)
     stop()
-    print('Async close checks passed: last-close ownership, cross-file progress, fsync barrier, '
+    print('Async close checks passed: last-close ownership, cross-file progress, COW-page/root-CAS fsync barriers, '
           'unmount/INT/TERM/HUP drain, repeated signals, remount persistence, deferred errors, '
           'explicit retry, failed signal shutdown, whole-process deadline', flush=True)
 finally:
-    with lock:
-        for _, release in gates.values():
-            release.set()
+    release_gates()
     if process is not None:
         if os.path.ismount(mount):
             subprocess.run(['fusermount3', '-u', str(mount)], check=True)
