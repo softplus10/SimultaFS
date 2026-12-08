@@ -4,7 +4,7 @@ use crate::volume::persistent_writeback::{self as disk, Intent, Patch, Receipt, 
 
 struct Checkpoint {
     journal: Arc<disk::Journal>,
-    save: Option<(Intent, [u8; 16])>,
+    save: Option<(Intent, Arc<disk::Producer>)>,
     receipt: Option<Receipt>,
     _memory: Option<super::super::resources::Memory>,
 }
@@ -129,12 +129,12 @@ impl FileSession {
             fields: self.edits.attributes.fields(),
             actor: self.edits.attributes_actor,
         };
-        let owner = match self.persistent_owner {
-            Some(id) => id,
+        let owner = match &self.persistent_owner {
+            Some(owner) => owner.clone(),
             None => {
-                let id = crate::crypto::random_uuid()?;
-                self.persistent_owner = Some(id);
-                id
+                let owner = disk::Producer::new()?;
+                self.persistent_owner = Some(owner.clone());
+                owner
             }
         };
         Ok(Some(Checkpoint {
@@ -144,16 +144,49 @@ impl FileSession {
             _memory: Some(memory),
         }))
     }
-    pub(in crate::volume) async fn restore_intent(&mut self, intent: Intent) -> Result<()> {
-        self.journal_suspended = true;
-        self.recovering = true;
-        self.prepare().await?;
-        if intent.visible < self.size {
-            self.resize(intent.visible)?;
+    pub(in crate::volume) fn adopt_pending(&mut self) -> Result<()> {
+        if self.volume.store.is_transaction_view() {
+            return Ok(());
         }
-        self.resize(intent.size)?;
+        let Some(journal) = self.volume.journal() else {
+            return Ok(());
+        };
+        let owner = disk::Producer::new()?;
+        self.persistent_owner = Some(owner.clone());
+        let Some(intent) = journal.adopt_pending(self.base.body.id, owner)? else {
+            return Ok(());
+        };
+        if disk::marker(&self.base.body)? == Some(intent.intent) {
+            return journal.ack(intent.receipt());
+        }
+        if self.base.etag != intent.base_etag {
+            return Err(Error::Conflict);
+        }
+        self.restore_intent_state(intent)
+    }
+    pub(in crate::volume) async fn restore_intent(&mut self, intent: Intent) -> Result<()> {
+        self.prepare().await?;
+        self.restore_intent_state(intent)?;
+        self.recovering = true;
+        Ok(())
+    }
+    fn restore_intent_state(&mut self, intent: Intent) -> Result<()> {
+        intent.validate()?;
+        self.spool.set_len(intent.visible)?;
+        self.spool.set_len(intent.size)?;
+        self.size = intent.size;
+        self.edits = PendingEdits::new(&self.base);
+        self.edits.holes.insert(intent.visible, intent.size);
         for patch in &intent.patches {
-            self.write_once(patch.offset, &patch.bytes).await?;
+            self.spool
+                .charge(patch.offset, patch.offset + patch.bytes.len() as u64)?;
+            self.spool.write_all_at(&patch.bytes, patch.offset)?;
+            self.edits
+                .ranges
+                .insert(patch.offset, patch.offset + patch.bytes.len() as u64);
+            self.edits
+                .holes
+                .remove(patch.offset, patch.offset + patch.bytes.len() as u64);
         }
         self.edits.attributes = MetadataUpdate {
             mode: (intent.fields & 1 != 0).then_some(intent.metadata.mode),
@@ -170,7 +203,6 @@ impl FileSession {
         self.metadata = intent.metadata.clone();
         self.persistent = Some(intent.receipt());
         self.persistent_dirty = false;
-        self.journal_suspended = false;
         Ok(())
     }
 }

@@ -48,6 +48,16 @@ pub(crate) struct Receipt {
     pub intent: Id,
     pub sequence: u64,
 }
+pub(super) struct Producer {
+    pub id: Id,
+}
+impl Producer {
+    pub fn new() -> Result<Arc<Self>> {
+        Ok(Arc::new(Self {
+            id: crypto::random_uuid()?,
+        }))
+    }
+}
 #[derive(Serialize, Deserialize)]
 pub(super) struct Patch {
     pub offset: u64,
@@ -166,6 +176,7 @@ pub struct Journal {
     db: Database,
     client: std::sync::OnceLock<Id>,
     blocked: Mutex<BTreeMap<Id, String>>,
+    producers: Mutex<BTreeMap<Id, (Receipt, std::sync::Weak<Producer>)>>,
     uploaded: Mutex<std::collections::BTreeSet<Id>>,
     failed_namespace: Mutex<std::collections::BTreeSet<u64>>,
     ready: std::sync::atomic::AtomicBool,
@@ -365,6 +376,7 @@ impl Journal {
             db,
             client: std::sync::OnceLock::new(),
             blocked: Mutex::default(),
+            producers: Mutex::default(),
             uploaded: Mutex::default(),
             failed_namespace: Mutex::default(),
             ready: std::sync::atomic::AtomicBool::new(false),
@@ -594,7 +606,11 @@ impl Journal {
     pub(super) fn client_id(&self) -> Id {
         *self.client.get().expect("initialized journal identity")
     }
-    pub(super) fn save(self: &Arc<Self>, mut intent: Intent, owner: Id) -> Result<Receipt> {
+    pub(super) fn save(
+        self: &Arc<Self>,
+        mut intent: Intent,
+        owner: Arc<Producer>,
+    ) -> Result<Receipt> {
         if !self.ready.load(std::sync::atomic::Ordering::Acquire) {
             return Err(Error::Other(
                 "recover encrypted pending writes before accepting new mutations".into(),
@@ -611,15 +627,64 @@ impl Journal {
         }
         self.with_db(move|j,tx|{
             let old:Option<(u64,Option<Vec<u8>>)>=tx.query_row("SELECT sequence,owner FROM intents WHERE inode=? ORDER BY sequence DESC LIMIT 1",[intent.inode.as_slice()],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
-            if old.as_ref().and_then(|(_,owner)|owner.as_ref()).is_some_and(|previous|previous.as_slice()!=owner){return Err(std::io::Error::from_raw_os_error(libc::EBUSY).into())}
+            if old.as_ref().and_then(|(_,owner)|owner.as_ref()).is_some_and(|previous|previous.as_slice()!=owner.id){return Err(std::io::Error::from_raw_os_error(libc::EBUSY).into())}
             intent.sequence=old.map_or(0,|r|r.0).checked_add(1).ok_or(Error::TooLarge)?;intent.intent=crypto::random_uuid()?;intent.validate()?;
             let receipt=intent.receipt();
             let mut stmt=tx.prepare("SELECT id FROM intents WHERE inode=? AND pinned=0")?;
             let obsolete=stmt.query_map([intent.inode.as_slice()],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
             for key in obsolete{delete(tx,DATA,&key)?;tx.execute("DELETE FROM intents WHERE id=?",[key])?;}
             let key=id_string(intent.intent);j.put_record(tx,DATA,&key,&intent)?;
-            tx.execute("INSERT INTO intents(id,inode,sequence,owner) VALUES(?,?,?,?)",params![key,intent.inode.as_slice(),intent.sequence,owner.as_slice()])?;
+            tx.execute("INSERT INTO intents(id,inode,sequence,owner) VALUES(?,?,?,?)",params![key,intent.inode.as_slice(),intent.sequence,owner.id.as_slice()])?;
+            j.producers.lock().unwrap().insert(intent.inode,(receipt,Arc::downgrade(&owner)));
             Ok(receipt)
+        })
+    }
+    fn forget_producer(&self, receipt: Receipt) {
+        let mut producers = self.producers.lock().unwrap();
+        if producers
+            .get(&receipt.inode)
+            .is_some_and(|(r, _)| *r == receipt)
+        {
+            producers.remove(&receipt.inode);
+        }
+    }
+    /// Claim only a dead producer's complete intent. The durable owner update
+    /// and live weak token prevent a second session from stealing its state.
+    pub(super) fn adopt_pending(
+        self: &Arc<Self>,
+        inode: Id,
+        owner: Arc<Producer>,
+    ) -> Result<Option<Intent>> {
+        self.with_db(move |j, tx| {
+            let key: Option<String> = tx
+                .query_row(
+                    "SELECT id FROM intents WHERE inode=? ORDER BY sequence DESC LIMIT 1",
+                    [inode.as_slice()],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(key) = key else { return Ok(None) };
+            if j.producers
+                .lock()
+                .unwrap()
+                .get(&inode)
+                .and_then(|(_, w)| w.upgrade())
+                .is_some_and(|live| live.id != owner.id)
+            {
+                return Err(std::io::Error::from_raw_os_error(libc::EBUSY).into());
+            }
+            let cipher = get(tx, DATA, &key)?.ok_or(Error::Invalid)?;
+            let intent: Intent = j.decode(DATA, &key, &cipher)?;
+            intent.validate()?;
+            tx.execute(
+                "UPDATE intents SET owner=? WHERE id=?",
+                params![owner.id.as_slice(), key],
+            )?;
+            j.producers
+                .lock()
+                .unwrap()
+                .insert(inode, (intent.receipt(), Arc::downgrade(&owner)));
+            Ok(Some(intent))
         })
     }
     pub(super) fn ack(self: &Arc<Self>, receipt: Receipt) -> Result<()> {
@@ -632,10 +697,11 @@ impl Journal {
                 "injected local acknowledgement failure".into(),
             ));
         }
-        self.with_db(move |_, tx| {
+        self.with_db(move |j, tx| {
             let key = id_string(receipt.intent);
             delete(tx, DATA, &key)?;
             tx.execute("DELETE FROM intents WHERE id=?", [key])?;
+            j.forget_producer(receipt);
             Ok(())
         })
     }
@@ -748,6 +814,9 @@ impl Journal {
                 [record.sequence],
             )?;
             j.put_record(tx, META, "sequence", &record.sequence)?;
+            if let Some(owner) = record.owner {
+                j.forget_producer(owner);
+            }
             Ok(())
         })
     }
@@ -1040,8 +1109,11 @@ impl Volume {
                     );
                     continue;
                 }
-                let mut file = self.file(latest, spool)?;
-                file.restore_intent(intent).await?;
+                let mut file = self.open_file(latest, spool).await?;
+                if file.persistent != Some(intent.receipt()) {
+                    file.restore_intent(intent).await?;
+                }
+                file.recovering = true;
                 sessions.push(file);
             }
             let ids = sessions.iter().map(|f| f.base.body.id).collect::<Vec<_>>();

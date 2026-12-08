@@ -26,11 +26,11 @@ pub struct FileSession {
     spool: SpoolStore,
     uploads: UploadPipeline,
     edits: PendingEdits,
-    persistent: Option<super::persistent_writeback::Receipt>,
+    pub(super) persistent: Option<super::persistent_writeback::Receipt>,
     persistent_dirty: bool,
-    persistent_owner: Option<[u8; 16]>,
+    persistent_owner: Option<Arc<super::persistent_writeback::Producer>>,
     journal_suspended: bool,
-    recovering: bool,
+    pub(super) recovering: bool,
 }
 
 impl FileSession {
@@ -556,7 +556,7 @@ impl FileSession {
                 // writer may since have changed size/data while preserving it.
                 // Adopt a completely fresh spool; never relabel old cached bytes
                 // with the newer baseline or treat a foreign generation as ours.
-                let mut candidate = self.volume.file(latest, &self.cache_dir)?;
+                let mut candidate = self.volume.file_unrestored(latest, &self.cache_dir)?;
                 let own_generation = self
                     .base
                     .body
@@ -585,7 +585,7 @@ impl FileSession {
             let candidate = if self.edits.changed {
                 self.rebase(latest).await
             } else {
-                self.volume.file(latest, &self.cache_dir)
+                self.volume.file_unrestored(latest, &self.cache_dir)
             };
             match candidate {
                 Ok(mut candidate) => {
@@ -634,9 +634,9 @@ impl FileSession {
             &latest.body.metadata,
             &self.metadata,
         )?;
-        let mut candidate = self.volume.file(latest, &self.cache_dir)?;
+        let mut candidate = self.volume.file_unrestored(latest, &self.cache_dir)?;
         candidate.journal_suspended = true;
-        candidate.persistent_owner = self.persistent_owner;
+        candidate.persistent_owner = self.persistent_owner.clone();
         if self.edits.resized {
             if self.spool.visible_size() < original_size {
                 candidate.resize(self.spool.visible_size())?;

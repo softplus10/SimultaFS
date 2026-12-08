@@ -786,7 +786,23 @@ impl Volume {
         })
         .await
     }
+    /// Async session opening, including a possible durable owner handoff.
+    pub async fn open_file(
+        self: &Arc<Self>,
+        loaded: Loaded,
+        cache_dir: &Path,
+    ) -> Result<FileSession> {
+        let volume = self.clone();
+        let cache_dir = cache_dir.to_owned();
+        tokio::task::spawn_blocking(move || volume.file(loaded, &cache_dir)).await?
+    }
+    /// Synchronous variant; async callers should use open_file.
     pub fn file(self: &Arc<Self>, loaded: Loaded, cache_dir: &Path) -> Result<FileSession> {
+        let mut session = self.file_unrestored(loaded, cache_dir)?;
+        session.adopt_pending()?;
+        Ok(session)
+    }
+    fn file_unrestored(self: &Arc<Self>, loaded: Loaded, cache_dir: &Path) -> Result<FileSession> {
         self.ensure_usable(loaded.body.id)?;
         if loaded.body.kind != inode::FILE {
             return Err(Error::IsDirectory);

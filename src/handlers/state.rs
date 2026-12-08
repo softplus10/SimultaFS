@@ -221,7 +221,20 @@ impl S3Filesystem {
             Some(loaded) => loaded,
             None => self.runtime.block_on(self.inode_cache.open(node.id))?,
         };
-        let candidate = Arc::new(Mutex::new(self.volume.file(loaded, &self.cache)?));
+        let candidate = match self
+            .runtime
+            .block_on(self.volume.open_file(loaded, &self.cache))
+        {
+            Ok(candidate) => Arc::new(Mutex::new(candidate)),
+            Err(error) => {
+                // Another first opener may have installed and dirtied the
+                // shared session while this opener loaded its baseline.
+                if let Some(session) = self.active_session(&node.id) {
+                    return Ok((session, true));
+                }
+                return Err(error);
+            }
+        };
         loop {
             let mut handles = self.handles.lock().unwrap();
             if let Some(session) = handles.active_session(&node.id) {

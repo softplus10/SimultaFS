@@ -648,3 +648,55 @@ async fn small_spools_allocate_written_bytes_and_release_clean_buffers() {
     assert_eq!(v.resources.usage().0, before);
     assert!(readers.iter().all(|f| f.spool.memory_len() == 0));
 }
+
+#[tokio::test]
+async fn a_dead_producer_is_adopted_without_losing_durable_patches_or_resize_history() {
+    let server = Server::new();
+    let (v, mut file) = configured(&server).await;
+    let id = file.base.body.id;
+    file.write(0, &vec![3; 4096]).await.unwrap();
+    file.commit().await.unwrap();
+    file.resize(100).unwrap();
+    file.resize(4096).unwrap();
+    file.write(2000, b"queued").await.unwrap();
+    assert!(
+        v.file(v.load(id).await.unwrap(), &server.cache).is_err(),
+        "live producer was stolen"
+    );
+    drop(file);
+    let mut resumed = v.file(v.load(id).await.unwrap(), &server.cache).unwrap();
+    let mut expected = vec![0; 4096];
+    expected[..100].fill(3);
+    expected[2000..2006].copy_from_slice(b"queued");
+    assert_eq!(resumed.read(0, 4096).await.unwrap(), expected);
+    resumed.write(0, b"later").await.unwrap();
+    expected[..5].copy_from_slice(b"later");
+    resumed.commit().await.unwrap();
+    assert_eq!(v.journal().unwrap().pending(), 0);
+    drop(resumed);
+    let mut reader = v.file(v.load(id).await.unwrap(), &server.cache).unwrap();
+    assert_eq!(reader.read(0, 4096).await.unwrap(), expected);
+}
+#[tokio::test]
+async fn adopting_pending_bytes_in_an_indexed_base_preserves_writes_into_sparse_holes() {
+    let server = Server::new();
+    let (v, mut file) = server.file_with_single_record_packs(128 * 1024).await;
+    for n in 0..40 {
+        file.write(n * 100, b"x").await.unwrap();
+    }
+    file.commit().await.unwrap();
+    let id = file.base.body.id;
+    drop(file);
+    v.enable_persistent_writeback(options(&server)).unwrap();
+    let loaded = v.load(id).await.unwrap();
+    assert!(matches!(loaded.body.content, InodeContent::Indexed(_)));
+    let mut file = v.file(loaded, &server.cache).unwrap();
+    file.write(50, b"durable").await.unwrap();
+    drop(file);
+    let mut resumed = v.file(v.load(id).await.unwrap(), &server.cache).unwrap();
+    assert_eq!(resumed.read(50, 7).await.unwrap(), b"durable");
+    resumed.commit().await.unwrap();
+    drop(resumed);
+    let mut reader = v.file(v.load(id).await.unwrap(), &server.cache).unwrap();
+    assert_eq!(reader.read(50, 7).await.unwrap(), b"durable");
+}
