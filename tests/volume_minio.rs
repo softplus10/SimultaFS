@@ -26,6 +26,279 @@ fn prefix() -> String {
         u128::from_le_bytes(crypto::random_array().unwrap())
     )
 }
+
+#[tokio::test]
+#[ignore = "requires a disposable real S3/MinIO bucket"]
+async fn online_gc_shared_pack_snapshots_and_open_unlinked_files() {
+    use simultafs::volume::{OnlineGcOptions, SnapshotOptions};
+    let c = connection();
+    let prefix = prefix();
+    let v = Volume::format(
+        c.clone(),
+        prefix.clone(),
+        b"online gc",
+        WriterPolicy::default(),
+    )
+    .await
+    .unwrap();
+    let cache = std::env::temp_dir().join(format!(
+        "simultafs-online-gc-{}",
+        uuid::Uuid::from_bytes(crypto::random_uuid().unwrap()).simple()
+    ));
+    std::fs::create_dir(&cache).unwrap();
+    let id = v
+        .create(v.root, "owner", inode::FILE)
+        .await
+        .unwrap()
+        .body
+        .id;
+    let mut f = v.file(v.load(id).await.unwrap(), &cache).unwrap();
+    f.write(0, &vec![1; 8192]).await.unwrap();
+    f.commit().await.unwrap();
+    drop(f);
+    let shared = c
+        .list_page(&format!("{prefix}packs/"), None)
+        .await
+        .unwrap()
+        .objects;
+    assert_eq!(shared.len(), 1);
+    let clone = v.clone_file(id, v.root, "clone").await.unwrap().body.id;
+    let snapshot = v
+        .create_snapshot("before", SnapshotOptions::default())
+        .await
+        .unwrap();
+    let mut f = v.file(v.load(id).await.unwrap(), &cache).unwrap();
+    f.write(0, &vec![2; 8192]).await.unwrap();
+    f.commit().await.unwrap();
+    drop(f);
+    let mut open = v.file(v.load(clone).await.unwrap(), &cache).unwrap();
+    v.unlink(v.root, "clone").await.unwrap();
+    let opts = OnlineGcOptions {
+        delete: true,
+        retention: Duration::ZERO,
+        ..Default::default()
+    };
+    v.collect_garbage_online(opts).await.unwrap();
+    assert_eq!(open.read(0, 8192).await.unwrap(), vec![1; 8192]);
+    drop(open);
+    v.collect_garbage_online(opts).await.unwrap();
+    v.collect_garbage_online(opts).await.unwrap();
+    assert!(c.get(&shared[0].key, 10000).await.unwrap().is_some());
+    let saved = v.open_snapshot(snapshot.id).await.unwrap();
+    let mut sf = saved.file(saved.load(id).await.unwrap(), &cache).unwrap();
+    assert_eq!(sf.read(0, 8192).await.unwrap(), vec![1; 8192]);
+    drop(sf);
+    drop(saved);
+    v.delete_snapshot(snapshot.id, SnapshotOptions::default())
+        .await
+        .unwrap();
+    let report = v.collect_garbage_online(opts).await.unwrap();
+    assert!(report.deleted_objects > 0);
+    assert!(c.get(&shared[0].key, 10000).await.unwrap().is_none());
+    let mut f = v.file(v.load(id).await.unwrap(), &cache).unwrap();
+    assert_eq!(f.read(0, 8192).await.unwrap(), vec![2; 8192]);
+    drop(f);
+    eprintln!("online GC MinIO shared/snapshot report: {report:?}");
+    std::fs::remove_dir_all(cache).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a disposable real S3/MinIO bucket"]
+async fn online_gc_runs_with_an_independent_minio_writer() {
+    use simultafs::volume::OnlineGcOptions;
+    let c = connection();
+    let prefix = prefix();
+    let v = Volume::format(
+        c.clone(),
+        prefix.clone(),
+        b"online concurrency",
+        WriterPolicy::default(),
+    )
+    .await
+    .unwrap();
+    let id = v
+        .create(v.root, "stable", inode::FILE)
+        .await
+        .unwrap()
+        .body
+        .id;
+    let cache = std::env::temp_dir().join(format!(
+        "simultafs-online-race-{}",
+        uuid::Uuid::from_bytes(crypto::random_uuid().unwrap()).simple()
+    ));
+    std::fs::create_dir(&cache).unwrap();
+    for byte in [5, 6] {
+        let mut f = v.file(v.load(id).await.unwrap(), &cache).unwrap();
+        f.write(0, &vec![byte; 4096]).await.unwrap();
+        f.commit().await.unwrap();
+    }
+    let writer = Volume::open(
+        c.clone(),
+        prefix.clone(),
+        b"online concurrency",
+        None,
+        WriterPolicy::default(),
+    )
+    .await
+    .unwrap();
+    let task = tokio::spawn(async move {
+        for i in 0..32 {
+            writer
+                .create(writer.root, &format!("concurrent-{i:03}"), inode::FILE)
+                .await
+                .unwrap();
+        }
+        writer
+    });
+    let options = OnlineGcOptions {
+        delete: true,
+        retention: Duration::ZERO,
+        ..Default::default()
+    };
+    // Continuous writers may exhaust one planning budget. Retrying is safe:
+    // every actual deletion already has a persistent fenced manifest.
+    let first = v.collect_garbage_online(options).await;
+    let writer = task.await.unwrap();
+    let second = v.collect_garbage_online(options).await.unwrap();
+    assert_eq!(v.list(v.root).await.unwrap().len(), 33);
+    assert_eq!(writer.list(writer.root).await.unwrap().len(), 33);
+    let mut f = writer.file(writer.load(id).await.unwrap(), &cache).unwrap();
+    assert_eq!(f.read(0, 4096).await.unwrap(), vec![6; 4096]);
+    drop(f);
+    eprintln!("online GC concurrent MinIO first={first:?}; final={second:?}");
+    std::fs::remove_dir_all(cache).unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable real S3/MinIO bucket"]
+async fn online_gc_reopens_a_durable_manifest_after_delete_failure() {
+    use simultafs::{
+        storage::{
+            BoxFuture, ObjectStore,
+            s3::{ConnectionError, ObjectPage, StoredObject},
+        },
+        volume::OnlineGcOptions,
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+    struct Interrupt {
+        c: Connection,
+        fail: AtomicBool,
+    }
+    impl ObjectStore for Interrupt {
+        fn root_cas_conflicts_are_definitive(&self) -> bool {
+            true
+        }
+        fn get<'a>(
+            &'a self,
+            k: &'a str,
+            n: usize,
+        ) -> BoxFuture<'a, Result<Option<StoredObject>, ConnectionError>> {
+            Box::pin(self.c.get(k, n))
+        }
+        fn get_data_range<'a>(
+            &'a self,
+            k: &'a str,
+            o: u64,
+            n: usize,
+        ) -> BoxFuture<'a, Result<Option<StoredObject>, ConnectionError>> {
+            Box::pin(self.c.get_data_range(k, o, n))
+        }
+        fn put<'a>(
+            &'a self,
+            k: &'a str,
+            b: Vec<u8>,
+            e: Option<&'a str>,
+        ) -> BoxFuture<'a, Result<PutResult, ConnectionError>> {
+            Box::pin(self.c.put(k, b, e))
+        }
+        fn head_etag<'a>(&'a self, k: &'a str) -> BoxFuture<'a, Result<String, ConnectionError>> {
+            Box::pin(self.c.head_etag(k))
+        }
+        fn delete<'a>(&'a self, k: &'a str) -> BoxFuture<'a, Result<(), ConnectionError>> {
+            Box::pin(async move {
+                if self.fail.load(Ordering::SeqCst) {
+                    return Err("injected interrupted GC DELETE".into());
+                }
+                self.c.delete(k).await
+            })
+        }
+        fn delete_checked<'a>(
+            &'a self,
+            k: &'a str,
+            e: &'a str,
+        ) -> BoxFuture<'a, Result<(), ConnectionError>> {
+            Box::pin(self.c.delete_checked(k, e))
+        }
+        fn list_page<'a>(
+            &'a self,
+            k: &'a str,
+            t: Option<&'a str>,
+        ) -> BoxFuture<'a, Result<ObjectPage, ConnectionError>> {
+            Box::pin(self.c.list_page(k, t))
+        }
+    }
+    let c = connection();
+    let prefix = prefix();
+    let interrupted = Arc::new(Interrupt {
+        c: c.clone(),
+        fail: AtomicBool::new(false),
+    });
+    let store: Arc<dyn ObjectStore> = interrupted.clone();
+    let v = Volume::format(
+        store,
+        prefix.clone(),
+        b"durable GC",
+        WriterPolicy::default(),
+    )
+    .await
+    .unwrap();
+    let cache = std::env::temp_dir().join(format!(
+        "simultafs-gc-reopen-{}",
+        uuid::Uuid::from_bytes(crypto::random_uuid().unwrap()).simple()
+    ));
+    std::fs::create_dir(&cache).unwrap();
+    let id = v.create(v.root, "file", inode::FILE).await.unwrap().body.id;
+    let mut f = v.file(v.load(id).await.unwrap(), &cache).unwrap();
+    f.write(0, &vec![7; 8192]).await.unwrap();
+    f.commit().await.unwrap();
+    drop(f);
+    let old = c
+        .list_page(&format!("{prefix}packs/"), None)
+        .await
+        .unwrap()
+        .objects;
+    let mut f = v.file(v.load(id).await.unwrap(), &cache).unwrap();
+    f.write(0, &vec![8; 8192]).await.unwrap();
+    f.commit().await.unwrap();
+    drop(f);
+    let options = OnlineGcOptions {
+        delete: true,
+        retention: Duration::ZERO,
+        ..Default::default()
+    };
+    interrupted.fail.store(true, Ordering::SeqCst);
+    assert!(v.collect_garbage_online(options).await.is_err());
+    v.create(v.root, "survivor", inode::FILE).await.unwrap();
+    drop(v); // Lose every in-memory collector object; keep only real S3 state.
+    let v = Volume::open(
+        c.clone(),
+        prefix,
+        b"durable GC",
+        None,
+        WriterPolicy::default(),
+    )
+    .await
+    .unwrap();
+    let report = v.collect_garbage_online(options).await.unwrap();
+    assert!(report.resumed_deletions > 0);
+    assert!(c.get(&old[0].key, 10000).await.unwrap().is_none());
+    assert!(v.lookup(v.root, "survivor").await.unwrap().is_some());
+    let mut f = v.file(v.load(id).await.unwrap(), &cache).unwrap();
+    assert_eq!(f.read(0, 8192).await.unwrap(), vec![8; 8192]);
+    drop(f);
+    eprintln!("online GC MinIO reopened manifest: {report:?}");
+    std::fs::remove_dir_all(cache).unwrap();
+}
 #[test]
 fn directory_payload_validates_names_order_and_framing() {
     let d = Directory {

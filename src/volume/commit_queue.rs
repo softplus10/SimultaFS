@@ -670,8 +670,22 @@ async fn apply(
         }
         // Revisions were uploaded outside the lane; stage their references only.
         Publish(prepared) => {
+            let before = match view.load(prepared.loaded.body.id).await {
+                Ok(mut l) => {
+                    view.hydrate_file(&mut l).await?;
+                    Some(l)
+                }
+                Err(Error::Missing) => None,
+                Err(e) => return Err(e),
+            };
             if !transaction.stage_prepared(&prepared.writes).await? {
                 return Err(Error::Conflict);
+            }
+            view.reconcile_pack_refs(before.as_ref(), &prepared.loaded)
+                .await?;
+            if prepared.loaded.body.nlink == 0 {
+                view.store
+                    .retire_inode(prepared.loaded.body.id, prepared.loaded.etag.clone())?;
             }
             Reply::inode(prepared.loaded.clone())
         }

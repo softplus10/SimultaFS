@@ -11,6 +11,34 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// Provider-neutral conditional object store used by `volume`.
 pub trait ObjectStore: Send + Sync {
+    /// Project immutable index reads onto a small frozen baseline when none of
+    /// the index roots are staged. Avoid retaining an entire writer batch.
+    fn index_reader(&self, _roots: &[String]) -> Option<Arc<dyn ObjectStore>> {
+        None
+    }
+    fn retire_snapshot_tree(
+        &self,
+        _tree: crate::format::namespace::Reference,
+    ) -> Result<(), ConnectionError> {
+        Err("snapshot retirement outside a namespace transaction".into())
+    }
+    fn reader_pin(&self) -> Option<Arc<namespace::ReaderPin>> {
+        None
+    }
+    fn capture_generation(&self) -> Option<u64> {
+        None
+    }
+    fn retire_pack(
+        &self,
+        _pack: [u8; 16],
+        _birth: u64,
+        _retirement: [u8; 16],
+    ) -> Result<(), ConnectionError> {
+        Err("pack retirement outside a namespace transaction".into())
+    }
+    fn retire_inode(&self, _inode: [u8; 16], _revision: String) -> Result<(), ConnectionError> {
+        Err("inode retirement outside a namespace transaction".into())
+    }
     fn is_local_store(&self) -> bool {
         false
     }

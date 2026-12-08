@@ -13,6 +13,7 @@ fn info() -> SnapshotInfo {
             nanos: 4,
         },
         root: [2; 16],
+        generation: 0,
         tree: simultafs::format::namespace::Reference {
             id: [4; 16],
             len: 1234,
@@ -41,7 +42,7 @@ fn catalog_requires_canonical_unique_names_ids_and_bounded_entries() {
     for end in 0..encoded.len() {
         assert!(Catalog::decode(&encoded[..end]).is_err());
     }
-    for version in [1u16, 2] {
+    for version in [1u16, 2, 3] {
         let mut old = encoded.clone();
         old[8..10].copy_from_slice(&version.to_le_bytes());
         assert_eq!(

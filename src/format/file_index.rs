@@ -26,6 +26,7 @@ pub enum Value {
         chunk_offset: u32,
         chunk_len: u32,
         data: super::inode::DataContext,
+        lifetime: super::gc::PackStamp,
     },
     Version(u64),
 }
@@ -50,6 +51,7 @@ impl Record {
                 chunk_offset,
                 chunk_len,
                 data,
+                lifetime,
             } => super::inode::ChunkSlice {
                 offset: self.start,
                 len,
@@ -58,6 +60,7 @@ impl Record {
                 chunk_offset: *chunk_offset,
                 chunk_len: *chunk_len,
                 data: data.clone(),
+                lifetime: lifetime.clone(),
             },
             Value::Version(_) => return Err(FormatError::Invalid("extent record type")),
         };
@@ -71,6 +74,7 @@ impl Record {
             chunk_offset: piece.chunk_offset,
             chunk_len: piece.chunk_len,
             data: piece.data.clone(),
+            lifetime: piece.lifetime.clone(),
         };
         Self {
             start: piece.offset,
@@ -227,13 +231,13 @@ impl Page {
     }
     pub fn encode(&self) -> Result<Vec<u8>> {
         self.validate()?;
-        codec::frame(b"SMTFSFPG", 4, MAX_INLINE_SIZE, self)
+        codec::frame(b"SMTFSFPG", 5, MAX_INLINE_SIZE, self)
     }
     pub(crate) fn encoded_len(&self) -> Result<usize> {
         Ok(zeroize::Zeroizing::new(self.encode()?).len())
     }
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        let p: Self = codec::unframe(b"SMTFSFPG", 4, MAX_INLINE_SIZE, bytes)?;
+        let p: Self = codec::unframe(b"SMTFSFPG", 5, MAX_INLINE_SIZE, bytes)?;
         p.validate()?;
         Ok(p)
     }

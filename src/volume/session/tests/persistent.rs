@@ -159,11 +159,31 @@ async fn recovery_refuses_a_same_inode_remote_edit_and_keeps_the_local_intent() 
     drop(file);
     let v = restart(&v, options(&server));
     let before = server.state.root_puts.load(Ordering::SeqCst);
+    let generation = v
+        .store
+        .namespace_store()
+        .unwrap()
+        .gc_root()
+        .await
+        .unwrap()
+        .0
+        .generation;
     assert_eq!(
         v.recover_persistent_writeback(&server.cache).await.unwrap(),
         0
     );
-    assert_eq!(server.state.root_puts.load(Ordering::SeqCst), before);
+    assert_eq!(server.state.root_puts.load(Ordering::SeqCst), before + 1); // reader registration only
+    assert_eq!(
+        v.store
+            .namespace_store()
+            .unwrap()
+            .gc_root()
+            .await
+            .unwrap()
+            .0
+            .generation,
+        generation
+    );
     assert_eq!(v.journal().unwrap().pending(), 1);
     assert!(v.file(v.load(id).await.unwrap(), &server.cache).is_err());
     let remote = fresh(&v);
@@ -192,11 +212,31 @@ async fn lost_local_ack_does_not_replay_over_a_later_remote_commit() {
     drop(later);
     let v = restart(&v, options(&server));
     let before = server.state.root_puts.load(Ordering::SeqCst);
+    let generation = v
+        .store
+        .namespace_store()
+        .unwrap()
+        .gc_root()
+        .await
+        .unwrap()
+        .0
+        .generation;
     assert_eq!(
         v.recover_persistent_writeback(&server.cache).await.unwrap(),
         1
     );
-    assert_eq!(server.state.root_puts.load(Ordering::SeqCst), before);
+    assert_eq!(server.state.root_puts.load(Ordering::SeqCst), before + 1); // reader registration only
+    assert_eq!(
+        v.store
+            .namespace_store()
+            .unwrap()
+            .gc_root()
+            .await
+            .unwrap()
+            .0
+            .generation,
+        generation
+    );
     assert_eq!(v.journal().unwrap().pending(), 0);
     let mut reader = v.file(v.load(id).await.unwrap(), &server.cache).unwrap();
     assert_eq!(reader.read(0, 100).await.unwrap(), b"newer remote version");

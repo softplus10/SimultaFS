@@ -507,10 +507,23 @@ impl LocalNamespace {
                 Reply::Loaded(Box::new(volume.load(*id).await?))
             }
             Publish { id } => {
+                let before = match volume.load(*id).await {
+                    Ok(mut l) => {
+                        volume.hydrate_file(&mut l).await?;
+                        Some(l)
+                    }
+                    Err(Error::Missing) => None,
+                    Err(e) => return Err(e),
+                };
                 if !tx.stage_journaled(&record.writes).await? {
                     return Err(Error::Conflict);
                 }
-                Reply::Loaded(Box::new(volume.load(*id).await?))
+                let after = volume.load(*id).await?;
+                volume.reconcile_pack_refs(before.as_ref(), &after).await?;
+                if after.body.nlink == 0 {
+                    volume.store.retire_inode(*id, after.etag.clone())?;
+                }
+                Reply::Loaded(Box::new(after))
             }
             other => {
                 let mutation = match other {
@@ -564,6 +577,15 @@ impl LocalNamespace {
             return Err(Error::Conflict);
         }
         let reply = self.replay(volume, tx, record).await?;
+        // Journal replay preserves revision IDs after semantic edits. Retire
+        // exactly the installed revision, rather than the temporary replay ID.
+        for id in &record.affected {
+            if let Ok(loaded) = volume.load(*id).await
+                && loaded.body.nlink == 0
+            {
+                volume.store.retire_inode(*id, loaded.etag)?;
+            }
+        }
         for object in &record.objects {
             self.journal.restore_object(volume, *object).await?;
         }
@@ -772,6 +794,9 @@ impl LocalStore {
     }
 }
 impl ObjectStore for LocalStore {
+    fn reader_pin(&self) -> Option<Arc<crate::storage::namespace::ReaderPin>> {
+        self.local.state.lock().unwrap().view.reader_pin()
+    }
     fn is_local_store(&self) -> bool {
         true
     }

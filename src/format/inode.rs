@@ -13,7 +13,7 @@ use codec::{bounded_bytes, serialize_bytes};
 use std::fmt;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
-pub const VERSION: u16 = 13;
+pub const VERSION: u16 = 14;
 pub const FILE: u8 = 1;
 pub const DIRECTORY: u8 = 2;
 pub const SYMLINK: u8 = 3;
@@ -125,6 +125,7 @@ pub struct ChunkSlice {
     pub chunk_offset: u32,
     pub chunk_len: u32,
     pub data: DataContext,
+    pub lifetime: super::gc::PackStamp,
 }
 
 impl ChunkSlice {
@@ -143,6 +144,7 @@ impl ChunkSlice {
             chunk_offset: 0,
             chunk_len: len,
             data,
+            lifetime: super::gc::PackStamp::default(),
         }
     }
 

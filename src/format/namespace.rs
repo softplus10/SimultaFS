@@ -1,11 +1,11 @@
-//! Atomic namespace v4: encrypted root and ordered COW metadata B+Tree.
+//! Atomic namespace v5: COW metadata, retained roots and online GC fences.
 use super::{
     codec,
     header::{Algorithm, FormatError, SealedRegion},
 };
 use serde::{Deserialize, Serialize};
 
-pub const VERSION: u16 = 4;
+pub const VERSION: u16 = 5;
 pub const MAX_INLINE: usize = 2048;
 pub const MAX_PAGE: usize = 64 * 1024;
 pub const MAX_ROOT: usize = 16 * 1024;
@@ -37,6 +37,7 @@ pub struct Root {
     pub tree: Option<Reference>,
     #[serde(deserialize_with = "codec::bounded::<_, _, RECENT_COMMITS>")]
     pub recent: Vec<[u8; 16]>,
+    pub gc: super::gc::State,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Entry {
@@ -116,6 +117,7 @@ impl Root {
     }
     pub fn decode(bytes: &[u8]) -> Result<Self, FormatError> {
         let root: Self = codec::unframe(b"SMTFSNSR", VERSION, MAX_ROOT, bytes)?;
+        root.gc.validate(root.generation)?;
         if let Some(r) = &root.tree {
             r.validate(MAX_PAGE)?;
         }

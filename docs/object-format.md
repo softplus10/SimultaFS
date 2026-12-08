@@ -1,10 +1,10 @@
-# Inode v13 and data-chunk v2 formats
+# Inode v14 and data-chunk v2 formats
 
-Frozen baseline inode and chunk schemas; previous inode v1–v12 are rejected. Inode v13 stores independent record
+Current inode and chunk schemas; previous inode v1–v13 are rejected. Inode v14 stores independent record
 IDs/keys in encrypted extent metadata so clones never retain a future-write key.
 It retains UUID packs, authenticated slice extents,
 encrypted file extent/version trees, sparse holes, link counts, symbolic links,
-numeric POSIX metadata. Header is v9; publication uses the [atomic namespace](atomic-namespace.md).
+numeric POSIX metadata. Header is v10; publication uses the [atomic namespace](atomic-namespace.md).
 Code lives in `src/format/{header,inode,data_chunk}.rs`. The
 [S3/FUSE layer](s3-fuse.md) implements inline directory entries, conditional
 object publication and basic POSIX metadata. Multi-object metadata changes commit through one root CAS.
@@ -12,7 +12,7 @@ object publication and basic POSIX metadata. Multi-object metadata changes commi
 ## Inode envelope
 
 `SMTFSINO` + the 16-byte framing convention in [header format](header-format.md),
-version 13, followed by canonical Postcard:
+version 14, followed by canonical Postcard:
 
 ```
 InodeObject {
@@ -30,7 +30,7 @@ from that record key, never the inode key or a file-wide writer key. Wrapping
 and body profiles are independently described by the envelope. Creation currently
 uses the selected AEAD for both. Both supported AEADs are allowed for wrapping.
 
-Decrypted body has its own `SMTFSINB` frame, version 13:
+Decrypted body has its own `SMTFSINB` frame, version 14:
 
 ```
 InodeBody {
@@ -53,6 +53,7 @@ ChunkSlice {
   object:[u8;16], record_offset:u32, // pack UUID and record byte position
   chunk_offset:u32, chunk_len:u32,   // source offset and complete plaintext length
   data:DataContext,                 // this record only; never a future-write key
+  lifetime: { owner:[u8;16], birth:u64 }, // original owner and conservative birth generation
 }
 ```
 
@@ -101,10 +102,10 @@ logical range. Adjacent slices of one record with contiguous source offsets merg
 ## Complete object hierarchy
 
 ```text
-Volume header (v9)
+Volume header (v10)
 ├── filesystem_id, keyslots -> master key
 └── encrypted config -> root_inode, global naming config
-    └── immutable inode revision (v13; mapped through namespace root CAS)
+    └── immutable inode revision (v14; mapped through namespace root CAS)
         ├── wrapped_inode_key
         ├── protected (encrypted InodeBody)
         │   ├── id, kind, generation
@@ -125,9 +126,9 @@ Data pack: independently encrypted records, each nonce | ciphertext | tag
 Directory payload: name -> child inode id/kind (inline or directory index)
 ```
 
-The v9 header requires namespace v4 with canonical embedded revisions;
-directory payload encodings are unchanged. Inode v1–v12 and file-index pages
-v1–v3 are rejected. Existing volumes require explicit offline conversion,
+The v10 header requires namespace v5 with canonical embedded revisions and GC state;
+directory payload encodings are unchanged. Inode v1–v13 and file-index pages
+v1–v4 are rejected. Existing volumes require explicit offline conversion,
 recreation, or export/import using separate old and new clients. The filesystem
 client has no compatibility reader or automatic migration.
 
@@ -157,9 +158,9 @@ AAD is raw domain then canonical Postcard tuple. Version is u16; expected chunk
 plaintext length is u32. `metadata` in these contexts excludes the region's own
 ciphertext. Every context binds the trusted filesystem ID and exact S3 key.
 
-- `SimultaFS/inode-key\0`: `(11, fs_id, object_key,
+- `SimultaFS/inode-key\0`: `(14, fs_id, object_key,
   (wrapping_algorithm, wrapping_nonce, extensions))`.
-- `SimultaFS/inode-body\0`: `(11, fs_id, object_key,
+- `SimultaFS/inode-body\0`: `(14, fs_id, object_key,
   (full_wrapped_key_region, body_algorithm, body_nonce, extensions))`.
 - `SimultaFS/pack-record\0`: `(2, fs_id, object_key,
   (data_id, record_offset, common_algorithm, record_nonce, plaintext_length))`.
@@ -175,7 +176,7 @@ entire old, valid inode/header. Generation alone does not solve rollback.
 
 Storage integration uploads immutable packs and metadata revisions before atomically
 publishing their B+Tree root. See [atomic namespace](atomic-namespace.md) for
-wire schemas, read-set validation, ambiguous outcomes and offline reclamation.
+wire schemas, read-set validation, ambiguous outcomes and online/offline reclamation.
 File byte-range merge and append conflict rules remain unchanged.
 
 Mutation records form a compact last-writer map, ordered by generation. Byte

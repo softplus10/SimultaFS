@@ -27,8 +27,10 @@ and hard links observe local writes and resize before fsync. File data uses shar
 UUID packs with independent encrypted records. `--chunk-size` sets the record/read
 unit (default 8 MiB); `--pack-size` sets the S3 PUT plaintext target (default 32 MiB).
 See [data packs](docs/data-packs.md) for packing limits and barrier/memory flush policy.
-Data reclamation requires offline GC. New clean opens validate the latest inode. Numeric uid/gid/mode/timestamps are persisted. Full POSIX semantics and
-online orphan/inode reclamation remain future work. Offline namespace checking
+Committed retired versions and dead packs support [online GC](docs/online-gc.md)
+with retained roots, snapshot protection and reader fencing. Unpublished orphans
+still require exclusive offline GC. New clean opens validate the latest inode.
+Numeric uid/gid/mode/timestamps are persisted. Full POSIX semantics remain future work. Offline namespace checking
 and repair use [fsck](docs/fsck.md); offline inspection and collection use
 [gc](docs/garbage-collection.md). See the [policy contract](docs/concurrency-and-metadata.md).
 Large directories promote to an [encrypted B+tree](docs/directory-index.md), with

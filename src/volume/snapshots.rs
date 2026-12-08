@@ -183,7 +183,8 @@ impl Volume {
             .store
             .namespace_store()
             .expect("namespace-backed volume");
-        let mut volume = self.view(namespace.frozen(info.tree.clone()));
+        let mut volume =
+            self.view(namespace.frozen_with_pin(info.tree.clone(), self.store.reader_pin()));
         volume.root = info.root;
         Arc::new(volume)
     }
@@ -229,21 +230,25 @@ impl Volume {
     /// Pin the currently committed namespace tree without publishing a snapshot.
     pub async fn pin_committed(&self) -> Result<CommittedView> {
         let namespace = self.store.namespace_store().ok_or(Error::Invalid)?;
-        let tree = namespace.committed_tree().await?.ok_or(Error::Missing)?;
-        let volume = Arc::new(self.view(namespace.frozen(tree)));
+        let volume = Arc::new(self.view(namespace.read_view().await?));
         volume.load(volume.root).await?;
         Ok(CommittedView { volume })
     }
     pub async fn open_snapshot(&self, id: [u8; 16]) -> Result<SnapshotView> {
-        let info = self
-            .list_snapshots()
-            .await?
-            .into_iter()
-            .find(|s| s.id == id)
-            .ok_or(Error::Missing)?;
-        let volume = self.snapshot_volume(&info);
-        volume.load(info.root).await?;
-        Ok(SnapshotView { info, volume })
+        self.read_transaction(|view| async move {
+            let info = view
+                .read_snapshot_catalog()
+                .await?
+                .catalog
+                .snapshots
+                .into_iter()
+                .find(|s| s.id == id)
+                .ok_or(Error::Missing)?;
+            let volume = view.snapshot_volume(&info);
+            volume.load(info.root).await?;
+            Ok(SnapshotView { info, volume })
+        })
+        .await
     }
 
     async fn check_tree_etags(&self, tree: &Reachable) -> Result<()> {
@@ -301,6 +306,8 @@ impl Volume {
                 etag: String::new(),
                 index: None,
                 _memory: memory,
+                _pin: self.store.reader_pin(),
+                _reader: None,
             };
             if let Some(directory) = &mut directory {
                 for entry in &mut directory.entries {
@@ -344,6 +351,7 @@ impl Volume {
             created: Timestamp::now(),
             root: self.root,
             tree: self.store.capture_tree().ok_or(Error::Invalid)?,
+            generation: self.store.capture_generation().ok_or(Error::Invalid)?,
             extensions: vec![],
         };
         catalog.snapshots.push(info.clone());
@@ -366,7 +374,8 @@ impl Volume {
             .iter()
             .position(|s| s.id == id)
             .ok_or(Error::Missing)?;
-        catalog.snapshots.remove(index);
+        let removed = catalog.snapshots.remove(index);
+        self.store.retire_snapshot_tree(removed.tree)?;
         self.publish_snapshot_catalog(&catalog, &extensions, Some(&etag))
             .await
     }

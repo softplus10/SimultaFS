@@ -1,6 +1,6 @@
 //! Versioned binary storage formats. Decoding does not authenticate ciphertext.
 
-mod codec;
+pub(crate) mod codec;
 mod common;
 pub mod data_chunk;
 pub mod header;
@@ -15,4 +15,5 @@ pub mod metadata;
 pub mod file_index;
 pub mod snapshot;
 
+pub mod gc;
 pub mod namespace;

@@ -121,7 +121,11 @@ async fn offline_gc_marks_indexed_pages_hardlinks_sparse_files_and_preserves_for
     let deletes = server.state.delete_started.load(Ordering::SeqCst);
     let report = v.collect_garbage(GcOptions::default()).await.unwrap();
     assert_eq!(server.state.delete_started.load(Ordering::SeqCst), deletes);
-    assert_eq!(*server.state.objects.lock().unwrap(), before);
+    assert!(
+        fixture::without_root_register(server.state.objects.lock().unwrap().clone())
+            == fixture::without_root_register(before),
+        "GC reporting must leave every content object unchanged"
+    );
     assert_eq!(report.live_inodes, 4);
     assert_eq!(report.logical_file_bytes, 1_000_010);
     assert_eq!(report.ignored_objects, 1);
@@ -342,9 +346,11 @@ async fn volume_gc_keeps_shared_packs_until_the_last_inode_reference_is_removed(
     // but GC must continue preserving legacy multi-record shared objects.
     let id = crypto::random_uuid().unwrap();
     let name = v.data_name(&id);
+    let lifetime = pieces(&a.base.body)[0].lifetime.clone();
     let mut encoded = Vec::new();
     for (file, value) in [(&mut a, 1u8), (&mut b, 2u8)] {
         let mut piece = pieces(&file.base.body)[0].clone();
+        piece.lifetime = lifetime.clone();
         piece.object = id;
         piece.record_offset = encoded.len() as u32;
         let context = crate::format::data_chunk::RecordContext {

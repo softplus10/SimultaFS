@@ -1,8 +1,8 @@
 # File extent and last-writer indexes
 
-Inode v13 uses `Indexed(FileRoot)` (enum tag 2), Inline (tag 0) and flat
-slice extents (tag 1). Header v9 requires the [clustered atomic namespace](atomic-namespace.md); directory payloads and metadata chunk v2 keep their encodings.
-Pre-freeze inode v1–v12 and file-index page v1–v3 are rejected.
+Inode v14 uses `Indexed(FileRoot)` (enum tag 2), Inline (tag 0) and flat
+slice extents (tag 1). Header v10 requires the [clustered atomic namespace](atomic-namespace.md); directory payloads and metadata chunk v2 keep their encodings.
+Earlier inode v1–v13 and file-index page v1–v4 are rejected.
 
 Small files retain the flat representation. Publication promotes a file when it
 exceeds 1,024 chunk references, 512 mutation groups, 2,048 last-writer intervals,
@@ -20,14 +20,15 @@ Root { child:Child, height:u8 }
 Child { first:u64, end:u64, count:u64, id:[u8;16], len:u32 }
 Page = Leaf(Vec<Record>) | Branch(Vec<Child>)
 Record { start:u64, end:u64, value:Value }
-Value = Extent { object:[u8;16], record_offset:u32, chunk_offset:u32, chunk_len:u32, data:DataContext } | Version(u64)
+Value = Extent { object:[u8;16], record_offset:u32, chunk_offset:u32, chunk_len:u32, data:DataContext, lifetime:PackStamp } | Version(u64)
+PackStamp { owner:[u8;16], birth:u64 }
 ```
 
 Each tree has at most 1,000,000 records, fanout 128, height at most six, and
 64 KiB plaintext pages. These are format/resource bounds, not verified workload
 scale. `start..end` ranges and child spans are ordered and nonoverlapping;
 child counts and bounds must match the authenticated page. Pages use an
-`SMTFSFPG` v4 frame. Leaf and branch tags are 0/1; extent and version tags are 0/1.
+`SMTFSFPG` v5 frame. Leaf and branch tags are 0/1; extent and version tags are 0/1.
 Pages are encrypted with the inode's chunk key/profile and compact chunk v2
 framing. Names use a key derived from the inode key with HKDF label
 `SimultaFS/v1/file-index-name`, the HMAC-SHA256 chunk naming domain, a fresh allocation
@@ -67,9 +68,10 @@ New immutable data packs and metadata revisions must upload before the namespace
 root CAS. File/inode and private-index edits publish together through that one
 CAS; failures retain the old committed tree. Retiring predecessor index keys is
 a logical namespace edit in the same transaction. Their physical revisions/pages
-remain readable to pinned roots and snapshots until exclusive offline GC.
+remain readable to pinned roots and snapshots until [online GC](online-gc.md)
+can retire them. Unpublished orphans still require exclusive offline GC.
 A missing page still referenced by a committed tree is an I/O error.
-No volume-wide counter, journal, new server, or application lock is introduced.
+Pack-reference changes and committed retirement history use the same root CAS.
 
 ## Validation
 

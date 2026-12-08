@@ -22,6 +22,14 @@ async fn multiple_keyslots_select_change_remove_and_preserve_existing_data() {
     let mut working = v.file(loaded, &server.cache).unwrap();
     working.write(0, b"data").await.unwrap();
     working.commit().await.unwrap();
+    let content_before = v
+        .store
+        .namespace_store()
+        .unwrap()
+        .gc_root()
+        .await
+        .unwrap()
+        .0;
     let before = server.state.objects.lock().unwrap().clone();
     let mut header = HeaderSession::open(connection.clone(), prefix)
         .await
@@ -91,11 +99,23 @@ async fn multiple_keyslots_select_change_remove_and_preserve_existing_data() {
         let after = server.state.objects.lock().unwrap();
         assert_eq!(before.len(), after.len());
         for (name, value) in &before {
-            if name != "keys/header" {
+            if name != "keys/header" && name != "keys/namespace/root" {
                 assert_eq!(after.get(name), Some(value));
             }
         }
     }
+    let content_after = v
+        .store
+        .namespace_store()
+        .unwrap()
+        .gc_root()
+        .await
+        .unwrap()
+        .0;
+    assert_eq!(content_before.generation, content_after.generation);
+    assert_eq!(content_before.tree, content_after.tree);
+    assert_eq!(content_before.recent, content_after.recent);
+    assert_eq!(content_before.gc.history, content_after.gc.history);
     let reopened = Volume::open(
         connection,
         prefix.into(),

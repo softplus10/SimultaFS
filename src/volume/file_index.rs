@@ -39,8 +39,10 @@ impl Volume {
             p.clone()
         } else {
             let name = self.file_page_name(l, c)?;
-            let stored = self
-                .store
+            let stored = l
+                ._reader
+                .as_ref()
+                .unwrap_or(&self.store)
                 .get(&name, c.len as usize + 64)
                 .await?
                 .ok_or(Error::ChunkMissing)?;
@@ -212,6 +214,7 @@ impl Volume {
             pages: cache,
             _memory: memory,
         }));
+        l._reader = None; // the complete private index is now in the bounded page cache
         Ok(())
     }
     async fn write_index_page(
@@ -434,9 +437,37 @@ impl Volume {
     pub(super) async fn publish_file_expected_inner(
         &self,
         l: &Loaded,
-        body: inode::InodeBody,
+        mut body: inode::InodeBody,
         expected: Option<&str>,
     ) -> Result<Loaded> {
+        if let InodeContent::Chunks(chunks) = &mut body.content {
+            let birth = self
+                .store
+                .namespace_store()
+                .ok_or(Error::Invalid)?
+                .generation_lower_bound()
+                .checked_add(1)
+                .ok_or(Error::TooLarge)?;
+            for p in &mut chunks.extents {
+                if p.lifetime.owner == [0; 16] {
+                    p.lifetime = crate::format::gc::PackStamp {
+                        owner: body.id,
+                        birth,
+                    };
+                }
+            }
+        }
+        if self.store.capture_generation().is_some() {
+            if let Some(expected) = expected
+                && self.store.head_etag(&self.inode_name(&body.id)?).await? != expected
+            {
+                return Err(Error::Conflict);
+            }
+            let mut after = l.clone();
+            after.body = body.clone();
+            self.reconcile_pack_refs(expected.map(|_| l), &after)
+                .await?;
+        }
         let count = super::pieces(&body).len();
         let range_count: usize = body.mutations.iter().map(|m| m.ranges.len()).sum();
         if l.index.is_none()

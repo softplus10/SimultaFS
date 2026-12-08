@@ -16,6 +16,7 @@ fn namespace_envelopes_authenticate_context_and_reject_tampering() {
         generation: 0,
         tree: None,
         recent: vec![],
+        gc: Default::default(),
     }
     .encode()
     .unwrap();
@@ -43,6 +44,7 @@ fn root_history_is_bounded_unique_and_matches_generation() {
         generation: 2,
         tree: Some(reference()),
         recent: vec![[1; 16], [2; 16]],
+        gc: Default::default(),
     };
     assert!(Root::decode(&root.encode().unwrap()).is_ok());
     for root in [
@@ -162,12 +164,63 @@ fn rejects_copy_based_namespace_versions_before_reading_canonical_values() {
         generation: 0,
         tree: None,
         recent: vec![],
+        gc: Default::default(),
     };
-    for version in [1u16, 2, 3] {
+    for version in [1u16, 2, 3, 4] {
         let mut bytes = root.encode().unwrap();
         bytes[8..10].copy_from_slice(&version.to_le_bytes());
         assert!(
             matches!(Root::decode(&bytes),Err(FormatError::UnsupportedVersion(v)) if v==version)
         );
+    }
+}
+
+#[test]
+fn reader_fences_reject_invalid_floors_and_duplicate_client_identities() {
+    use simultafs::format::gc::{Client, State};
+    let client = Client {
+        id: [3; 16],
+        generation: 1,
+        expires: 1000,
+    };
+    for gc in [
+        State {
+            floor: 2,
+            ..Default::default()
+        },
+        State {
+            clients: vec![client.clone(), client.clone()],
+            ..Default::default()
+        },
+        State {
+            clients: vec![Client {
+                id: [0; 16],
+                ..client.clone()
+            }],
+            ..Default::default()
+        },
+        State {
+            clients: vec![Client {
+                generation: 2,
+                ..client.clone()
+            }],
+            ..Default::default()
+        },
+        State {
+            floor: 1,
+            clients: vec![Client {
+                generation: 0,
+                ..client
+            }],
+            ..Default::default()
+        },
+    ] {
+        let root = Root {
+            generation: 1,
+            tree: None,
+            recent: vec![[1; 16]],
+            gc,
+        };
+        assert!(Root::decode(&root.encode().unwrap()).is_err());
     }
 }

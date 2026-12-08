@@ -9,7 +9,7 @@ use std::{fmt, marker::PhantomData};
 type Result<T> = std::result::Result<T, FormatError>;
 const PREFIX_SIZE: usize = 16;
 
-pub(super) fn frame<T: Serialize>(
+pub(crate) fn frame<T: Serialize>(
     magic: &[u8; 8],
     version: u16,
     limit: usize,
@@ -25,7 +25,7 @@ pub(super) fn frame<T: Serialize>(
     out.extend_from_slice(&body);
     Ok(out)
 }
-pub(super) fn unframe<T: DeserializeOwned + Serialize>(
+pub(crate) fn unframe<T: DeserializeOwned + Serialize>(
     magic: &[u8; 8],
     version: u16,
     limit: usize,

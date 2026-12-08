@@ -1,7 +1,7 @@
-# Header format v9
+# Header format v10
 
-Header v9 requires namespace v4 canonical embedded B+Tree values, immutable-root snapshots (catalog v3) and atomic namespaces.
-Earlier header versions v1–v8 are rejected before volume access.
+Header v10 requires namespace v5 retained roots/reader fencing, inode v14 pack lifetimes and immutable-root snapshots (catalog v4). See [online GC](online-gc.md).
+Earlier header versions v1–v9 are rejected before volume access.
 The stable locator is the S3 object key `header` (under a caller-selected prefix).
 All integers in the 16-byte framing prefix are little endian:
 

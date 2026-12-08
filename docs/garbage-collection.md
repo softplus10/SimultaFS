@@ -1,5 +1,9 @@
 # Offline object inspection and collection
 
+For collection while mounts and writers remain active, use the separate
+[`gc --online` protocol](online-gc.md). The inspection/sweep rules below describe
+the existing offline mode, which also releases online history and reader leases.
+
 `simultafs gc` reports reachable and unreferenced objects in one volume prefix.
 It does not repair namespace operations, replay writes, restore open files, or
 change any live inode/header. It adds no journal, remote counter, or service.
