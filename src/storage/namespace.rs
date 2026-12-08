@@ -27,7 +27,37 @@ const MAX_WRITES: usize = 1024;
 const MAX_INVENTORY: usize = 100_000;
 const MAX_STAGED: usize = 32 * 1024 * 1024;
 type Result<T> = std::result::Result<T, ConnectionError>;
-type PageCache = VecDeque<(([u8; 16], u32, Vec<u8>), Page)>;
+type PageCacheKey = ([u8; 16], u32, Vec<u8>);
+#[derive(Default)]
+struct PageCache {
+    entries: VecDeque<(PageCacheKey, Page)>,
+    bytes: usize,
+}
+impl PageCache {
+    fn get(&mut self, key: &PageCacheKey) -> Option<Page> {
+        let index = self.entries.iter().position(|(k, _)| k == key)?;
+        let entry = self.entries.remove(index)?;
+        let page = entry.1.clone();
+        self.entries.push_back(entry);
+        Some(page)
+    }
+    fn insert(&mut self, key: PageCacheKey, page: Page) {
+        if let Some(index) = self.entries.iter().position(|(k, _)| k == &key) {
+            let old = self.entries.remove(index).unwrap();
+            self.bytes -= old.0.1 as usize;
+        }
+        // Keep the previous worst-case encoded-byte budget, but allow small
+        // radix pages to survive large scans instead of evicting at 128 items.
+        while self.entries.len() >= 4096 || self.bytes + key.1 as usize > 8 * 1024 * 1024 {
+            let Some(old) = self.entries.pop_front() else {
+                break;
+            };
+            self.bytes -= old.0.1 as usize;
+        }
+        self.bytes += key.1 as usize;
+        self.entries.push_back((key, page));
+    }
+}
 type Prepared = BTreeMap<([u8; 16], u32, Vec<u8>, [u8; 32]), Option<Reference>>;
 type Changes = BTreeMap<String, Option<Reference>>;
 type PageUploads = tokio::task::JoinSet<Result<()>>;
@@ -171,7 +201,7 @@ impl NamespaceStore {
                 suite,
                 metrics: Counters::default(),
                 pages: Mutex::default(),
-                values: Mutex::default(),
+                values: Mutex::new(MetadataCache::with_entries(4096)),
                 known_root: Mutex::default(),
                 read_cache_ms: AtomicU64::new(0),
                 read_refresh: tokio::sync::Mutex::default(),
@@ -379,10 +409,7 @@ impl NamespaceStore {
         let cache_key = (r.id, r.len, path.to_vec());
         {
             let mut cache = self.inner.pages.lock().unwrap();
-            if let Some(index) = cache.iter().position(|(key, _)| key == &cache_key) {
-                let entry = cache.remove(index).unwrap();
-                let page = entry.1.clone();
-                cache.push_back(entry);
+            if let Some(page) = cache.get(&cache_key) {
                 return Ok(page);
             }
         }
@@ -399,11 +426,7 @@ impl NamespaceStore {
         }
         let page = Page::decode(&bytes, path)?;
         let mut cache = self.inner.pages.lock().unwrap();
-        cache.retain(|(key, _)| key != &cache_key);
-        if cache.len() >= 128 {
-            cache.pop_front();
-        }
-        cache.push_back((cache_key, page.clone()));
+        cache.insert(cache_key, page.clone());
         Ok(page)
     }
     async fn save_page(
@@ -435,10 +458,7 @@ impl NamespaceStore {
             match owner.inner.base.put_immutable(&key, bytes).await? {
                 PutResult::Applied(_) => {
                     let mut cache = owner.inner.pages.lock().unwrap();
-                    if cache.len() >= 128 {
-                        cache.pop_front();
-                    }
-                    cache.push_back(((cached_reference.id, cached_reference.len, path), page));
+                    cache.insert((cached_reference.id, cached_reference.len, path), page);
                     Ok(())
                 }
                 PutResult::Conflict => Err("immutable namespace page collision".into()),
