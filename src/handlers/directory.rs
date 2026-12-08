@@ -342,33 +342,16 @@ impl S3Filesystem {
                 }
                 cursor.offset += 1;
             }
-            // Bound both memory and speculative requests, even for tiny FUSE
-            // buffers. Attributes are fetched in parallel, without extra parent
-            // lookups for each child. Normal CAS validation remains unchanged.
-            let entries = self.runtime.block_on(self.volume.directory_after(
-                cursor.id,
-                cursor.after.as_deref(),
-                self.volume.writer.parallelism.min(8),
-            ))?;
-            let loaded = self.runtime.block_on(async {
-                let mut jobs = tokio::task::JoinSet::new();
-                for (i, entry) in entries.iter().enumerate() {
-                    let volume = self.volume.clone();
-                    let id = entry.id;
-                    jobs.spawn(async move { (i, volume.load(id).await) });
-                }
-                let mut loaded = vec![None; entries.len()];
-                while let Some(result) = jobs.join_next().await {
-                    let (i, result) = result?;
-                    match result {
-                        Ok(value) => loaded[i] = Some(value),
-                        Err(Error::Missing) => {} // concurrent unlink
-                        Err(e) => return Err(e),
-                    }
-                }
-                Ok::<_, Error>(loaded)
-            })?;
-            for (entry, loaded) in entries.into_iter().zip(loaded) {
+            // Return useful batches even when uploads are deliberately serial.
+            // All child attributes share the directory listing's pinned root.
+            let entries = self
+                .runtime
+                .block_on(self.volume.directory_after_with_inodes(
+                    cursor.id,
+                    cursor.after.as_deref(),
+                    32,
+                ))?;
+            for (entry, loaded) in entries {
                 if let Some(loaded) = loaded {
                     let ino = self.register(cursor.ino, &entry)?;
                     registered.push(ino);

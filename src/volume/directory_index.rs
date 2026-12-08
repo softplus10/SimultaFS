@@ -406,4 +406,37 @@ impl Volume {
         self.read_transaction(|v| async move { v.directory_after_inner(id, after, limit).await })
             .await
     }
+
+    /// Names and attributes from one committed root. Missing children remain in
+    /// the result so a caller can advance its cursor past a dangling entry.
+    /// Read parallelism is independent of the writer's upload configuration.
+    pub async fn directory_after_with_inodes(
+        &self,
+        id: [u8; 16],
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<(Entry, Option<Loaded>)>> {
+        self.read_transaction(|view| async move {
+            let entries = view.directory_after_inner(id, after, limit).await?;
+            let mut loaded = vec![None; entries.len()];
+            for (chunk_index, chunk) in entries.chunks(8).enumerate() {
+                let mut jobs = tokio::task::JoinSet::new();
+                for (offset, entry) in chunk.iter().enumerate() {
+                    let view = view.clone();
+                    let id = entry.id;
+                    jobs.spawn(async move { (chunk_index * 8 + offset, view.load(id).await) });
+                }
+                while let Some(result) = jobs.join_next().await {
+                    let (index, result) = result?;
+                    match result {
+                        Ok(value) => loaded[index] = Some(value),
+                        Err(Error::Missing) => {}
+                        Err(error) => return Err(error),
+                    }
+                }
+            }
+            Ok(entries.into_iter().zip(loaded).collect())
+        })
+        .await
+    }
 }

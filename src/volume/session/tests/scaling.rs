@@ -5,6 +5,85 @@ use crate::{
 };
 
 #[tokio::test]
+async fn repeated_large_directory_attributes_reuse_immutable_revisions() {
+    let server = Server::new();
+    let v = Volume::format(
+        Connection::test_client(&server.endpoint),
+        "unit/".into(),
+        b"large listing",
+        WriterPolicy::default(),
+    )
+    .await
+    .unwrap();
+    for i in 0..300 {
+        v.create(v.root, &format!("file-{i:04}"), inode::FILE)
+            .await
+            .unwrap();
+    }
+    let reader = v.cold_view();
+    reader
+        .set_metadata_cache_ttl(Duration::from_secs(20))
+        .unwrap();
+    let entries = reader.list(reader.root).await.unwrap();
+    for entry in &entries {
+        reader.load(entry.id).await.unwrap();
+    }
+    let before = server.state.payload_gets.load(Ordering::SeqCst);
+    for entry in &entries {
+        reader.load(entry.id).await.unwrap();
+    }
+    assert_eq!(
+        server.state.payload_gets.load(Ordering::SeqCst) - before,
+        0,
+        "an unchanged directory should not refetch every inode on a second scan"
+    );
+}
+
+#[tokio::test]
+async fn directory_attribute_batches_pin_one_root_independent_of_upload_parallelism() {
+    let server = Server::new();
+    let v = Volume::format(
+        Connection::test_client(&server.endpoint),
+        "unit/".into(),
+        b"listing batch",
+        WriterPolicy {
+            parallelism: 2,
+            ..WriterPolicy::default()
+        },
+    )
+    .await
+    .unwrap();
+    for i in 0..40 {
+        v.create(v.root, &format!("file-{i:04}"), inode::FILE)
+            .await
+            .unwrap();
+    }
+    let before = server.state.root_gets.load(Ordering::SeqCst);
+    let entries = v
+        .directory_after_with_inodes(v.root, None, 32)
+        .await
+        .unwrap();
+    assert_eq!(entries.len(), 32);
+    assert_eq!(server.state.root_gets.load(Ordering::SeqCst) - before, 1);
+    for (entry, loaded) in &entries {
+        assert_eq!(entry.id, loaded.as_ref().unwrap().body.id);
+    }
+    let pinned = v.fresh_read_view().await.unwrap();
+    v.unlink(v.root, "file-0000").await.unwrap();
+    let old = pinned
+        .directory_after_with_inodes(v.root, None, 32)
+        .await
+        .unwrap();
+    assert_eq!(old[0].0.name, "file-0000");
+    assert!(old[0].1.is_some());
+    let fresh = v
+        .directory_after_with_inodes(v.root, None, 32)
+        .await
+        .unwrap();
+    assert_eq!(fresh[0].0.name, "file-0001");
+}
+
+#[tokio::test]
 async fn inherited_create_reuses_parent_read_and_keeps_setgid_rules() {
     let server = Server::new();
     let v = Volume::format_with_metadata(

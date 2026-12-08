@@ -7,13 +7,27 @@ const MAX_ENTRIES: usize = 128;
 const MAX_BYTES: usize = 8 * 1024 * 1024;
 const MAX_OBJECT_BYTES: usize = 256 * 1024;
 
-#[derive(Default)]
 pub(super) struct MetadataCache {
     entries: VecDeque<(String, Arc<StoredObject>)>,
     bytes: usize,
+    max_entries: usize,
+}
+
+impl Default for MetadataCache {
+    fn default() -> Self {
+        Self::with_entries(MAX_ENTRIES)
+    }
 }
 
 impl MetadataCache {
+    /// More small immutable revisions may share the same fixed byte budget.
+    pub(super) fn with_entries(max_entries: usize) -> Self {
+        Self {
+            entries: VecDeque::new(),
+            bytes: 0,
+            max_entries,
+        }
+    }
     pub(super) fn get(&mut self, key: &str, limit: usize) -> Option<Arc<StoredObject>> {
         let index = self.entries.iter().position(|(name, _)| name == key)?;
         let entry = self.entries.remove(index)?;
@@ -32,7 +46,7 @@ impl MetadataCache {
         {
             return;
         }
-        while self.entries.len() >= MAX_ENTRIES || self.bytes + bytes.len() > MAX_BYTES {
+        while self.entries.len() >= self.max_entries || self.bytes + bytes.len() > MAX_BYTES {
             let Some((_, old)) = self.entries.pop_front() else {
                 break;
             };
