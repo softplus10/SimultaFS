@@ -180,7 +180,8 @@ deletion with independent new writes, retained roots, dry runs, unpublished
 preparations and stale-client fencing. The ignored MinIO tests run these protocols
 against a real conditional S3 endpoint and an independent concurrent writer:
 
-Recorded results: [2026-12-08 MinIO validation](benchmarks/online-gc-minio-2026-12-08.md).
+Latest results: [2026-12-09 revision validation](benchmarks/online-gc-revision-minio-2026-12-09.md).
+The [original PR-head run](benchmarks/online-gc-minio-2026-12-08.md) covers the initial three online cases only.
 
 ```
 cargo test --locked --all-features --lib online_gc
