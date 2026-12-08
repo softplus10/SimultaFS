@@ -134,3 +134,22 @@ client, checks a same-inode conflict alongside healthy pending data, and compare
 ordinary `cp -a` and final remote fsync against an optional baseline executable.
 Every copied file is checked after remount. The crash model is process failure
 and injected I/O errors, not physical host power loss.
+
+## Queue lifetime and resource handling
+
+Metadata preparation and cold GETs run outside the admission lock. Installation
+checks the workspace version before journaling and publishing the new local view.
+Async journal waits use the blocking pool; synchronous APIs retain a synchronous
+contract and hand off a multi-thread runtime worker before waiting.
+
+Small-file RAM buffers start empty and grow only to cached/written bytes. Sparse
+extensions remain implicit zeros. Eviction drops and zeroizes the buffer and
+returns its memory reservation. A dead producer's intent is restored into a new
+session before later mutations; a live producer remains protected from stealing.
+
+After normal shutdown, a durably empty queue removes its matching remote ledger
+key through namespace CAS. Incomplete, conflicted or unacknowledged queues retain
+that replay proof. There is no time-based expiry. A failed cleanup is harmless
+and logged; it does not turn completed writes into an uncommitted-data failure.
+Queue identity persists across restarts. Copying or rolling back a live queue to
+reuse its identity in another process is unsupported.

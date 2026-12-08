@@ -770,6 +770,21 @@ impl Journal {
             .transpose()
         })
     }
+    /// Only a durably empty queue can retire its remote replay receipt.
+    pub(super) fn drained_sequence(self: &Arc<Self>) -> Result<Option<u64>> {
+        self.with_db(|j, tx| {
+            let pending: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM blobs WHERE kind IN (1,2))",
+                [],
+                |r| r.get(0),
+            )?;
+            if pending {
+                return Ok(None);
+            }
+            let cipher = get(tx, META, "sequence")?.ok_or(Error::Invalid)?;
+            Ok(Some(j.decode(META, "sequence", &cipher)?))
+        })
+    }
     pub(super) fn namespace_records(
         self: &Arc<Self>,
     ) -> Result<(Vec<super::local_namespace::Record>, u64)> {

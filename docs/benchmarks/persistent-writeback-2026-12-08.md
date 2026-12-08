@@ -1,5 +1,9 @@
 # Encrypted WAL and local namespace: MinIO/FUSE (2026-12-08)
 
+The timing sample below describes `4a69c70`, before the subsequent review fixes.
+Those fixes have separate correctness checks; the timings are not a measurement
+of the latest PR head.
+
 A disposable localhost MinIO bucket and unique prefixes were used. Both binaries
 are default-feature debug builds, with two upload slots, eight S3 request slots,
 a 20-second metadata TTL, a 2,000 ms background delay and a 32-file batch limit.

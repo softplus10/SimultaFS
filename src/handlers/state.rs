@@ -454,10 +454,18 @@ impl S3Filesystem {
     pub(super) fn shutdown(&self) {
         self.shutdown.begin(crate::shutdown::Phase::Writeback);
         self.poller.abort();
-        if let Err(error) = self.runtime.block_on(self.writeback.shutdown()) {
-            log::error!("mount shutdown has uncommitted data: {error}");
-        }
+        let drained = match self.runtime.block_on(self.writeback.shutdown()) {
+            Ok(()) => true,
+            Err(error) => {
+                log::error!("mount shutdown has uncommitted data: {error}");
+                false
+            }
+        };
         self.runtime.block_on(self.commits.shutdown());
+        if drained && let Err(error) = self.runtime.block_on(self.volume.retire_writeback_ledger())
+        {
+            log::warn!("could not retire empty writeback receipt; retained safely: {error}");
+        }
     }
 }
 

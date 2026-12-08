@@ -287,6 +287,9 @@ impl CommitQueue {
     pub async fn barrier(&self) -> Result<()> {
         self.submit(Mutation::Barrier).await?.done()
     }
+    pub(super) fn is_stopped(&self) -> bool {
+        self.state.lock().unwrap().stopped
+    }
     pub async fn shutdown(&self) {
         {
             let volume = self.volume.upgrade();

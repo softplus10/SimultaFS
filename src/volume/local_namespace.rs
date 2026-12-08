@@ -98,6 +98,7 @@ pub(super) struct LocalNamespace {
     refresh: tokio::sync::Mutex<()>,
     refreshed_at: Mutex<std::time::Instant>,
     volume: std::sync::OnceLock<std::sync::Weak<Volume>>,
+    retired_at: std::sync::atomic::AtomicU64,
 }
 
 impl Volume {
@@ -112,6 +113,17 @@ impl Volume {
             .is_local_store()
             .then(|| self.local.clone())
             .flatten()
+    }
+    /// Best-effort receipt reclamation after the publication lane has stopped.
+    /// Pending or failed records deliberately retain their remote receipt.
+    pub async fn retire_writeback_ledger(&self) -> Result<bool> {
+        let Some(local) = self.local_namespace() else {
+            return Ok(false);
+        };
+        if !self.commit_queue().is_some_and(|q| q.is_stopped()) {
+            return Err(Error::Invalid);
+        }
+        local.retire_ledger(self).await
     }
     /// Configure after the encrypted journal and before opening FUSE sessions.
     pub async fn with_local_namespace(self: &Arc<Self>) -> Result<Arc<Self>> {
@@ -140,6 +152,7 @@ impl Volume {
             refresh: tokio::sync::Mutex::new(()),
             refreshed_at: Mutex::new(std::time::Instant::now()),
             volume: std::sync::OnceLock::new(),
+            retired_at: std::sync::atomic::AtomicU64::new(u64::MAX),
         });
         let mut volume = self.view(Arc::new(LocalStore {
             local: local.clone(),
@@ -662,6 +675,32 @@ impl LocalNamespace {
         }
         // A subsequent publication/refresh retries if local admission stayed busy.
         Ok(())
+    }
+    pub(super) async fn retire_ledger(&self, volume: &Volume) -> Result<bool> {
+        use std::sync::atomic::Ordering;
+        let Some(sequence) = self.journal.blocking(|j| j.drained_sequence()).await? else {
+            return Ok(false);
+        };
+        if sequence == 0 || self.retired_at.load(Ordering::Acquire) == sequence {
+            return Ok(false);
+        }
+        // No admission lock during remote I/O. A newly started publication has a
+        // higher sequence; the logical-key read-set prevents deleting its receipt.
+        let transaction = self.namespace.begin().await?;
+        let key = self.ledger_key(&volume.prefix);
+        let Some(object) = transaction.get(&key, MAX_LEDGER).await? else {
+            self.retired_at.store(sequence, Ordering::Release);
+            return Ok(false);
+        };
+        if self.journal.decode_ledger(&object.bytes)? != sequence {
+            return Ok(false);
+        }
+        transaction.delete_checked(&key, &object.etag).await?;
+        let applied = self.namespace.commit(&transaction).await?;
+        if applied {
+            self.retired_at.store(sequence, Ordering::Release);
+        }
+        Ok(applied)
     }
     pub async fn read_ledger(&self, volume: &Volume) -> Result<u64> {
         match volume

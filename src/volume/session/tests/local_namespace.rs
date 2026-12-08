@@ -196,6 +196,10 @@ async fn local_name_conflict_isolated_and_unrelated_local_create_merges_with_rem
     );
     assert!(v.lookup(v.root, "remote-only").await.unwrap().is_some());
     finish(&q, worker).await;
+    assert!(
+        !v.retire_writeback_ledger().await.unwrap(),
+        "conflicted records lost their replay receipt"
+    );
     drop(q);
     drop(v);
     let v = attach(&server, remote(&server).await).await;
@@ -327,4 +331,57 @@ async fn cold_metadata_get_does_not_hold_admission_and_stale_preparation_retries
     assert_eq!(observer.list(cold).await.unwrap().len(), 1);
     assert_eq!(observer.list(warm).await.unwrap().len(), 2);
     finish(&q, worker).await;
+}
+
+#[tokio::test]
+async fn clean_shutdown_retires_the_ledger_and_the_same_cache_can_publish_again() {
+    let server = Server::new();
+    let v = configured(&server).await;
+    let observer = remote(&server).await;
+    let key = v.local_namespace().unwrap().ledger_key(&v.prefix);
+    for i in 0..3 {
+        let q = v.enable_commit_queue().unwrap();
+        let worker = tokio::spawn(q.clone().run());
+        v.create(v.root, &format!("entry-{i}"), FILE).await.unwrap();
+        q.barrier().await.unwrap();
+        assert!(
+            v.retire_writeback_ledger().await.is_err(),
+            "active publication lane retired its receipt"
+        );
+        assert!(observer.store.get(&key, 4096).await.unwrap().is_some());
+        finish(&q, worker).await;
+        assert!(v.retire_writeback_ledger().await.unwrap());
+        assert!(observer.store.get(&key, 4096).await.unwrap().is_none());
+        assert!(!v.retire_writeback_ledger().await.unwrap());
+    }
+    assert_eq!(observer.list(observer.root).await.unwrap().len(), 3);
+}
+#[tokio::test]
+async fn lost_local_ack_preserves_the_ledger_until_recovery_retires_the_pending_record() {
+    let server = Server::new();
+    let v = configured(&server).await;
+    let q = v.enable_commit_queue().unwrap();
+    v.create(v.root, "applied", FILE).await.unwrap();
+    let local = v.local_namespace().unwrap();
+    let record = local.pending().pop().unwrap();
+    let ns = v.store.namespace_store().unwrap();
+    let tx = ns.begin().await.unwrap();
+    let view = v.view(tx.clone());
+    local.replay_remote(&view, &tx, &record).await.unwrap();
+    local.write_ledger(&view, record.sequence).await.unwrap();
+    assert!(ns.commit(&tx).await.unwrap());
+    assert!(
+        !local.retire_ledger(&v).await.unwrap(),
+        "deleted replay proof while a local record remained"
+    );
+    let puts = server.state.root_puts.load(Ordering::SeqCst);
+    let worker = tokio::spawn(q.clone().run());
+    q.barrier().await.unwrap();
+    assert_eq!(
+        server.state.root_puts.load(Ordering::SeqCst),
+        puts,
+        "replayed an already published operation"
+    );
+    finish(&q, worker).await;
+    assert!(v.retire_writeback_ledger().await.unwrap());
 }
