@@ -270,7 +270,9 @@ def main():
             start(0)
         m = mounts[0]
         if args.directory_entries:
-            if args.seed_helper:
+            # Attribute mutations need files owned by the mounting user. The
+            # library import intentionally follows Volume::create defaults (uid 0).
+            if args.seed_helper and not args.metadata_updates:
                 stop(0)
                 with phase('seed_directory', setup=True):
                     subprocess.run([str(Path(args.seed_helper).resolve()), str(password), prefix,
@@ -486,8 +488,8 @@ def main():
         version = subprocess.check_output([minio, '--version'], text=True).splitlines()[0]
         report = dict(label=args.label, measured_at=datetime.datetime.now(datetime.timezone.utc).isoformat(),
             backend='isolated local MinIO', filesystem=filesystem, minio_version=version, minio_sha256=sha256(minio),
-            binary_sha256=sha256(binary), seed_helper_sha256=sha256(args.seed_helper) if args.seed_helper else None, added_round_trip_ms=args.latency_ms,
-            settings=dict(clients=[1,2,4,8],rounds=args.rounds,parallelism=2,s3_requests=8,proxy_connection='close',copy_only=args.copy_only,metadata_cache_seconds=args.metadata_cache_seconds, directory_entries=args.directory_entries, background_entries=args.background_entries, directory_file_bytes=args.directory_file_bytes, metadata_updates=args.metadata_updates, atomic_seed=bool(args.seed_helper)),
+            binary_sha256=sha256(binary), seed_helper_sha256=sha256(args.seed_helper) if args.seed_helper and not args.metadata_updates else None, added_round_trip_ms=args.latency_ms,
+            settings=dict(clients=[1] if args.directory_entries or args.copy_only else [1,2,4,8],rounds=args.rounds,parallelism=2,s3_requests=8,proxy_connection='close',copy_only=args.copy_only,metadata_cache_seconds=args.metadata_cache_seconds, directory_entries=args.directory_entries, background_entries=args.background_entries, directory_file_bytes=args.directory_file_bytes, metadata_updates=args.metadata_updates, atomic_seed=bool(args.seed_helper) and not args.metadata_updates),
             verified=verified and not cleanup_errors, cleanup_errors=cleanup_errors, phases=phases)
         (work/'report.json').write_text(json.dumps(report,indent=2)+'\n')
         if not cleanup_errors:

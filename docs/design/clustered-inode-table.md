@@ -117,3 +117,18 @@ does **not** remove their PUTs. COW still adds write/storage amplification.
 The old prototype results are in [the historical benchmark](../benchmarks/packed-inode-prototype-2026-12-08.md).
 The new implementation rejects older formats. No migration or production
 reformat is performed.
+
+## Observed cost before adoption
+
+Initial disposable-MinIO comparisons reduce first attribute-scan requests from
+773 to 18 for 300 files plus 10,000 background files. A separate 300-file FUSE
+creation workload uses the same 300 root commits but uploads about five times
+as many bytes and retains about six times as many bytes before GC. Early directory
+indexing and copying embedded inode headers both contribute. This is a read/write
+tradeoff, not an overall performance win. See the
+[measured workloads](../benchmarks/clustered-inode-btree-2026-12-08.md).
+
+Further write work should examine the page-size target, avoiding duplicate revision
+copies, and removing unnecessary namespace indirection for already immutable
+auxiliary pages. Each needs separate GC/failure/consistency validation; none is
+assumed safe or included implicitly in these results.

@@ -13,10 +13,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     }
     let endpoint = std::env::var("S3_ENDPOINT_URL")?;
     let bucket = std::env::var("S3_BUCKET")?;
-    if !endpoint.starts_with("http://127.0.0.1:")
-        || bucket != "namespace-benchmark"
-        || !a[2].starts_with("minio-namespace-")
-    {
+    let loopback = endpoint
+        .strip_prefix("http://")
+        .and_then(|a| a.trim_end_matches('/').parse::<std::net::SocketAddr>().ok())
+        .is_some_and(|a| a.ip().is_loopback() && a.port() != 0);
+    if !loopback || bucket != "namespace-benchmark" || !a[2].starts_with("minio-namespace-") {
         return Err("only disposable loopback benchmark volumes allowed".into());
     }
     let count: usize = a[3].parse()?;

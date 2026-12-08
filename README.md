@@ -1,4 +1,4 @@
-> Clustered inode B+Tree test branch. See [the architecture](docs/design/clustered-inode-table.md) and [the earlier radix comparison](docs/benchmarks/packed-inode-prototype-2026-12-08.md). This format is not deployed to the existing Drive volume.
+> Clustered inode B+Tree test branch. See [the architecture](docs/design/clustered-inode-table.md) and [MinIO measurements](docs/benchmarks/clustered-inode-btree-2026-12-08.md). This format is not deployed to the existing Drive volume.
 
 # SimultaFS
 

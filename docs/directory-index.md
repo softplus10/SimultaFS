@@ -1,10 +1,11 @@
 # Encrypted directory index
 
 Small directories retain the existing `SMTFSDIR` v1 sorted inline payload, at
-most 1,024 entries and 64 KiB encoded. An edit exceeding either bound promotes
-the directory to an immutable B+tree. Names remain UTF-8 and 1–255 bytes.
+most 1,024 entries and 64 KiB encoded at the wire level. The clustered writer
+promotes name lists above **512 encoded bytes** to an immutable B+tree, keeping
+the directory inode header small. Names remain UTF-8 and 1–255 bytes.
 
-The directory inode still uses inode v12 with Inline content. A `SMTFSDIR` v2
+The directory inode still uses inode v13 with Inline content. A `SMTFSDIR` v2
 root descriptor replaces the v1 payload for indexed directories:
 
 ```
@@ -26,7 +27,8 @@ rejects repeated page IDs. Empty directories use the v1 inline payload.
 Pages use the inode's chunk encryption key/profile and chunk v2 AEAD framing.
 Their S3 names use the header's secret naming configuration, a fresh random
 128-bit allocation ID per page and chunk index zero. AAD binds the filesystem,
-actual object key, profile and plaintext length. Neither names nor plaintext
+logical metadata key, profile and plaintext length. The immutable namespace
+revision path is separate from that encryption name. Neither names nor plaintext
 page indexes are published outside encryption.
 
 ## Publication and concurrency
@@ -50,5 +52,5 @@ objects; an [offline collector](garbage-collection.md) can reclaim them.
 
 ## Compatibility
 
-Header v6/inode v12 require a fresh volume. Directory payload v1/v2 and file-index
+Header v8/inode v13 require a fresh volume. Directory payload v1/v2 and file-index
 payloads retain their encodings inside the new immutable namespace storage.
