@@ -12,6 +12,7 @@ type Id = [u8; 16];
 /// Admission bound. Full queues make callers wait for space instead of failing:
 /// a rejected background publication would otherwise latch a writeback error.
 const PENDING_LIMIT: usize = 256;
+#[derive(Clone)]
 pub(crate) enum Mutation {
     Create {
         parent: Id,
@@ -56,6 +57,7 @@ pub(crate) enum Mutation {
     Local(Arc<super::local_namespace::Record>),
     Barrier,
 }
+#[derive(Clone)]
 pub(crate) struct PreparedPublish {
     pub(super) loaded: Loaded,
     pub(super) writes: Vec<crate::storage::namespace::PreparedWrite>,
@@ -173,18 +175,18 @@ impl CommitQueue {
         {
             loop {
                 let changed = local.busy_changed.notified();
-                let _admission = local.admission.lock().await;
-                if self.state.lock().unwrap().closing {
-                    return Err(Error::Other("commit queue stopped".into()));
-                }
-                if local.blocked_by_direct(&volume, &operation).await? {
-                    drop(_admission);
-                    changed.await;
-                    continue;
-                }
                 if let Mutation::Publish(p) = &operation
                     && p.loaded.body.size()? > super::persistent_writeback::SMALL_FILE_LIMIT as u64
                 {
+                    let _admission = local.admission.lock().await;
+                    if self.state.lock().unwrap().closing {
+                        return Err(Error::Other("commit queue stopped".into()));
+                    }
+                    if local.busy([p.loaded.body.id]) {
+                        drop(_admission);
+                        changed.await;
+                        continue;
+                    }
                     local.begin_direct(p.loaded.body.id);
                     self.state.lock().unwrap().pending.push_back(Ticket {
                         operation,
@@ -196,7 +198,21 @@ impl CommitQueue {
                     self.changed.notify_one();
                     return Ok(receiver);
                 }
-                let (reply, record) = local.admit(&volume, operation).await?;
+                let (version, prepared) = local.prepare(&volume, operation.clone()).await;
+                let _admission = local.admission.lock().await;
+                if self.state.lock().unwrap().closing {
+                    return Err(Error::Other("commit queue stopped".into()));
+                }
+                if !local.version_matches(version) {
+                    continue;
+                }
+                let prepared = prepared?;
+                if local.prepared_busy(&prepared) {
+                    drop(_admission);
+                    changed.await;
+                    continue;
+                }
+                let (reply, record) = local.admit(prepared)?;
                 let (dummy, _) = oneshot::channel();
                 let mut state = self.state.lock().unwrap();
                 state

@@ -77,6 +77,11 @@ pub(crate) struct Record {
     pub owner: Option<Receipt>,
     objects: Vec<Id>,
 }
+pub(super) struct Prepared {
+    transaction: Arc<Transaction>,
+    reply: Reply,
+    record: Record,
+}
 struct State {
     view: Arc<Transaction>,
     records: BTreeMap<u64, Arc<Record>>,
@@ -148,35 +153,22 @@ impl Volume {
     }
 }
 impl LocalNamespace {
-    pub async fn blocked_by_direct(&self, volume: &Volume, operation: &Mutation) -> Result<bool> {
-        let mut ids = vec![];
-        let mut names = vec![];
-        match operation {
-            Mutation::Link { id, .. } | Mutation::Metadata { id, .. } => ids.push(*id),
-            Mutation::Publish(p) => ids.push(p.loaded.body.id),
-            Mutation::Unlink { parent, name } | Mutation::Rmdir { parent, name } => {
-                names.push((*parent, name))
-            }
-            Mutation::Rename {
-                parent,
-                name,
-                new_parent,
-                new_name,
-                ..
-            } => {
-                names.push((*parent, name));
-                names.push((*new_parent, new_name));
-            }
-            _ => {}
-        }
-        let view = volume.view(self.read_view());
-        for (parent, name) in names {
-            if let Some(entry) = view.lookup(parent, name).await? {
-                ids.push(entry.id);
-            }
-        }
+    pub fn busy(&self, ids: impl IntoIterator<Item = Id>) -> bool {
         let busy = self.busy.lock().unwrap();
-        Ok(ids.iter().any(|id| busy.contains(id)))
+        ids.into_iter().any(|id| busy.contains(&id))
+    }
+    pub fn version_matches(&self, version: u64) -> bool {
+        self.state.lock().unwrap().version == version
+    }
+    pub fn prepared_busy(&self, prepared: &Prepared) -> bool {
+        self.busy(
+            prepared
+                .record
+                .dependencies
+                .iter()
+                .chain(&prepared.record.affected)
+                .copied(),
+        )
     }
     pub fn begin_direct(&self, id: Id) {
         self.busy.lock().unwrap().insert(id);
@@ -203,13 +195,25 @@ impl LocalNamespace {
             uuid::Uuid::from_bytes(self.journal.client_id()).simple()
         )
     }
-    /// Caller holds admission, including appending the resulting worker ticket.
-    pub async fn admit(
+    /// Speculate against one immutable workspace without holding admission.
+    /// Errors are versioned too: callers retry them if the workspace changed.
+    pub async fn prepare(&self, volume: &Volume, operation: Mutation) -> (u64, Result<Prepared>) {
+        let (version, transaction) = {
+            let state = self.state.lock().unwrap();
+            (state.version, state.view.fork_workspace())
+        };
+        let result = match transaction {
+            Ok(transaction) => self.prepare_view(volume, operation, transaction).await,
+            Err(error) => Err(error.into()),
+        };
+        (version, result)
+    }
+    async fn prepare_view(
         &self,
         volume: &Volume,
         operation: Mutation,
-    ) -> Result<(Reply, Arc<Record>)> {
-        let transaction = self.state.lock().unwrap().view.fork_workspace()?;
+        transaction: Arc<Transaction>,
+    ) -> Result<Prepared> {
         let view = volume.view(transaction.clone());
         let mut guards = vec![];
         let mut names = vec![];
@@ -386,13 +390,6 @@ impl LocalNamespace {
         } else {
             vec![]
         };
-        let sequence = self
-            .state
-            .lock()
-            .unwrap()
-            .sequence
-            .checked_add(1)
-            .ok_or(Error::TooLarge)?;
         let mut dependencies = parents.into_iter().collect::<Vec<_>>();
         dependencies.extend(
             affected
@@ -400,8 +397,8 @@ impl LocalNamespace {
                 .copied()
                 .filter(|_| !matches!(kind, Kind::Create { .. })),
         );
-        let record = Arc::new(Record {
-            sequence,
+        let record = Record {
+            sequence: 0,
             kind,
             guards,
             names: name_guards,
@@ -410,14 +407,31 @@ impl LocalNamespace {
             writes,
             owner,
             objects,
-        });
+        };
+        Ok(Prepared {
+            transaction,
+            reply,
+            record,
+        })
+    }
+    /// Caller holds admission and checked the preparation version. No remote I/O.
+    pub fn admit(&self, mut prepared: Prepared) -> Result<(Reply, Arc<Record>)> {
+        let sequence = self
+            .state
+            .lock()
+            .unwrap()
+            .sequence
+            .checked_add(1)
+            .ok_or(Error::TooLarge)?;
+        prepared.record.sequence = sequence;
+        let record = Arc::new(prepared.record);
         self.journal.save_namespace(record.as_ref().clone())?;
         let mut state = self.state.lock().unwrap();
         state.sequence = sequence;
         state.version += 1;
-        state.view = transaction;
+        state.view = prepared.transaction;
         state.records.insert(sequence, record.clone());
-        Ok((reply, record))
+        Ok((prepared.reply, record))
     }
     async fn replay(&self, volume: &Volume, tx: &Transaction, record: &Record) -> Result<Reply> {
         for id in &record.dependencies {

@@ -246,3 +246,53 @@ async fn deferred_cached_page_write_avoids_root_get_and_cannot_overwrite_a_forei
     );
     finish(&q, worker).await;
 }
+
+#[tokio::test]
+async fn cold_metadata_get_does_not_hold_admission_and_stale_preparation_retries() {
+    let server = Server::new();
+    let base = Volume::format(
+        Connection::test_client(&server.endpoint),
+        "unit/".into(),
+        b"local WAL",
+        WriterPolicy::default(),
+    )
+    .await
+    .unwrap();
+    let cold = base
+        .create(base.root, "cold", inode::DIRECTORY)
+        .await
+        .unwrap()
+        .body
+        .id;
+    let warm = base
+        .create(base.root, "warm", inode::DIRECTORY)
+        .await
+        .unwrap()
+        .body
+        .id;
+    server.externalize(&base, cold).await;
+    let key = base.physical_name(&base.inode_name(&cold).unwrap()).await;
+    let v = attach(&server, remote(&server).await).await;
+    v.load(warm).await.unwrap();
+    let q = v.enable_commit_queue().unwrap();
+    *server.state.block_get.lock().unwrap() = Some(key);
+    let slow = tokio::spawn({
+        let v = v.clone();
+        async move { v.create(cold, "slow", FILE).await }
+    });
+    wait_for(|| server.state.get_started.load(Ordering::SeqCst) > 0).await;
+    tokio::time::timeout(Duration::from_secs(1), v.create(warm, "fast", FILE))
+        .await
+        .unwrap()
+        .unwrap();
+    server.release();
+    slow.await.unwrap().unwrap();
+    let (a, b) = tokio::join!(v.create(warm, "same", FILE), v.create(warm, "same", FILE));
+    assert_eq!(usize::from(a.is_ok()) + usize::from(b.is_ok()), 1);
+    let worker = tokio::spawn(q.clone().run());
+    q.barrier().await.unwrap();
+    let observer = remote(&server).await;
+    assert_eq!(observer.list(cold).await.unwrap().len(), 1);
+    assert_eq!(observer.list(warm).await.unwrap().len(), 2);
+    finish(&q, worker).await;
+}
