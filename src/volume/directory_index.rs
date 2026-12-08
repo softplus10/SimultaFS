@@ -205,7 +205,8 @@ impl Volume {
     ) -> Result<InodeContent> {
         validate_entries(&directory.entries, MAX_ENTRIES as usize)?;
         match directory.encode() {
-            Ok(bytes) => return Ok(InodeContent::Inline(bytes)),
+            Ok(bytes) if bytes.len() <= 512 => return Ok(InodeContent::Inline(bytes)),
+            Ok(_) => {}
             Err(crate::format::header::FormatError::TooLarge) => {}
             Err(error) => return Err(error.into()),
         }

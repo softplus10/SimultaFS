@@ -257,6 +257,7 @@ fn serve(mut stream: TcpStream, s: &State) -> std::io::Result<()> {
     }
     let inode_key = s.inode.lock().unwrap().clone();
     let relative = inode_key.split_once('/').map(|(_, r)| r).unwrap_or("");
+    let relative = crate::crypto::naming::route_hmac(relative).unwrap_or(relative);
     let is_inode = key == inode_key
         || (!relative.is_empty() && key.contains(&format!("/namespace/objects/{relative}.")));
     let is_payload = !is_inode && !key.contains("/namespace/");
@@ -271,7 +272,10 @@ fn serve(mut stream: TcpStream, s: &State) -> std::io::Result<()> {
         let matches_revision = rule.as_ref().is_some_and(|wanted| {
             key.contains(&format!(
                 "/namespace/objects/{}.",
-                wanted.split_once('/').map(|(_, r)| r).unwrap_or(wanted)
+                crate::crypto::naming::route_hmac(
+                    wanted.split_once('/').map(|(_, r)| r).unwrap_or(wanted)
+                )
+                .unwrap_or(wanted.split_once('/').map(|(_, r)| r).unwrap_or(wanted))
             ))
         }) && s.lose_put_once.lock().unwrap().is_none();
         if rule.as_deref() == Some(&key) || matches_revision {
@@ -356,7 +360,10 @@ fn serve(mut stream: TcpStream, s: &State) -> std::io::Result<()> {
                     if wanted == &key
                         || key.contains(&format!(
                             "/namespace/objects/{}.",
-                            wanted.split_once('/').map(|(_, r)| r).unwrap_or(wanted)
+                            crate::crypto::naming::route_hmac(
+                                wanted.split_once('/').map(|(_, r)| r).unwrap_or(wanted)
+                            )
+                            .unwrap_or(wanted.split_once('/').map(|(_, r)| r).unwrap_or(wanted))
                         ))
                     {
                         *left -= 1;

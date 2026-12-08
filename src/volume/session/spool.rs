@@ -87,7 +87,7 @@ impl SpoolStore {
     /// Punch holes in the local spool when the session is clean.
     /// Returns true if holes were actually punched and cache entries evicted.
     pub fn evict_clean(&mut self, size: u64) -> bool {
-        if size <= inode::MAX_INLINE_SIZE as u64 {
+        if size <= inode::FILE_INLINE_SIZE as u64 {
             return false;
         }
         // Failure to punch leaves the accounting intact; it must not turn a
@@ -125,7 +125,7 @@ impl SpoolStore {
         }
         let (all, _index_memory) = match &base.body.content {
             InodeContent::Chunks(_) => (pieces(&base.body), vec![]),
-            InodeContent::Indexed(root) if root.size > inode::MAX_INLINE_SIZE as u64 => {
+            InodeContent::Indexed(root) if root.size > inode::FILE_INLINE_SIZE as u64 => {
                 let (pieces, memory) = volume.indexed_read_pieces(base, start, end).await?;
                 (pieces, memory)
             }

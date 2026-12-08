@@ -66,6 +66,9 @@ fn mark(live: &mut BTreeSet<String>, inventory: &Inventory, key: String) -> Resu
 }
 fn owned_key(prefix: &str, key: &str) -> bool {
     key.strip_prefix(prefix).is_some_and(|name| {
+        if crate::crypto::naming::route_hmac(name).is_some() {
+            return true;
+        }
         if name == "snapshots/catalog" {
             return true;
         }

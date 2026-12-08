@@ -50,7 +50,7 @@ impl FileSession {
         cache_dir: PathBuf,
     ) -> Result<Self> {
         let inline = matches!(&base.body.content, InodeContent::Inline(_))
-            || matches!(&base.body.content, InodeContent::Indexed(root) if root.size <= inode::MAX_INLINE_SIZE as u64);
+            || matches!(&base.body.content, InodeContent::Indexed(root) if root.size <= inode::FILE_INLINE_SIZE as u64);
         let spool = SpoolStore::new(volume.resources.clone(), file, size, inline)?;
         let metadata = base.body.metadata.clone();
         let edits = PendingEdits::new(&base);
@@ -382,7 +382,7 @@ impl FileSession {
     /// Only complete append records are sent before the commit barrier.
     async fn seal_gaps(&mut self, finalize: bool) -> Result<()> {
         self.uploads.poll();
-        if self.uploads.has_error() || self.size <= inode::MAX_INLINE_SIZE as u64 {
+        if self.uploads.has_error() || self.size <= inode::FILE_INLINE_SIZE as u64 {
             return Ok(());
         }
         let append_start = match &self.base.body.content {
@@ -825,7 +825,7 @@ impl FileSession {
     }
 
     async fn build_commit_content(&mut self) -> Result<InodeContent> {
-        if self.size <= inode::MAX_INLINE_SIZE as u64 {
+        if self.size <= inode::FILE_INLINE_SIZE as u64 {
             return Ok(InodeContent::Inline(
                 self.read_once(0, self.size as usize).await?,
             ));

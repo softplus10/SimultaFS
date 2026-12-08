@@ -1,12 +1,9 @@
 //! Atomic namespace edits over one immutable root snapshot.
 use super::{Error, Loaded, Result, Volume, cas_backoff, retry_cas};
-use crate::{
-    crypto,
-    format::{
-        directory::{Directory, Entry},
-        inode::{self, InodeContent},
-        metadata::{Metadata, Timestamp},
-    },
+use crate::format::{
+    directory::{Directory, Entry},
+    inode::{self, InodeContent},
+    metadata::{Metadata, Timestamp},
 };
 use std::collections::BTreeSet;
 
@@ -168,13 +165,25 @@ impl Volume {
         if existing.is_some() {
             return Err(Error::Exists);
         }
-        let loaded = if let Some(content) = content {
-            self.create_inode_content(crypto::random_array()?, kind, metadata, content)
-                .await?
-        } else {
-            self.create_inode(crypto::random_array()?, kind, metadata)
-                .await?
-        };
+        let mut allocated = None;
+        for _ in 0..8 {
+            let id = self.allocate_inode(&parent)?;
+            let result = if let Some(content) = &content {
+                self.create_inode_content(id, kind, metadata.clone(), content.clone())
+                    .await
+            } else {
+                self.create_inode(id, kind, metadata.clone()).await
+            };
+            match result {
+                Ok(loaded) => {
+                    allocated = Some(loaded);
+                    break;
+                }
+                Err(Error::Conflict) => continue, // create-only ID collision, never overwrite
+                Err(error) => return Err(error),
+            }
+        }
+        let loaded = allocated.ok_or(Error::Conflict)?;
         let e = Entry {
             name: name.into(),
             id: loaded.body.id,

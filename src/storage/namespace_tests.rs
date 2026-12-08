@@ -305,7 +305,7 @@ async fn unrelated_root_winner_rebases_but_negative_reads_and_aba_invalidate_tra
     assert!(!n.commit(&stale).await.unwrap());
 }
 #[tokio::test]
-async fn radix_splits_path_copies_and_deletes_preserve_all_other_values() {
+async fn btree_splits_path_copies_and_deletes_preserve_all_other_values() {
     let (_, n) = setup().await;
     let t = n.begin().await.unwrap();
     for i in 0..180 {
@@ -369,13 +369,7 @@ async fn a_stale_first_cas_rebases_disjoint_work_and_reuses_preparations() {
     }
     assert!(n.commit(&seed).await.unwrap());
     let first = "k0000";
-    let second = (1..160)
-        .map(|i| format!("k{i:04}"))
-        .find(|key| {
-            crate::format::namespace::slot(&crate::format::namespace::hash(key), 0)
-                != crate::format::namespace::slot(&crate::format::namespace::hash(first), 0)
-        })
-        .unwrap();
+    let second = "k0159".to_owned();
     let a = n.begin().await.unwrap();
     let b = n.begin().await.unwrap();
     let ka = format!("unit/{first}");
@@ -597,10 +591,7 @@ async fn staged_replacements_apply_deletions_before_checking_the_inventory_budge
 async fn sweep_rejects_a_shared_page_before_listing_or_deleting_candidates() {
     use crate::format::namespace as wire;
     let (m, n) = setup().await;
-    let key = (0..100)
-        .map(|i| format!("key{i}"))
-        .find(|key| wire::slot(&wire::hash(key), 0) == 1)
-        .unwrap();
+    let key = "a".to_owned();
     let leaf = wire::Page::Leaf(vec![wire::Entry {
         key,
         inline: Vec::new(),
@@ -634,11 +625,15 @@ async fn sweep_rejects_a_shared_page_before_listing_or_deleting_candidates() {
     }
     let branch = wire::Page::Branch(vec![
         wire::Child {
-            slot: 0,
+            first: "a".into(),
+            last: "a".into(),
+            height: 0,
             page: references[0].clone(),
         },
         wire::Child {
-            slot: 1,
+            first: "c".into(),
+            last: "c".into(),
+            height: 0,
             page: references[0].clone(),
         },
     ]);
@@ -681,7 +676,9 @@ async fn sweep_rejects_a_shared_page_before_listing_or_deleting_candidates() {
         .unwrap();
     let before = m.objects.lock().unwrap().len();
     let error = n.sweep_versions(&[], None, 100_000).await.unwrap_err();
-    assert!(error.to_string().contains("repeated page"));
+    assert!(
+        error.to_string().contains("repeated page") || error.to_string().contains("range mismatch")
+    );
     assert_eq!(m.lists.load(Ordering::SeqCst), 0);
     assert_eq!(m.objects.lock().unwrap().len(), before);
 }
@@ -830,7 +827,7 @@ async fn full_root_scan_reads_beyond_4096_keys_but_rejects_a_changed_root() {
 async fn page_uploads_overlap_but_root_waits_for_all_children() {
     let (m, n) = setup().await;
     let transaction = n.begin().await.unwrap();
-    for i in 0..100 {
+    for i in 0..600 {
         transaction
             .put(&format!("unit/p{i:04}"), vec![i as u8], None)
             .await
@@ -859,7 +856,7 @@ async fn page_uploads_overlap_but_root_waits_for_all_children() {
     );
     gate.wait().await;
     assert!(commit.await.unwrap().unwrap());
-    for i in 0..100 {
+    for i in 0..600 {
         assert_eq!(
             bytes(&n, &format!("unit/p{i:04}")).await,
             Some(vec![i as u8])
@@ -1038,4 +1035,85 @@ async fn concurrent_cold_inode_reads_share_one_bundled_page_download() {
         assert_eq!(result.unwrap(), vec![7; 256]);
     }
     assert_eq!(m.gets.load(Ordering::SeqCst) - before, 1);
+}
+
+#[tokio::test]
+async fn btree_root_collapse_and_shared_snapshot_child_survive_sweep() {
+    let (memory, n) = setup().await;
+    let seed = n.begin().await.unwrap();
+    for i in 0..256 {
+        seed.put(&format!("unit/k{i:04}"), vec![7; 8], None)
+            .await
+            .unwrap();
+    }
+    assert!(n.commit(&seed).await.unwrap());
+    let old = n.begin().await.unwrap().capture_tree().unwrap();
+    let view = n.frozen(old.clone());
+    let delete = n.begin().await.unwrap();
+    for i in 0..128 {
+        delete.delete(&format!("unit/k{i:04}")).await.unwrap();
+    }
+    assert!(n.commit(&delete).await.unwrap());
+    let current = n.begin().await.unwrap().capture_tree().unwrap();
+    let name = format!(
+        "unit/namespace/pages/{}",
+        uuid::Uuid::from_bytes(current.id).simple()
+    );
+    let ciphertext = memory.get(&name, 65536 + 256).await.unwrap().unwrap();
+    let plain = crate::format::namespace::open(
+        &SecretKey::from_bytes([2; 32]),
+        &[1; 16],
+        &name,
+        &ciphertext.bytes,
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        crate::format::namespace::Page::decode(&plain, &[])
+            .unwrap()
+            .bounds()
+            .2,
+        0
+    );
+    n.sweep_versions(&[old], None, 10000).await.unwrap();
+    assert_eq!(bytes(view.as_ref(), "unit/k0000").await, Some(vec![7; 8]));
+    assert_eq!(bytes(&n, "unit/k0000").await, None);
+    assert_eq!(bytes(&n, "unit/k0255").await, Some(vec![7; 8]));
+}
+
+#[tokio::test]
+async fn btree_multilevel_mixed_insert_delete_matches_map_and_pinned_snapshot() {
+    let (_, n) = setup().await;
+    let mut expected = BTreeMap::new();
+    // Random-looking insertion order, enough byte-bounded leaves for three levels.
+    for batch in 0..6 {
+        let t = n.begin().await.unwrap();
+        for index in batch * 500..(batch + 1) * 500 {
+            let index = index * 997 % 3001;
+            let key = format!("unit/k{index:04}");
+            let value = vec![(index % 251) as u8; 400];
+            expected.insert(key.clone(), value.clone());
+            t.put(&key, value, None).await.unwrap();
+        }
+        assert!(n.commit(&t).await.unwrap());
+    }
+    let old_tree = n.begin().await.unwrap().capture_tree().unwrap();
+    let old = n.frozen(old_tree.clone());
+    let all = expected.clone();
+    for batch in 0..6 {
+        let t = n.begin().await.unwrap();
+        for key in all.keys().skip(batch * 500).take(500) {
+            if batch == 5 && key.ends_with('7') {
+                continue;
+            }
+            t.delete(key).await.unwrap();
+            expected.remove(key);
+        }
+        assert!(n.commit(&t).await.unwrap());
+    }
+    n.sweep_versions(&[old_tree], None, 10000).await.unwrap();
+    for (key, value) in all {
+        assert_eq!(bytes(&n, &key).await, expected.get(&key).cloned());
+        assert_eq!(bytes(old.as_ref(), &key).await, Some(value));
+    }
 }

@@ -13,12 +13,14 @@ use codec::{bounded_bytes, serialize_bytes};
 use std::fmt;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
-pub const VERSION: u16 = 12;
+pub const VERSION: u16 = 13;
 pub const FILE: u8 = 1;
 pub const DIRECTORY: u8 = 2;
 pub const SYMLINK: u8 = 3;
 pub const MAX_MUTATIONS: usize = 4096;
 pub const MAX_INLINE_SIZE: usize = 64 * 1024;
+/// Only tiny file payloads share inode headers; directory/index page bounds stay 64 KiB.
+pub const FILE_INLINE_SIZE: usize = 256;
 pub const MAX_CHUNK_REFERENCES: usize = 4096;
 pub const MAX_INODE_SIZE: usize = MAX_METADATA_SIZE;
 const INODE_MAGIC: &[u8; 8] = b"SMTFSINO";
@@ -294,6 +296,11 @@ impl InodeBody {
             return Err(FormatError::Invalid("inode kind"));
         }
 
+        if self.kind == FILE
+            && matches!(&self.content, InodeContent::Inline(bytes) if bytes.len() > FILE_INLINE_SIZE)
+        {
+            return Err(FormatError::TooLarge);
+        }
         if self.deleted && self.kind != DIRECTORY {
             return Err(FormatError::Invalid("deleted directory"));
         }

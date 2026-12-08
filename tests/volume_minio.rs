@@ -260,10 +260,10 @@ async fn persistence_cow_sparse_truncate_conflicts_and_directory_merge() {
     // Unlinked inode survives for existing readers; reclamation is deferred.
     assert!(volume.load(id).await.is_ok());
     let logical = volume.inode_name(&volume.root).unwrap();
-    let revision_prefix = format!(
-        "{prefix}namespace/objects/{}.",
-        logical.strip_prefix(&prefix).unwrap()
-    );
+    let route = logical.strip_prefix(&prefix).unwrap();
+    let physical_name = crypto::naming::route_hmac(route).unwrap();
+    assert!(!physical_name.contains("~inode:"));
+    let revision_prefix = format!("{prefix}namespace/objects/{physical_name}.");
     let revisions = c.list_page(&revision_prefix, None).await.unwrap();
     assert!(!revisions.objects.is_empty());
     assert!(revisions.next.is_none());

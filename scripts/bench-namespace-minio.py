@@ -78,6 +78,7 @@ def main():
     parser.add_argument('--background-entries', type=int, default=0, help='Other files outside the measured directory (0..10000).')
     parser.add_argument('--directory-file-bytes', type=int, default=0, help='Bytes per foreground file for directory-only benchmarks (0..65536).')
     parser.add_argument('--metadata-updates', type=int, default=0, help='Alternate chmod on one file and measure upload/retained bytes (0..10000).')
+    parser.add_argument('--seed-helper', help='Matching directory_seed executable for bounded atomic import; measurement still uses FUSE.')
     parser.add_argument('--metadata-cache-seconds', type=int, default=0, help='Client metadata TTL; 0 retains strict benchmark visibility.')
     args = parser.parse_args()
     if not 1 <= args.rounds <= 20 or not 0 <= args.latency_ms <= 100:
@@ -269,22 +270,30 @@ def main():
             start(0)
         m = mounts[0]
         if args.directory_entries:
-            (m/'target').mkdir()
-            (m/'background').mkdir()
-            paths = [m/'target'/f'file-{i:05}.png' for i in range(args.directory_entries)]
-            paths += [m/'background'/f'other-{i:05}' for i in range(args.background_entries)]
-            payload = bytes([73]) * args.directory_file_bytes
-            def seed(path):
-                if payload and path.parent.name == 'target':
-                    with path.open('xb') as stream:
-                        stream.write(payload)
-                else:
-                    create_empty(path)
-            with phase('seed_directory', setup=True):
-                with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
-                    list(pool.map(seed, paths))
-            stop(0)
-            start(0)  # A fresh process also discards the inode/radix caches.
+            if args.seed_helper:
+                stop(0)
+                with phase('seed_directory', setup=True):
+                    subprocess.run([str(Path(args.seed_helper).resolve()), str(password), prefix,
+                        str(args.directory_entries), str(args.background_entries),
+                        str(args.directory_file_bytes), str(work/'seed-cache')], env=clients[0], check=True)
+                start(0)
+            else:
+                (m/'target').mkdir()
+                (m/'background').mkdir()
+                paths = [m/'target'/f'file-{i:05}.png' for i in range(args.directory_entries)]
+                paths += [m/'background'/f'other-{i:05}' for i in range(args.background_entries)]
+                payload = bytes([73]) * args.directory_file_bytes
+                def seed(path):
+                    if payload and path.parent.name == 'target':
+                        with path.open('xb') as stream:
+                            stream.write(payload)
+                    else:
+                        create_empty(path)
+                with phase('seed_directory', setup=True):
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+                        list(pool.map(seed, paths))
+                stop(0)
+                start(0)  # A fresh process also discards the inode/radix caches.
             target = mounts[0]/'target'
             args.latency_ms = configured_latency
             with phase('list_attributes_cold'):
@@ -295,6 +304,10 @@ def main():
                 subprocess.run(['ls', '-ln', str(target)], stdout=subprocess.DEVNULL,
                                check=True, timeout=300)
             assert len(os.listdir(target)) == args.directory_entries
+            if args.directory_file_bytes:
+                with phase('verify_file_contents'):
+                    for i in [0,args.directory_entries-1]:
+                        assert (target/f'file-{i:05}.png').read_bytes() == bytes([73])*args.directory_file_bytes
             if args.metadata_updates:
                 args.latency_ms = 0
                 def inventory_bytes():
@@ -473,8 +486,8 @@ def main():
         version = subprocess.check_output([minio, '--version'], text=True).splitlines()[0]
         report = dict(label=args.label, measured_at=datetime.datetime.now(datetime.timezone.utc).isoformat(),
             backend='isolated local MinIO', filesystem=filesystem, minio_version=version, minio_sha256=sha256(minio),
-            binary_sha256=sha256(binary), added_round_trip_ms=args.latency_ms,
-            settings=dict(clients=[1,2,4,8],rounds=args.rounds,parallelism=2,s3_requests=8,proxy_connection='close',copy_only=args.copy_only,metadata_cache_seconds=args.metadata_cache_seconds, directory_entries=args.directory_entries, background_entries=args.background_entries, directory_file_bytes=args.directory_file_bytes, metadata_updates=args.metadata_updates),
+            binary_sha256=sha256(binary), seed_helper_sha256=sha256(args.seed_helper) if args.seed_helper else None, added_round_trip_ms=args.latency_ms,
+            settings=dict(clients=[1,2,4,8],rounds=args.rounds,parallelism=2,s3_requests=8,proxy_connection='close',copy_only=args.copy_only,metadata_cache_seconds=args.metadata_cache_seconds, directory_entries=args.directory_entries, background_entries=args.background_entries, directory_file_bytes=args.directory_file_bytes, metadata_updates=args.metadata_updates, atomic_seed=bool(args.seed_helper)),
             verified=verified and not cleanup_errors, cleanup_errors=cleanup_errors, phases=phases)
         (work/'report.json').write_text(json.dumps(report,indent=2)+'\n')
         if not cleanup_errors:

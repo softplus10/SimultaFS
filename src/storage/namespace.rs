@@ -30,24 +30,24 @@ type Result<T> = std::result::Result<T, ConnectionError>;
 type PageCacheKey = ([u8; 16], u32, Vec<u8>);
 #[derive(Default)]
 struct PageCache {
-    entries: VecDeque<(PageCacheKey, Page)>,
+    entries: VecDeque<(PageCacheKey, Arc<Page>)>,
     bytes: usize,
 }
 impl PageCache {
-    fn get(&mut self, key: &PageCacheKey) -> Option<Page> {
+    fn get(&mut self, key: &PageCacheKey) -> Option<Arc<Page>> {
         let index = self.entries.iter().position(|(k, _)| k == key)?;
         let entry = self.entries.remove(index)?;
         let page = entry.1.clone();
         self.entries.push_back(entry);
         Some(page)
     }
-    fn insert(&mut self, key: PageCacheKey, page: Page) {
+    fn insert(&mut self, key: PageCacheKey, page: Arc<Page>) {
         if let Some(index) = self.entries.iter().position(|(k, _)| k == &key) {
             let old = self.entries.remove(index).unwrap();
             self.bytes -= old.0.1 as usize;
         }
         // Keep the previous worst-case encoded-byte budget, but allow small
-        // radix pages to survive large scans instead of evicting at 128 items.
+        // metadata pages to survive large scans instead of evicting at 128 items.
         while self.entries.len() >= 4096 || self.bytes + key.1 as usize > 8 * 1024 * 1024 {
             let Some(old) = self.entries.pop_front() else {
                 break;
@@ -58,7 +58,9 @@ impl PageCache {
         self.entries.push_back((key, page));
     }
 }
-type Prepared = BTreeMap<([u8; 16], u32, Vec<u8>, [u8; 32]), Option<Reference>>;
+type Prepared = BTreeMap<([u8; 16], u32, Vec<u8>, [u8; 32]), Vec<Child>>;
+#[path = "metadata_tree.rs"]
+mod tree;
 type Changes = BTreeMap<String, Option<Entry>>;
 type PageUploads = tokio::task::JoinSet<Result<()>>;
 /// Identifies a failed immutable revision before any root publication. Batched
@@ -266,7 +268,7 @@ impl NamespaceStore {
         format!(
             "{}namespace/objects/{}.{}",
             self.inner.prefix,
-            key,
+            crate::crypto::naming::route_hmac(key).unwrap_or(key),
             uuid::Uuid::from_bytes(r.id).simple()
         )
     }
@@ -420,11 +422,11 @@ impl NamespaceStore {
             }
         }
     }
-    async fn page(&self, r: &Reference, path: &[u8]) -> Result<Page> {
-        let cache_key = (r.id, r.len, path.to_vec());
+    async fn page(&self, r: &Reference, path: &[u8]) -> Result<Arc<Page>> {
+        let cache_key = (r.id, r.len, Vec::new());
         let cached = self.inner.pages.lock().unwrap().get(&cache_key);
         if let Some(page) = cached {
-            self.cache_inline(&page);
+            page.validate_context(path)?;
             return Ok(page);
         }
         let load = {
@@ -444,7 +446,7 @@ impl NamespaceStore {
         let _load = load.lock().await;
         let cached = self.inner.pages.lock().unwrap().get(&cache_key);
         if let Some(page) = cached {
-            self.cache_inline(&page);
+            page.validate_context(path)?;
             return Ok(page);
         }
         let key = self.page_key(r);
@@ -458,211 +460,11 @@ impl NamespaceStore {
         if bytes.len() != r.len as usize {
             return Err("namespace page length mismatch".into());
         }
-        let page = Page::decode(&bytes, path)?;
+        let page = Arc::new(Page::decode(&bytes, path)?);
         self.cache_inline(&page);
         let mut cache = self.inner.pages.lock().unwrap();
         cache.insert(cache_key, page.clone());
         Ok(page)
-    }
-    async fn save_page(
-        &self,
-        page: Page,
-        path: &[u8],
-        uploads: &mut PageUploads,
-    ) -> Result<Reference> {
-        let plain = zeroize::Zeroizing::new(page.encode()?);
-        let reference = Reference {
-            id: crypto::random_uuid()?,
-            len: plain.len() as u32,
-        };
-        let key = self.page_key(&reference);
-        let bytes = wire::seal(
-            &self.inner.key,
-            &self.inner.fs,
-            &key,
-            &self.inner.suite,
-            &plain,
-            false,
-        )?;
-        let owner = self.clone();
-        let cached_reference = reference.clone();
-        let path = path.to_vec();
-        // Parent pages can name immutable children before their uploads finish.
-        // The mutable root is published only after every page upload succeeds.
-        uploads.spawn(async move {
-            match owner.inner.base.put_immutable(&key, bytes).await? {
-                PutResult::Applied(_) => {
-                    let mut cache = owner.inner.pages.lock().unwrap();
-                    cache.insert((cached_reference.id, cached_reference.len, path), page);
-                    Ok(())
-                }
-                PutResult::Conflict => Err("immutable namespace page collision".into()),
-            }
-        });
-        if uploads.len() >= 4 {
-            uploads.join_next().await.unwrap()??;
-        }
-        Ok(reference)
-    }
-    async fn lookup(&self, root: &Root, key: &str) -> Result<Option<Reference>> {
-        let mut next = root.tree.clone();
-        let mut path = Vec::new();
-        let hash = wire::hash(key);
-        while let Some(reference) = next {
-            match self.page(&reference, &path).await? {
-                Page::Leaf(entries) => {
-                    return Ok(entries.into_iter().find(|e| e.key == key).map(|e| e.value));
-                }
-                Page::Branch(children) => {
-                    let slot = wire::slot(&hash, path.len());
-                    next = children
-                        .into_iter()
-                        .find(|c| c.slot == slot)
-                        .map(|c| c.page);
-                    path.push(slot);
-                }
-            }
-        }
-        Ok(None)
-    }
-    /// Memoize immutable path copies within this commit. A disjoint winner may
-    /// change the root while leaving our leaf's base revision untouched.
-    fn apply<'a>(
-        &'a self,
-        current: Option<Reference>,
-        path: Vec<u8>,
-        changes: Changes,
-        prepared: &'a mut Prepared,
-        uploads: &'a mut PageUploads,
-    ) -> BoxFuture<'a, Result<Option<Reference>>> {
-        Box::pin(async move {
-            let mut digest = sha2::Sha256::new();
-            for (key, value) in &changes {
-                digest.update((key.len() as u64).to_le_bytes());
-                digest.update(key.as_bytes());
-                match value {
-                    Some(r) => {
-                        digest.update([1]);
-                        digest.update(r.value.id);
-                        digest.update(r.value.len.to_le_bytes());
-                        digest.update(&r.inline);
-                    }
-                    None => digest.update([0]),
-                }
-            }
-            let (id, len) = current.as_ref().map_or(([0; 16], 0), |r| (r.id, r.len));
-            let cache_key = (id, len, path.clone(), digest.finalize().into());
-            if let Some(result) = prepared.get(&cache_key) {
-                return Ok(result.clone());
-            }
-            let result = self
-                .apply_uncached(current, path, changes, prepared, uploads)
-                .await?;
-            if prepared.len() >= 4096 {
-                prepared.clear();
-            }
-            prepared.insert(cache_key, result.clone());
-            Ok(result)
-        })
-    }
-    fn apply_uncached<'a>(
-        &'a self,
-        current: Option<Reference>,
-        path: Vec<u8>,
-        changes: Changes,
-        prepared: &'a mut Prepared,
-        uploads: &'a mut PageUploads,
-    ) -> BoxFuture<'a, Result<Option<Reference>>> {
-        Box::pin(async move {
-            let page = match &current {
-                Some(r) => self.page(r, &path).await?,
-                None => Page::Leaf(vec![]),
-            };
-            let children = match page {
-                Page::Leaf(entries) => {
-                    let mut entries: BTreeMap<_, _> =
-                        entries.into_iter().map(|e| (e.key.clone(), e)).collect();
-                    for (key, value) in changes {
-                        match value {
-                            Some(value) => {
-                                entries.insert(key, value);
-                            }
-                            None => {
-                                entries.remove(&key);
-                            }
-                        }
-                    }
-                    if entries.is_empty() {
-                        return Ok(None);
-                    }
-                    let leaf = Page::Leaf(entries.values().cloned().collect());
-                    if entries.len() <= wire::LEAF_ENTRIES && leaf.encode().is_ok() {
-                        return Ok(Some(self.save_page(leaf, &path, uploads).await?));
-                    }
-                    if path.len() >= wire::MAX_DEPTH {
-                        return Err("namespace hash depth exhausted".into());
-                    }
-                    let mut groups: BTreeMap<u8, Changes> = BTreeMap::new();
-                    for (key, value) in entries {
-                        groups
-                            .entry(wire::slot(&wire::hash(&key), path.len()))
-                            .or_default()
-                            .insert(key, Some(value));
-                    }
-                    let mut children = Vec::new();
-                    for (slot, changes) in groups {
-                        let mut child_path = path.clone();
-                        child_path.push(slot);
-                        if let Some(page) = self
-                            .apply(None, child_path, changes, prepared, uploads)
-                            .await?
-                        {
-                            children.push(Child { slot, page });
-                        }
-                    }
-                    children
-                }
-                Page::Branch(children) => {
-                    let mut children: BTreeMap<_, _> =
-                        children.into_iter().map(|c| (c.slot, c.page)).collect();
-                    let mut groups: BTreeMap<u8, Changes> = BTreeMap::new();
-                    for (key, value) in changes {
-                        groups
-                            .entry(wire::slot(&wire::hash(&key), path.len()))
-                            .or_default()
-                            .insert(key, value);
-                    }
-                    for (slot, changes) in groups {
-                        let mut child_path = path.clone();
-                        child_path.push(slot);
-                        if let Some(page) = self
-                            .apply(
-                                children.remove(&slot),
-                                child_path,
-                                changes,
-                                prepared,
-                                uploads,
-                            )
-                            .await?
-                        {
-                            children.insert(slot, page);
-                        }
-                    }
-                    children
-                        .into_iter()
-                        .map(|(slot, page)| Child { slot, page })
-                        .collect()
-                }
-            };
-            if children.is_empty() {
-                Ok(None)
-            } else {
-                Ok(Some(
-                    self.save_page(Page::Branch(children), &path, uploads)
-                        .await?,
-                ))
-            }
-        })
     }
     async fn object(&self, key: &str, r: &Reference, limit: usize) -> Result<Option<StoredObject>> {
         if r.len as usize > limit {
@@ -710,7 +512,7 @@ impl NamespaceStore {
             if !visited.insert(reference.id) || visited.len() > scan_limit {
                 return Err("namespace inventory page limit or repeated page".into());
             }
-            match self.page(&reference, &path).await? {
+            match self.page(&reference, &path).await?.as_ref() {
                 Page::Leaf(values) => {
                     for entry in values {
                         scanned += 1;
@@ -723,14 +525,13 @@ impl NamespaceStore {
                         if entries.len() >= limit {
                             return Err("namespace inventory object limit exceeded".into());
                         }
-                        entries.insert(entry.key, entry.value);
+                        entries.insert(entry.key.clone(), entry.value.clone());
                     }
                 }
                 Page::Branch(children) => {
                     for c in children {
-                        let mut p = path.clone();
-                        p.push(c.slot);
-                        todo.push((c.page, p));
+                        let p = c.context();
+                        todo.push((c.page.clone(), p));
                     }
                 }
             }
@@ -1027,7 +828,7 @@ impl NamespaceStore {
                 }
                 self.inner.metrics.rebases.fetch_add(1, Ordering::Relaxed);
             }
-            let tree = self
+            let nodes = self
                 .apply(
                     snapshot.root.tree.clone(),
                     Vec::new(),
@@ -1036,6 +837,7 @@ impl NamespaceStore {
                     &mut uploads,
                 )
                 .await?;
+            let tree = self.finish_tree(nodes, &mut uploads).await?;
             while let Some(result) = uploads.join_next().await {
                 result??;
             }
@@ -1157,19 +959,22 @@ impl NamespaceStore {
                 if !local.insert(r.id) {
                     return Err("namespace sweep repeated page".into());
                 }
-                if let Some((len, previous_path)) = visited.get(&r.id) {
-                    if *len != r.len || previous_path != &path {
+                if let Some(len) = visited.get(&r.id) {
+                    if *len != r.len {
                         return Err("namespace sweep shared page reference mismatch".into());
                     }
+                    // A root can become a child (or vice versa) after root collapse.
+                    // Revalidate the caller bounds against the immutable node.
+                    self.page(&r, &path).await?;
                     continue;
                 }
                 if visited.len() >= mark_limit {
                     return Err("namespace sweep page limit exceeded".into());
                 }
                 let page = self.page(&r, &path).await?;
-                visited.insert(r.id, (r.len, path.clone()));
+                visited.insert(r.id, r.len);
                 marked.insert(self.page_key(&r));
-                match page {
+                match page.as_ref() {
                     Page::Leaf(entries) => {
                         for e in entries {
                             let name = self.value_key(&e.key, &e.value);
@@ -1183,9 +988,8 @@ impl NamespaceStore {
                     }
                     Page::Branch(children) => {
                         for c in children {
-                            let mut p = path.clone();
-                            p.push(c.slot);
-                            todo.push((c.page, p));
+                            let p = c.context();
+                            todo.push((c.page.clone(), p));
                         }
                     }
                 }

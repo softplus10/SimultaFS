@@ -81,7 +81,16 @@ async fn old_clone_capabilities_cannot_decrypt_future_source_records_for_both_su
         let physical = v.physical_name(&name).await;
         let encoded = server.state.objects.lock().unwrap()[&physical].0.clone();
         let object = crate::format::inode::InodeObject::decode(&encoded).unwrap();
-        assert!(objects::open_shared_inode(&copy.key, &v.fs_id, &name, &id, &object).is_err());
+        assert!(
+            objects::open_shared_inode(
+                &copy.key,
+                &v.fs_id,
+                &v.inode_aad_name(&id).unwrap(),
+                &id,
+                &object
+            )
+            .is_err()
+        );
         let mut reader = v.file(copy, &server.cache).unwrap();
         assert_eq!(
             reader.read(0, 256 * 1024).await.unwrap(),

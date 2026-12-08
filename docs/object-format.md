@@ -1,10 +1,10 @@
-# Inode v12 and data-chunk v2 formats
+# Inode v13 and data-chunk v2 formats
 
-Frozen baseline inode and chunk schemas; previous inode v1–v11 are rejected. Inode v12 stores independent record
+Frozen baseline inode and chunk schemas; previous inode v1–v11 are rejected. Inode v13 stores independent record
 IDs/keys in encrypted extent metadata so clones never retain a future-write key.
 It retains UUID packs, authenticated slice extents,
 encrypted file extent/version trees, sparse holes, link counts, symbolic links,
-numeric POSIX metadata. Header is v5; publication uses the [atomic namespace](atomic-namespace.md).
+numeric POSIX metadata. Header is v8; publication uses the [atomic namespace](atomic-namespace.md).
 Code lives in `src/format/{header,inode,data_chunk}.rs`. The
 [S3/FUSE layer](s3-fuse.md) implements inline directory entries, conditional
 object publication and basic POSIX metadata. Multi-object metadata changes commit through one root CAS.
@@ -12,7 +12,7 @@ object publication and basic POSIX metadata. Multi-object metadata changes commi
 ## Inode envelope
 
 `SMTFSINO` + the 16-byte framing convention in [header format](header-format.md),
-version 12, followed by canonical Postcard:
+version 13, followed by canonical Postcard:
 
 ```
 InodeObject {
@@ -30,7 +30,7 @@ from that record key, never the inode key or a file-wide writer key. Wrapping
 and body profiles are independently described by the envelope. Creation currently
 uses the selected AEAD for both. Both supported AEADs are allowed for wrapping.
 
-Decrypted body has its own `SMTFSINB` frame, version 12:
+Decrypted body has its own `SMTFSINB` frame, version 13:
 
 ```
 InodeBody {
@@ -69,7 +69,7 @@ record must agree on `chunk_len` and its complete data context (ID/key). A UUID 
 records from several inodes. Nonces live in record headers; inode extents contain
 no nonce. See [UUID data packs](data-packs.md) for AAD, range reads and GC.
 
-Flat representation limits: inode frame <=1 MiB, inline <=64 KiB, at most 4,096
+Flat representation limits: inode frame <=1 MiB, regular-file inline <=256 bytes (directory/symlink payloads <=64 KiB), at most 4,096
 extents, logical size <=i64::MAX. A physical chunk has 1 byte through 64 MiB
 plaintext (format safety bound); the current writer uses an 8 MiB target by
 default and never pads smaller writes. Publication promotes files to the
@@ -94,10 +94,10 @@ logical range. Adjacent slices of one record with contiguous source offsets merg
 ## Complete object hierarchy
 
 ```text
-Volume header (v5)
+Volume header (v8)
 ├── filesystem_id, keyslots -> master key
 └── encrypted config -> root_inode, global naming config
-    └── immutable inode revision (v12; mapped through namespace root CAS)
+    └── immutable inode revision (v13; mapped through namespace root CAS)
         ├── wrapped_inode_key
         ├── protected (encrypted InodeBody)
         │   ├── id, kind, generation
@@ -165,7 +165,7 @@ entire old, valid inode/header. Generation alone does not solve rollback.
 ## Publication boundary
 
 Storage integration uploads immutable packs and metadata revisions before atomically
-publishing their radix-map root. See [atomic namespace](atomic-namespace.md) for
+publishing their B+Tree root. See [atomic namespace](atomic-namespace.md) for
 wire schemas, read-set validation, ambiguous outcomes and offline reclamation.
 File byte-range merge and append conflict rules remain unchanged.
 

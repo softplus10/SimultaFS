@@ -63,15 +63,26 @@ fn root_history_is_bounded_unique_and_matches_generation() {
     }
 }
 #[test]
-fn radix_pages_validate_order_depth_reference_and_hash_path() {
+fn btree_pages_validate_order_height_reference_and_child_bounds() {
     let leaf = Page::Leaf(vec![Entry {
         key: "a".into(),
         value: reference(),
         inline: Vec::new(),
     }]);
     let bytes = leaf.encode().unwrap();
-    assert!(Page::decode(&bytes, &[slot(&hash("a"), 0)]).is_ok());
-    assert!(Page::decode(&bytes, &[(slot(&hash("a"), 0) + 1) % 16]).is_err());
+    let child = Child {
+        first: "a".into(),
+        last: "a".into(),
+        height: 0,
+        page: reference(),
+    };
+    assert!(Page::decode(&bytes, &child.context()).is_ok());
+    let wrong = Child {
+        first: "b".into(),
+        last: "b".into(),
+        ..child
+    };
+    assert!(Page::decode(&bytes, &wrong.context()).is_err());
     assert!(Page::decode(&bytes, &[0; 65]).is_err());
     assert!(Page::decode(&Page::Leaf(vec![]).encode().unwrap(), &[]).is_err());
     let duplicate = Page::Leaf(vec![
@@ -88,12 +99,16 @@ fn radix_pages_validate_order_depth_reference_and_hash_path() {
     ]);
     assert!(Page::decode(&duplicate.encode().unwrap(), &[]).is_err());
     let branch = Page::Branch(vec![Child {
-        slot: 16,
+        first: "z".into(),
+        last: "a".into(),
+        height: 0,
         page: reference(),
     }]);
     assert!(Page::decode(&branch.encode().unwrap(), &[]).is_err());
     let branch = Page::Branch(vec![Child {
-        slot: 1,
+        first: "a".into(),
+        last: "b".into(),
+        height: MAX_DEPTH as u8,
         page: reference(),
     }]);
     assert!(Page::decode(&branch.encode().unwrap(), &[0; 64]).is_err());
@@ -126,8 +141,13 @@ fn bundled_leaves_validate_bytes_lengths_paths_and_versions() {
     bad.inline = vec![1; namespace::MAX_INLINE + 1];
     bad.value.len = bad.inline.len() as u32;
     assert!(Page::decode(&Page::Leaf(vec![bad]).encode().unwrap(), &[]).is_err());
-    let wrong = (namespace::slot(&namespace::hash("inode-key"), 0) + 1) % 16;
-    assert!(Page::decode(&bytes, &[wrong]).is_err());
+    let wrong = Child {
+        first: "other".into(),
+        last: "other".into(),
+        height: 0,
+        page: reference(),
+    };
+    assert!(Page::decode(&bytes, &wrong.context()).is_err());
     let mut old = bytes;
     old[8..10].copy_from_slice(&1u16.to_le_bytes());
     assert!(matches!(

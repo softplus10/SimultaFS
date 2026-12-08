@@ -1,7 +1,7 @@
 //! Whole-file clones share immutable data, with private inodes and index pages.
 use super::{Error, Loaded, Result, Volume, namespace::validate_name};
 use crate::{
-    crypto::{self, SecretKey},
+    crypto::SecretKey,
     format::{directory::Entry, inode, metadata::Timestamp},
 };
 use std::{path::Path, sync::Arc};
@@ -64,7 +64,7 @@ impl Volume {
         };
         let mut input = self.file(loaded, cache_dir)?;
         let output = self
-            .create_inode(crypto::random_uuid()?, inode::FILE, metadata.clone())
+            .create_inode(self.allocate_inode(&parent)?, inode::FILE, metadata.clone())
             .await?;
         let mut output = self.file(output, cache_dir)?;
         output.resize(size)?;
@@ -164,7 +164,7 @@ impl Volume {
         };
         let memory = Arc::new(self.resources.memory(bytes + 4096)?);
         let mut body = source.body;
-        body.id = crypto::random_uuid()?;
+        body.id = self.allocate_inode(&parent)?;
         body.generation = 0;
         body.mutations.clear();
         body.nlink = 1;
