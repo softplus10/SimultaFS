@@ -1557,6 +1557,7 @@ async fn canonical_revisions_rebase_across_root_collapse_without_reupload_and_su
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires a disposable real S3/MinIO bucket"]
 async fn online_gc_background_makes_progress_while_an_independent_writer_keeps_committing() {
+    let _ = env_logger::builder().is_test(true).try_init();
     use simultafs::storage::s3::{ConnectionError, ObjectPage, StoredObject};
     use simultafs::storage::{BoxFuture, ObjectStore};
     use simultafs::volume::{BackgroundGcOptions, MetadataUpdate};
@@ -1572,7 +1573,11 @@ async fn online_gc_background_makes_progress_while_an_independent_writer_keeps_c
             n: usize,
         ) -> BoxFuture<'a, Result<Option<StoredObject>, ConnectionError>> {
             Box::pin(async move {
-                if k.contains("/namespace/history/") || k.contains("/namespace/pages/") {
+                // Slow the retained-history scan while an independent writer
+                // continues. Delaying every namespace page also delays OCC
+                // read-set validation and measures asymmetric writer starvation
+                // instead of whether new commits invalidate a GC mark pass.
+                if k.contains("/namespace/history/") {
                     tokio::time::sleep(Duration::from_millis(8)).await;
                 }
                 self.0.get(k, n).await
