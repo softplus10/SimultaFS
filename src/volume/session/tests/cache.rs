@@ -88,7 +88,9 @@ async fn cached_page_origin_checks_latest_inode_when_partial_references_keep_old
 #[tokio::test]
 async fn final_mapped_release_can_commit_new_data_but_never_retry_a_failed_barrier() {
     let server = Server::new();
-    let (_, mut local) = server.file_with_single_record_packs(128 * 1024).await;
+    let (_, mut local) = server
+        .external_file_with_single_record_packs(128 * 1024)
+        .await;
     local.write(0, &vec![1; 128 * 1024]).await.unwrap();
     local.commit().await.unwrap();
     let origin = local.base.body.generation;

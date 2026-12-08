@@ -260,7 +260,7 @@ async fn clone_rejects_existing_destinations_and_nonfiles_and_keeps_failed_clone
             .await
             .is_err()
     );
-    *server.state.deny_put_once.lock().unwrap() = Some((v.inode_name(&v.root).unwrap(), 1));
+    *server.state.deny_put_once.lock().unwrap() = Some(("unit/namespace/root".into(), 1));
     assert!(
         v.clone_file(source.body.id, v.root, "failed")
             .await

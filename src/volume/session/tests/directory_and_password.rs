@@ -125,7 +125,7 @@ async fn indexed_directory_failed_upload_or_cas_keeps_committed_pages_and_stale_
             .is_err()
     );
     server.state.deny_chunks.store(false, Ordering::SeqCst);
-    server.state.deny_inode.store(true, Ordering::SeqCst);
+    *server.state.deny_put_once.lock().unwrap() = Some(("unit/namespace/root".into(), 1));
     assert!(
         v.edit_entry(v.root, &extra.name, None, Some(extra.clone()))
             .await

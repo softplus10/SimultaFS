@@ -66,7 +66,9 @@ async fn inode_blocked(server: &Server, before: usize) {
 #[tokio::test]
 async fn close_is_nonblocking_retains_state_and_other_inode_can_fsync() {
     let server = Server::new();
-    let (volume, a) = server.file_with_single_record_packs(128 * 1024).await;
+    let (volume, a) = server
+        .external_file_with_single_record_packs(128 * 1024)
+        .await;
     let a = Arc::new(Mutex::new(a));
     let b = second(&volume, &server).await;
     let (queue, worker) = start(&volume, 2);
@@ -119,7 +121,9 @@ async fn close_is_nonblocking_retains_state_and_other_inode_can_fsync() {
 #[tokio::test]
 async fn failed_closed_inode_survives_and_requires_observation_before_explicit_retry() {
     let server = Server::new();
-    let (volume, a) = server.file_with_single_record_packs(128 * 1024).await;
+    let (volume, a) = server
+        .external_file_with_single_record_packs(128 * 1024)
+        .await;
     let a = Arc::new(Mutex::new(a));
     let id = a.lock().unwrap().base.body.id;
     let (queue, worker) = start(&volume, 2);
@@ -159,7 +163,9 @@ async fn failed_closed_inode_survives_and_requires_observation_before_explicit_r
 #[tokio::test]
 async fn unmount_drains_successes_and_reports_failed_closed_files_without_retry() {
     let server = Server::new();
-    let (volume, a) = server.file_with_single_record_packs(128 * 1024).await;
+    let (volume, a) = server
+        .external_file_with_single_record_packs(128 * 1024)
+        .await;
     let a = Arc::new(Mutex::new(a));
     let id = a.lock().unwrap().base.body.id;
     let (queue, worker) = start(&volume, 1);
@@ -180,7 +186,9 @@ async fn unmount_drains_successes_and_reports_failed_closed_files_without_retry(
 #[tokio::test]
 async fn queue_bound_and_spool_backpressure_release_closed_resources() {
     let server = Server::new();
-    let (volume, a) = server.file_with_single_record_packs(128 * 1024).await;
+    let (volume, a) = server
+        .external_file_with_single_record_packs(128 * 1024)
+        .await;
     let a = Arc::new(Mutex::new(a));
     let b = second(&volume, &server).await;
     let aid = a.lock().unwrap().base.body.id;
@@ -310,7 +318,9 @@ async fn failed_batch_root_retains_every_dirty_session_until_explicit_retry() {
 #[tokio::test]
 async fn rejected_batch_member_is_not_retried_or_allowed_to_fail_healthy_files() {
     let server = Server::new();
-    let (volume, mut a) = server.file_with_single_record_packs(128 * 1024).await;
+    let (volume, mut a) = server
+        .external_file_with_single_record_packs(128 * 1024)
+        .await;
     let loaded = volume
         .create_inode([17; 16], FILE, Default::default())
         .await

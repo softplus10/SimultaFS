@@ -63,35 +63,111 @@ fn root_history_is_bounded_unique_and_matches_generation() {
     }
 }
 #[test]
-fn radix_pages_validate_order_depth_reference_and_hash_path() {
+fn btree_pages_validate_order_height_reference_and_child_bounds() {
     let leaf = Page::Leaf(vec![Entry {
         key: "a".into(),
         value: reference(),
+        inline: Vec::new(),
     }]);
     let bytes = leaf.encode().unwrap();
-    assert!(Page::decode(&bytes, &[slot(&hash("a"), 0)]).is_ok());
-    assert!(Page::decode(&bytes, &[(slot(&hash("a"), 0) + 1) % 16]).is_err());
+    let child = Child {
+        first: "a".into(),
+        last: "a".into(),
+        height: 0,
+        page: reference(),
+    };
+    assert!(Page::decode(&bytes, &child.context()).is_ok());
+    let wrong = Child {
+        first: "b".into(),
+        last: "b".into(),
+        ..child
+    };
+    assert!(Page::decode(&bytes, &wrong.context()).is_err());
     assert!(Page::decode(&bytes, &[0; 65]).is_err());
     assert!(Page::decode(&Page::Leaf(vec![]).encode().unwrap(), &[]).is_err());
     let duplicate = Page::Leaf(vec![
         Entry {
             key: "a".into(),
             value: reference(),
+            inline: Vec::new(),
         },
         Entry {
             key: "a".into(),
             value: reference(),
+            inline: Vec::new(),
         },
     ]);
     assert!(Page::decode(&duplicate.encode().unwrap(), &[]).is_err());
     let branch = Page::Branch(vec![Child {
-        slot: 16,
+        first: "z".into(),
+        last: "a".into(),
+        height: 0,
         page: reference(),
     }]);
     assert!(Page::decode(&branch.encode().unwrap(), &[]).is_err());
     let branch = Page::Branch(vec![Child {
-        slot: 1,
+        first: "a".into(),
+        last: "b".into(),
+        height: MAX_DEPTH as u8,
         page: reference(),
     }]);
     assert!(Page::decode(&branch.encode().unwrap(), &[0; 64]).is_err());
+}
+
+use simultafs::format::{header::FormatError, namespace};
+
+fn entry() -> Entry {
+    Entry {
+        key: "inode-key".into(),
+        value: Reference {
+            id: [1; 16],
+            len: 3,
+        },
+        inline: vec![1, 2, 3],
+    }
+}
+
+#[test]
+fn bundled_leaves_validate_bytes_lengths_paths_and_versions() {
+    let bytes = Page::Leaf(vec![entry()]).encode().unwrap();
+    let Page::Leaf(entries) = Page::decode(&bytes, &[]).unwrap() else {
+        panic!()
+    };
+    assert_eq!(entries[0].inline, vec![1, 2, 3]);
+    let mut bad = entry();
+    bad.inline.pop();
+    assert!(Page::decode(&Page::Leaf(vec![bad]).encode().unwrap(), &[]).is_err());
+    let mut bad = entry();
+    bad.inline = vec![1; namespace::MAX_INLINE + 1];
+    bad.value.len = bad.inline.len() as u32;
+    assert!(Page::decode(&Page::Leaf(vec![bad]).encode().unwrap(), &[]).is_err());
+    let wrong = Child {
+        first: "other".into(),
+        last: "other".into(),
+        height: 0,
+        page: reference(),
+    };
+    assert!(Page::decode(&bytes, &wrong.context()).is_err());
+    let mut old = bytes;
+    old[8..10].copy_from_slice(&1u16.to_le_bytes());
+    assert!(matches!(
+        Page::decode(&old, &[]),
+        Err(FormatError::UnsupportedVersion(1))
+    ));
+}
+
+#[test]
+fn rejects_copy_based_namespace_versions_before_reading_canonical_values() {
+    let root = Root {
+        generation: 0,
+        tree: None,
+        recent: vec![],
+    };
+    for version in [1u16, 2, 3] {
+        let mut bytes = root.encode().unwrap();
+        bytes[8..10].copy_from_slice(&version.to_le_bytes());
+        assert!(
+            matches!(Root::decode(&bytes),Err(FormatError::UnsupportedVersion(v)) if v==version)
+        );
+    }
 }

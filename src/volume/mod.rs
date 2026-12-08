@@ -124,6 +124,7 @@ where
     }
     Err(Error::Conflict)
 }
+mod bulk_create;
 mod directory_index;
 mod intervals;
 mod keys;
@@ -513,12 +514,27 @@ impl Volume {
         volume.read_snapshot_catalog().await?;
         Ok(volume)
     }
+    /// Ordered storage route. Kept separate from the per-inode encryption AAD.
     pub fn inode_name(&self, id: &[u8; 16]) -> Result<String> {
+        Ok(format!(
+            "{}~inode:{}:{}",
+            self.prefix,
+            uuid::Uuid::from_bytes(*id).simple(),
+            naming::inode(&self.names, &self.fs_id, id)?
+        ))
+    }
+    pub(super) fn inode_aad_name(&self, id: &[u8; 16]) -> Result<String> {
         Ok(format!(
             "{}{}",
             self.prefix,
             naming::inode(&self.names, &self.fs_id, id)?
         ))
+    }
+    fn allocate_inode(&self, parent: &[u8; 16]) -> Result<[u8; 16]> {
+        let group = naming::birth_group(&self.names, &self.fs_id, parent)?;
+        let mut id = crypto::random_array()?;
+        id[..8].copy_from_slice(&group);
+        Ok(id)
     }
     fn chunk_name(
         &self,
@@ -554,7 +570,13 @@ impl Volume {
                 .memory(stored.bytes.len() as u64 * 8 + 4096)?,
         );
         let object = InodeObject::decode(&stored.bytes)?;
-        let (key, body) = objects::open_inode(&self.master, &self.fs_id, &name, &id, &object)?;
+        let (key, body) = objects::open_inode(
+            &self.master,
+            &self.fs_id,
+            &self.inode_aad_name(&id)?,
+            &id,
+            &object,
+        )?;
         Ok(Loaded {
             body,
             object_extensions: object.extensions,
@@ -584,7 +606,7 @@ impl Volume {
             &self.master,
             &loaded.key,
             &self.fs_id,
-            &name,
+            &self.inode_aad_name(&body.id)?,
             &loaded.suite,
             body,
             loaded.object_extensions.clone(),
@@ -767,7 +789,7 @@ impl Volume {
         file.set_len(size)?;
         match &loaded.body.content {
             InodeContent::Inline(bytes) => file.write_all_at(bytes, 0)?,
-            InodeContent::Indexed(root) if root.size <= inode::MAX_INLINE_SIZE as u64 => {
+            InodeContent::Indexed(root) if root.size <= inode::FILE_INLINE_SIZE as u64 => {
                 file.write_all_at(&root.inline, 0)?
             }
             _ => {}

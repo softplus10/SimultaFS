@@ -25,9 +25,15 @@ async fn repeated_large_directory_attributes_reuse_immutable_revisions() {
         .set_metadata_cache_ttl(Duration::from_secs(20))
         .unwrap();
     let entries = reader.list(reader.root).await.unwrap();
+    let cold_before = server.state.payload_gets.load(Ordering::SeqCst);
     for entry in &entries {
         reader.load(entry.id).await.unwrap();
     }
+    assert_eq!(
+        server.state.payload_gets.load(Ordering::SeqCst) - cold_before,
+        0,
+        "cold inode attributes must come from bundled radix leaves"
+    );
     let before = server.state.payload_gets.load(Ordering::SeqCst);
     for entry in &entries {
         reader.load(entry.id).await.unwrap();
@@ -113,7 +119,11 @@ async fn inherited_create_reuses_parent_read_and_keeps_setgid_rules() {
     assert_eq!(file.body.metadata.gid, 42);
     assert_eq!(file.body.metadata.uid, 11);
     assert_eq!(file.body.metadata.mode, 0o640);
-    assert_eq!(server.state.payload_gets.load(Ordering::SeqCst) - before, 1);
+    assert_eq!(
+        server.state.payload_gets.load(Ordering::SeqCst) - before,
+        0,
+        "parent revision is bundled with its radix leaf"
+    );
     let directory = v
         .create_inheriting_metadata(
             v.root,
@@ -452,8 +462,14 @@ async fn indexed_missing_pages_and_failed_inode_publication_preserve_the_previou
     let key = v
         .file_page_name(&loaded, &root.versions.as_ref().unwrap().child)
         .unwrap();
-    let key = v.physical_name(&key).await;
-    let page = server.state.objects.lock().unwrap().remove(&key).unwrap();
+    // Remove the canonical logical index page, including its bundled form.
+    let page = v
+        .store
+        .get(&key, inode::MAX_INODE_SIZE)
+        .await
+        .unwrap()
+        .unwrap();
+    v.store.delete(&key).await.unwrap();
     let v = Arc::new(v.cold_view());
     let mut cold = v.file(loaded, &server.cache).unwrap();
     assert_eq!(cold.read(0, 3).await.unwrap(), vec![0; 3]);
@@ -462,7 +478,7 @@ async fn indexed_missing_pages_and_failed_inode_publication_preserve_the_previou
         Err(Error::ChunkMissing)
     ));
     assert_eq!(v.inode_etag(id).await.unwrap(), previous);
-    server.state.objects.lock().unwrap().insert(key, page);
+    v.store.put(&key, page.bytes, None).await.unwrap();
     drop(cold);
     let mut f = v.file(v.load(id).await.unwrap(), &server.cache).unwrap();
     f.prepare().await.unwrap();
@@ -472,7 +488,7 @@ async fn indexed_missing_pages_and_failed_inode_publication_preserve_the_previou
     }
     *server.state.inode.lock().unwrap() = v.inode_name(&id).unwrap();
     f.write(0, b"local!").await.unwrap();
-    server.state.deny_inode.store(true, Ordering::SeqCst);
+    *server.state.deny_put_once.lock().unwrap() = Some(("unit/namespace/root".into(), 1));
     assert!(f.commit().await.is_err());
     assert_eq!(v.inode_etag(id).await.unwrap(), previous);
     {
@@ -529,7 +545,7 @@ async fn indexed_inline_history_never_discloses_the_volume_naming_key() {
     let (v, f) = server.file_with_single_record_packs(128 * 1024).await;
     let mut body = f.base.body.clone();
     body.generation = 600;
-    body.content = InodeContent::Inline(vec![7; 4096]);
+    body.content = InodeContent::Inline(vec![7; 128]);
     body.mutations = (1..=600)
         .map(|generation| Mutation {
             generation,
@@ -641,4 +657,184 @@ async fn standalone_attribute_update_uses_one_write_transaction() {
         v.load(file.body.id).await.unwrap().body.metadata.mode,
         0o640
     );
+}
+
+#[tokio::test]
+async fn packed_inode_attributes_follow_hardlinks_across_directories_and_keep_snapshots() {
+    let server = Server::new();
+    let v = Volume::format(
+        Connection::test_client(&server.endpoint),
+        "unit/".into(),
+        b"packed links",
+        WriterPolicy::default(),
+    )
+    .await
+    .unwrap();
+    let left = v
+        .create(v.root, "left", inode::DIRECTORY)
+        .await
+        .unwrap()
+        .body
+        .id;
+    let right = v
+        .create(v.root, "right", inode::DIRECTORY)
+        .await
+        .unwrap()
+        .body
+        .id;
+    let file = v.create(left, "file", inode::FILE).await.unwrap().body.id;
+    v.link(file, right, "alias").await.unwrap();
+    let old = v.fresh_read_view().await.unwrap();
+    v.update_metadata(
+        file,
+        &crate::volume::MetadataUpdate {
+            mode: Some(0o600),
+            ..Default::default()
+        },
+        (0, 0),
+    )
+    .await
+    .unwrap();
+    for dir in [left, right] {
+        let entries = v.directory_after_with_inodes(dir, None, 32).await.unwrap();
+        assert_eq!(entries[0].0.id, file);
+        assert_eq!(entries[0].1.as_ref().unwrap().body.metadata.mode, 0o600);
+        assert_eq!(entries[0].1.as_ref().unwrap().body.nlink, 2);
+    }
+    v.unlink(left, "file").await.unwrap();
+    assert_eq!(
+        v.lookup_with_inode(right, "alias")
+            .await
+            .unwrap()
+            .unwrap()
+            .1
+            .body
+            .nlink,
+        1
+    );
+    assert_eq!(
+        old.lookup_with_inode(left, "file")
+            .await
+            .unwrap()
+            .unwrap()
+            .1
+            .body
+            .nlink,
+        2
+    );
+}
+
+#[tokio::test]
+async fn clustered_inode_birth_groups_are_stable_across_links_moves_and_clones() {
+    let server = Server::new();
+    let v = Volume::format(
+        Connection::test_client(&server.endpoint),
+        "unit/".into(),
+        b"birth groups",
+        WriterPolicy::default(),
+    )
+    .await
+    .unwrap();
+    let left = v
+        .create(v.root, "left", inode::DIRECTORY)
+        .await
+        .unwrap()
+        .body
+        .id;
+    let right = v
+        .create(v.root, "right", inode::DIRECTORY)
+        .await
+        .unwrap()
+        .body
+        .id;
+    let names: Vec<_> = (0..64).map(|i| format!("f{i:03}")).collect();
+    v.create_files_batch(left, &names, &[], &server.cache)
+        .await
+        .unwrap();
+    let entries = v.list(left).await.unwrap();
+    let group = crate::crypto::naming::birth_group(&v.names, &v.fs_id, &left).unwrap();
+    assert!(entries.iter().all(|e| e.id[..8] == group));
+    assert!(entries.windows(2).all(|e| e[0].id != e[1].id));
+    let id = entries[0].id;
+    v.link(id, right, "alias").await.unwrap();
+    v.rename(left, "f000", right, "moved", false).await.unwrap();
+    assert_eq!(v.lookup(right, "alias").await.unwrap().unwrap().id, id);
+    assert_eq!(v.lookup(right, "moved").await.unwrap().unwrap().id, id);
+    let clone = v.clone_file(id, right, "clone").await.unwrap();
+    assert_eq!(
+        &clone.body.id[..8],
+        &crate::crypto::naming::birth_group(&v.names, &v.fs_id, &right).unwrap()
+    );
+}
+
+#[tokio::test]
+async fn clustered_small_file_headers_exclude_payload_and_preserve_logical_aad() {
+    let server = Server::new();
+    let v = Volume::format(
+        Connection::test_client(&server.endpoint),
+        "unit/".into(),
+        b"small headers",
+        WriterPolicy::default(),
+    )
+    .await
+    .unwrap();
+    for size in [4096, 32768] {
+        let loaded = v
+            .create(v.root, &format!("f{size}"), inode::FILE)
+            .await
+            .unwrap();
+        let id = loaded.body.id;
+        let mut file = v.file(loaded, &server.cache).unwrap();
+        file.write(0, &vec![73; size]).await.unwrap();
+        file.commit().await.unwrap();
+        assert!(!matches!(file.base.body.content, InodeContent::Inline(_)));
+        let cold = Arc::new(v.cold_view());
+        let before = server.state.pack_get_bytes.load(Ordering::SeqCst);
+        let loaded = cold.load(id).await.unwrap();
+        assert_eq!(loaded.body.size().unwrap(), size as u64);
+        assert_eq!(server.state.pack_get_bytes.load(Ordering::SeqCst), before);
+        let route = cold.inode_name(&id).unwrap();
+        let aad = cold.inode_aad_name(&id).unwrap();
+        assert_ne!(route, aad);
+        let stored = cold
+            .store
+            .get(&route, inode::MAX_INODE_SIZE)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(stored.bytes.len() <= crate::format::namespace::MAX_INLINE);
+        let object = crate::format::inode::InodeObject::decode(&stored.bytes).unwrap();
+        assert!(objects::open_shared_inode(&loaded.key, &v.fs_id, &aad, &id, &object).is_ok());
+        assert!(objects::open_shared_inode(&loaded.key, &v.fs_id, &route, &id, &object).is_err());
+        let mut read = cold.file(loaded, &server.cache).unwrap();
+        assert_eq!(read.read(0, size).await.unwrap(), vec![73; size]);
+    }
+}
+
+#[tokio::test]
+async fn bounded_atomic_import_does_not_publish_a_partial_batch() {
+    let server = Server::new();
+    let v = Volume::format(
+        Connection::test_client(&server.endpoint),
+        "unit/".into(),
+        b"batch",
+        WriterPolicy::default(),
+    )
+    .await
+    .unwrap();
+    v.create(v.root, "existing", inode::FILE).await.unwrap();
+    let before = v.fresh_read_view().await.unwrap().store.root_etag();
+    assert!(matches!(
+        v.create_files_batch(
+            v.root,
+            &["new".into(), "existing".into()],
+            b"data",
+            &server.cache
+        )
+        .await,
+        Err(Error::Exists)
+    ));
+    assert!(v.lookup(v.root, "new").await.unwrap().is_none());
+    assert!(v.lookup(v.root, "existing").await.unwrap().is_some());
+    assert_eq!(v.fresh_read_view().await.unwrap().store.root_etag(), before);
 }

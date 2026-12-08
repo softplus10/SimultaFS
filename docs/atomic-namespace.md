@@ -1,19 +1,23 @@
 # Atomic namespace (breaking format)
 
-Header v6 and inode v12 replace directory leases and independent inode publication.
+Header v9 and inode v13 replace directory leases and independent inode publication.
 Older volumes and clients are rejected. There is no compatibility mode or in-place
 migration. Export a volume with its old client and import into a separately created
 new volume; keep the original until the copy is verified. Never format over an
 existing prefix. All active clients must use this protocol and one strongly
 conditional S3 endpoint. The existing Drive volume is not converted by this change.
 
+This branch implements the [clustered inode table](design/clustered-inode-table.md)
+for testing on fresh disposable volumes.
+Do not deploy this format over the existing Drive volume.
+
 ## Commit protocol
 
 1. Read and authenticate `namespace/root`, recording its S3 ETag.
-2. Read metadata through the root's immutable radix map. Record every observed
+2. Read metadata through the root's immutable metadata B+Tree. Record every observed
    revision, including missing keys. Stage inode, directory-page, file-index,
    snapshot-catalog and link-count changes in memory. Data packs upload first.
-3. Upload immutable encrypted metadata revisions and copy the affected radix
+3. Upload immutable encrypted metadata revisions and copy the affected B+Tree
    paths against the pinned root, without a preflight root GET.
    Immutable revisions and COW pages share a bounded upload queue and can upload
    concurrently because their references are allocated before publication. Every
@@ -46,7 +50,7 @@ transaction spanning multiple independent user syscalls or a FUSE readdir cursor
 ```
 <prefix>header                         # keyslots, authenticated config
 <prefix>namespace/root                 # the only mutable metadata commit register
-<prefix>namespace/pages/<uuid>         # immutable encrypted radix nodes
+<prefix>namespace/pages/<uuid>         # immutable encrypted B+Tree nodes
 <prefix>namespace/objects/<key>.<uuid> # immutable encrypted logical metadata revisions
 <prefix>packs/<uuid>                   # immutable encrypted data records
 ```
@@ -60,21 +64,38 @@ for reserved snapshot/catalog paths. A fresh UUID revision is the logical ETag, 
 an equal-byte rewrite still changes the concurrency token. Physical S3 ETags fence
 only the root and offline physical deletion; they are not integrity proofs.
 
-Root and radix pages use the volume AEAD and an HKDF-SHA256 key with filesystem-ID
+Root and B+Tree pages use the volume AEAD and an HKDF-SHA256 key with filesystem-ID
 salt and purpose `SimultaFS/v1/namespace`. AAD binds the namespace schema,
 filesystem ID, physical object name, algorithm and nonce. Canonical Postcard frames
 are `SMTFSNSE`/`SMTFSNPE` for encrypted envelopes and `SMTFSNSR`/`SMTFSNSP`
-for plaintext payloads, all version 1. Root payload contains a u64 generation,
+for plaintext payloads, all version 4. Root payload contains a u64 generation,
 optional page reference and recent commit UUIDs. A reference has a UUID and u32
-encoded plaintext length. Pages are sorted leaves of logical-key/revision pairs
-or sorted branches of nibble/page-reference pairs. SHA-256 of the logical key
-selects one of 16 children at each depth. Leaf path and ordering are validated.
+encoded plaintext length. Leaves contain the canonical ciphertext for nonempty revisions up to 2 KiB;
+UUID and length remain their logical identity, even without an external object.
+Larger values and zero-length generic records use external revisions. Cache misses
+resolve embedded bytes from the exact pinned tree; they never assume a duplicate
+object exists. Preupload records compact values locally and uploads only spills.
+GC marks external objects only for external entries, while retaining all referenced
+pages from live/snapshot roots. Header v9/namespace v4 reject copy-based readers.
+Pages are sorted leaves of logical-key/revision pairs
+or sorted branches of first/last key bounds, child height and page references.
+Inode routes sort by stable birth-group/ID rather than hashed keys. Child ranges,
+heights and ordering are validated on downloaded pages and cache hits. The
+per-inode HMAC encryption AAD is separate from this ordered storage route.
 
-Bounds: 32 entries per leaf, 16 children, 64 nibble levels, 64 KiB per page,
+Bounds: 128 entries per leaf, 32 children, 64 tree levels, 16 KiB target / 64 KiB hard page limit,
 16 KiB per root, 4,096 individually tracked read keys for ordinary online
 transactions, 1,024 staged metadata PUTs and 32 MiB staged ciphertext.
 Offline scans guard the entire root ETag and do not accumulate per-key reads.
-The per-commit COW memo holds at most 4,096 entries. Offline logical inventories
+The per-commit COW memo holds at most 4,096 entries within a 16 MiB tracked
+budget for draft bytes, decoded fields and keys (map/allocation overhead is additional).
+Draft nodes are immutable local preparations. Finalized children upload through a
+bounded queue; intermediate merges and collapsed root wrappers do not upload.
+Only changed-neighbor boundaries are eligible for merge. No-op page reuse compares
+logical revision IDs and payloads, never equal bytes alone. Memo identity follows
+immutable base UUID/length and changes, while independently checking child bounds;
+a CAS rebase can reuse a prepared leaf that moves into the root position.
+Offline logical inventories
 and multi-root mark sets use the caller object budget (default 100,000).
 The caller inventory budget is checked while collecting logical entries and
 physical results, rather than after a synthetic page is fully materialized.
@@ -88,15 +109,14 @@ Spool creation/write failure aborts before namespace deletion; earlier GC phases
 may already have reclaimed other orphans. Retired-object count has no
 fixed 100,000 ceiling. Mark-memory budgets remain separately configurable.
 
-The per-volume immutable page cache retains at most 128 pages;
-it uses LRU eviction and never substitutes a cached mutable root without checking S3.
-A separate immutable ciphertext revision LRU retains at most 128 entries / 8 MiB,
-with a 256 KiB per-entry limit. The S3 backend cache is bypassed for immutable
-namespace metadata, retaining the control-request budget without storing duplicate
-ciphertext copies or evicting the mutable-root validator. Revision identity and declared length are checked;
-negative results and errors are not cached. Old pinned transactions keep their
-revision identity, while new operations always fetch the current root. Offline
-GC/fsck and offline restore start with cold namespace caches. Online capture does not scan.
+The per-volume immutable page cache retains up to 4,096 pages within an 8 MiB
+encoded-page budget. The immutable revision cache allows up to 4,096 entries
+within an 8 MiB ciphertext budget. Keys, decoded structures and temporary clones
+have additional memory overhead. Page cache misses for the same physical reference
+share one in-flight download. Normal metadata reads may retain a validated root
+for the configured TTL (mount default 20 seconds); writes still validate with
+root CAS and fresh read-set checks after contention. Immutable revisions bypass
+the backend conditional-GET cache.
 
 The first commit attempt uses the transaction's pinned root and ETag without
 fetching a preflight root. Successful CAS is the validation of that exact root.
@@ -132,7 +152,7 @@ last syscall committed; inspect the current namespace before retrying.
 
 Retired physical metadata remains immutable until exclusive offline GC. Existing
 logical reachability GC removes unreachable logical revisions, then a namespace
-sweep marks the current radix pages and revision objects and reclaims old physical
+sweep marks the current B+Tree pages and revision objects and reclaims old physical
 versions and failed preparations. Snapshots' logical metadata remains in that same
 map and is included in the mark. ALL clients and administrators must be stopped
 throughout sweep; ETag checks do not make it an online collector. Data-pack deletion
@@ -140,7 +160,7 @@ is deferred until the metadata root commit. GC reports physical namespace deleti
 separately from logical-object and data-pack counts.
 
 As in previous formats, rollback protection against replay of valid older metadata
-or roots is not provided. This is an immutable radix map, not a content-addressed
+or roots is not provided. This is an immutable metadata B+Tree, not a content-addressed
 Merkle tree.
 
 Every metadata writer still competes on one root. Disjoint read sets can rebase,
@@ -160,11 +180,12 @@ root commits can rebase the catalog edit without recapturing T0; catalog changes
 still invalidate the read set and restart the operation. One root CAS publishes
 the catalog revision; capture never
 copies inodes or computes whole-volume summaries. Catalog v3 is required by header
-v6. Snapshot readers use immutable, read-only namespace views without transaction
+v9. Snapshot readers use immutable, read-only namespace views without transaction
 read-set growth, and cannot mutate logical metadata or physical packs.
 
 Offline GC marks all currently cataloged trees and data packs. Shared authenticated
-pages are deduplicated only when reference length and path match. Captured older
+pages are deduplicated only when reference lengths and all supplied key-range/
+height bounds validate. The same immutable page may appear as a root or a child. Captured older
 catalogs are not recursively interpreted, so deleting a snapshot from the live
 registry eventually releases its exclusive objects even if newer trees include
 its historical catalog entry.

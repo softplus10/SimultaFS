@@ -144,16 +144,19 @@ impl FileRoot {
         if let Some(root) = &self.extents {
             root.validate()?;
             if root.child.end > self.size
-                || self.size <= MAX_INLINE_SIZE as u64
+                || self.size <= super::inode::FILE_INLINE_SIZE as u64
                 || !self.inline.is_empty()
             {
                 return Err(FormatError::Invalid("file extent summary"));
             }
         }
-        if self.size > MAX_INLINE_SIZE as u64 && self.extents.is_none() && self.allocated != 0 {
+        if self.size > super::inode::FILE_INLINE_SIZE as u64
+            && self.extents.is_none()
+            && self.allocated != 0
+        {
             return Err(FormatError::Invalid("missing allocated extents"));
         }
-        if self.size <= MAX_INLINE_SIZE as u64 {
+        if self.size <= super::inode::FILE_INLINE_SIZE as u64 {
             if self.inline.len() as u64 != self.size || self.allocated != self.size {
                 return Err(FormatError::Invalid("indexed inline bytes"));
             }

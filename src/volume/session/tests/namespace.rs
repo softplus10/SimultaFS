@@ -92,7 +92,7 @@ async fn failed_rename_and_rmdir_publish_no_partial_changes() {
         .body
         .id;
     let source = v.create(a, "source", inode::FILE).await.unwrap();
-    *server.state.deny_put_once.lock().unwrap() = Some((v.inode_name(&a).unwrap(), 1));
+    *server.state.deny_put_once.lock().unwrap() = Some(("unit/namespace/root".into(), 1));
     assert!(v.rename(a, "source", b, "target", false).await.is_err());
     assert_eq!(v.list(a).await.unwrap()[0].id, source.body.id);
     assert!(v.list(b).await.unwrap().is_empty());
@@ -103,7 +103,7 @@ async fn failed_rename_and_rmdir_publish_no_partial_changes() {
         .unwrap()
         .body
         .id;
-    *server.state.deny_put_once.lock().unwrap() = Some((v.inode_name(&v.root).unwrap(), 1));
+    *server.state.deny_put_once.lock().unwrap() = Some(("unit/namespace/root".into(), 1));
     assert!(v.rmdir(v.root, "empty").await.is_err());
     assert!(!v.load(empty).await.unwrap().body.deleted);
     v.create(empty, "visible", inode::FILE).await.unwrap();

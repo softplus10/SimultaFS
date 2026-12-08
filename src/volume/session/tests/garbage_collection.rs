@@ -97,9 +97,16 @@ async fn offline_gc_marks_indexed_pages_hardlinks_sparse_files_and_preserves_for
         .await
         .unwrap()
         .1;
-    let mut pages = pages;
-    for key in &mut pages {
-        *key = v.physical_name(key).await;
+    let mut original_pages = Vec::new();
+    for key in &pages {
+        original_pages.push(
+            v.store
+                .get(key, inode::MAX_INODE_SIZE)
+                .await
+                .unwrap()
+                .unwrap()
+                .bytes,
+        );
     }
     let before = {
         let mut objects = server.state.objects.lock().unwrap();
@@ -127,11 +134,22 @@ async fn offline_gc_marks_indexed_pages_hardlinks_sparse_files_and_preserves_for
         for key in garbage.iter().chain([&unused]) {
             assert!(!objects.contains_key(key));
         }
-        for key in pages.iter().chain(chunk_names(&v, &contents).iter()) {
+        for key in chunk_names(&v, &contents).iter() {
             assert!(objects.contains_key(key));
         }
         assert!(objects.contains_key("unit/notes.txt"));
         assert!(objects.contains_key(&format!("other/{}", "b".repeat(64))));
+    }
+    for (key, expected) in pages.iter().zip(&original_pages) {
+        assert_eq!(
+            &v.store
+                .get(key, inode::MAX_INODE_SIZE)
+                .await
+                .unwrap()
+                .unwrap()
+                .bytes,
+            expected
+        );
     }
     assert_eq!(v.collect_garbage(sweep()).await.unwrap().deleted_objects, 0);
     let mut read = v.file(v.load(id).await.unwrap(), &server.cache).unwrap();
@@ -167,31 +185,31 @@ async fn offline_gc_aborts_before_deletion_on_inventory_limit_missing_references
         .insert(chunk.clone(), (vec![0], original.1.clone()));
     assert!(v.collect_garbage(sweep()).await.is_err());
     server.state.objects.lock().unwrap().insert(chunk, original);
-    let root_key = v.physical_name(&v.inode_name(&v.root).unwrap()).await;
-    let original = server
-        .state
-        .objects
-        .lock()
+    // Publish malformed canonical metadata; corrupting only an external
+    // duplicate no longer makes a healthy inline revision unreadable.
+    let root_key = v.inode_name(&v.root).unwrap();
+    let original = v
+        .store
+        .get(&root_key, inode::MAX_INODE_SIZE)
+        .await
         .unwrap()
-        .get(&root_key)
+        .unwrap();
+    let mut bad = original.bytes.clone();
+    bad[0] ^= 1;
+    let PutResult::Applied(etag) = v
+        .store
+        .put(&root_key, bad, Some(&original.etag))
+        .await
         .unwrap()
-        .clone();
-    server
-        .state
-        .objects
-        .lock()
-        .unwrap()
-        .get_mut(&root_key)
-        .unwrap()
-        .0[0] ^= 1;
+    else {
+        panic!()
+    };
     assert!(v.collect_garbage(sweep()).await.is_err());
-    server
-        .state
-        .objects
-        .lock()
-        .unwrap()
-        .insert(root_key.clone(), original);
-    *server.state.deny_get_once.lock().unwrap() = Some(root_key);
+    v.store
+        .put(&root_key, original.bytes, Some(&etag))
+        .await
+        .unwrap();
+    *server.state.deny_get_once.lock().unwrap() = Some(format!("{}namespace/root", v.prefix));
     assert!(v.collect_garbage(sweep()).await.is_err());
     assert_eq!(server.state.delete_started.load(Ordering::SeqCst), 0);
     assert!(server.state.objects.lock().unwrap().contains_key(&unused));

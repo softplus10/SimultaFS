@@ -48,14 +48,14 @@ fn golden(text: &str) -> Vec<u8> {
 
 #[test]
 fn header_matches_independently_encoded_wire_fixture() {
-    let bytes = golden(include_str!("fixtures/header-v6.hex"));
+    let bytes = golden(include_str!("fixtures/header-v9.hex"));
     assert_eq!(header().encode().unwrap(), bytes);
     assert_eq!(Header::decode(&bytes).unwrap(), header());
 }
 
 #[test]
 fn protected_config_matches_wire_fixture_without_a_root_key_field() {
-    let bytes = golden(include_str!("fixtures/header-config-v6.hex"));
+    let bytes = golden(include_str!("fixtures/header-config-v9.hex"));
     assert_eq!(config().encode().unwrap(), bytes);
     assert_eq!(ProtectedConfig::decode(&bytes).unwrap(), config());
 }
@@ -292,6 +292,9 @@ fn old_experimental_formats_are_rejected_explicitly() {
         (include_str!("fixtures/header-v2.hex"), 2),
         (include_str!("fixtures/header-v3.hex"), 3),
         (include_str!("fixtures/header-v4.hex"), 4),
+        (include_str!("fixtures/header-v6.hex"), 6),
+        (include_str!("fixtures/header-v7.hex"), 7),
+        (include_str!("fixtures/header-v8.hex"), 8),
     ] {
         assert_eq!(
             Header::decode(&golden(fixture)),

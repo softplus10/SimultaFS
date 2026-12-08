@@ -1,15 +1,17 @@
-//! Atomic namespace v1: encrypted root register and immutable radix-tree pages.
+//! Atomic namespace v4: encrypted root and ordered COW metadata B+Tree.
 use super::{
     codec,
     header::{Algorithm, FormatError, SealedRegion},
 };
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
-pub const VERSION: u16 = 1;
+pub const VERSION: u16 = 4;
+pub const MAX_INLINE: usize = 2048;
 pub const MAX_PAGE: usize = 64 * 1024;
 pub const MAX_ROOT: usize = 16 * 1024;
-pub const LEAF_ENTRIES: usize = 32;
+pub const LEAF_ENTRIES: usize = 128;
+pub const FANOUT: usize = 32;
+pub const TARGET_PAGE: usize = 16 * 1024;
 pub const RECENT_COMMITS: usize = 256;
 pub const MAX_DEPTH: usize = 64;
 
@@ -36,31 +38,36 @@ pub struct Root {
     #[serde(deserialize_with = "codec::bounded::<_, _, RECENT_COMMITS>")]
     pub recent: Vec<[u8; 16]>,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Entry {
     pub key: String,
     pub value: Reference,
+    /// Canonical embedded ciphertext for a small revision. Empty means external.
+    #[serde(deserialize_with = "codec::bounded::<_, _, MAX_INLINE>")]
+    pub inline: Vec<u8>,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Child {
-    pub slot: u8,
+    pub first: String,
+    pub last: String,
+    pub height: u8,
     pub page: Reference,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Page {
     Leaf(#[serde(deserialize_with = "codec::bounded::<_, _, LEAF_ENTRIES>")] Vec<Entry>),
-    Branch(#[serde(deserialize_with = "codec::bounded::<_, _, 16>")] Vec<Child>),
+    Branch(#[serde(deserialize_with = "codec::bounded::<_, _, FANOUT>")] Vec<Child>),
 }
 #[derive(Serialize, Deserialize)]
 pub struct Envelope {
     pub region: SealedRegion,
 }
 
-pub fn hash(key: &str) -> [u8; 32] {
-    Sha256::digest(key.as_bytes()).into()
-}
-pub fn slot(hash: &[u8; 32], depth: usize) -> u8 {
-    (hash[depth / 2] >> if depth.is_multiple_of(2) { 4 } else { 0 }) & 15
+impl Child {
+    pub fn context(&self) -> Vec<u8> {
+        // Validated child bounds are bounded by the page/key format limits.
+        codec::encode_value(&(self.first.clone(), self.last.clone(), self.height), 4096).unwrap()
+    }
 }
 pub fn aad(fs: &[u8; 16], key: &str, region: &SealedRegion) -> Result<Vec<u8>, FormatError> {
     let mut out = b"SimultaFS/namespace\0".to_vec();
@@ -132,44 +139,64 @@ impl Page {
     pub fn encode(&self) -> Result<Vec<u8>, FormatError> {
         codec::frame(b"SMTFSNSP", VERSION, MAX_PAGE, self)
     }
-    pub fn decode(bytes: &[u8], path: &[u8]) -> Result<Self, FormatError> {
-        if path.len() > MAX_DEPTH || path.iter().any(|slot| *slot >= 16) {
-            return Err(FormatError::Invalid("namespace path"));
+    pub fn bounds(&self) -> (&str, &str, u8) {
+        match self {
+            Self::Leaf(entries) => (&entries[0].key, &entries.last().unwrap().key, 0),
+            Self::Branch(children) => (
+                &children[0].first,
+                &children.last().unwrap().last,
+                children[0].height + 1,
+            ),
         }
+    }
+    pub fn validate_context(&self, context: &[u8]) -> Result<(), FormatError> {
+        if !context.is_empty() {
+            let (first, last, height): (String, String, u8) = codec::decode_value(context)?;
+            if self.bounds() != (first.as_str(), last.as_str(), height) {
+                return Err(FormatError::Invalid("metadata child range mismatch"));
+            }
+        }
+        Ok(())
+    }
+    pub fn decode(bytes: &[u8], context: &[u8]) -> Result<Self, FormatError> {
         let page: Self = codec::unframe(b"SMTFSNSP", VERSION, MAX_PAGE, bytes)?;
         match &page {
             Self::Leaf(entries) => {
                 if entries.is_empty() || entries.windows(2).any(|e| e[0].key >= e[1].key) {
-                    return Err(FormatError::Invalid("namespace leaf order"));
+                    return Err(FormatError::Invalid("metadata leaf order"));
                 }
                 for entry in entries {
-                    if entry.key.is_empty()
-                        || entry.key.len() > 1024
-                        || path
-                            .iter()
-                            .enumerate()
-                            .any(|(d, s)| slot(&hash(&entry.key), d) != *s)
-                    {
-                        return Err(FormatError::Invalid("namespace leaf path/key"));
+                    if entry.key.is_empty() || entry.key.len() > 1024 {
+                        return Err(FormatError::Invalid("metadata leaf key"));
                     }
                     entry.value.validate(
                         crate::format::inode::MAX_INODE_SIZE.max(super::header::MAX_SIZE),
                     )?;
+                    if !entry.inline.is_empty() && entry.inline.len() != entry.value.len as usize {
+                        return Err(FormatError::Invalid("metadata inline revision length"));
+                    }
                 }
             }
             Self::Branch(children) => {
-                if path.len() >= MAX_DEPTH
-                    || children.is_empty()
-                    || children.iter().any(|c| c.slot >= 16)
-                    || children.windows(2).any(|c| c[0].slot >= c[1].slot)
+                if children.is_empty()
+                    || children.iter().any(|c| {
+                        c.first.is_empty()
+                            || c.first.len() > 1024
+                            || c.last.len() > 1024
+                            || c.first > c.last
+                            || c.height as usize >= MAX_DEPTH
+                            || c.height != children[0].height
+                    })
+                    || children.windows(2).any(|c| c[0].last >= c[1].first)
                 {
-                    return Err(FormatError::Invalid("namespace branch"));
+                    return Err(FormatError::Invalid("metadata branch bounds/height"));
                 }
                 for child in children {
                     child.page.validate(MAX_PAGE)?;
                 }
             }
         }
+        page.validate_context(context)?;
         Ok(page)
     }
 }

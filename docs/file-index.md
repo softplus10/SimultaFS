@@ -1,13 +1,14 @@
 # File extent and last-writer indexes
 
-Inode v12 uses `Indexed(FileRoot)` (enum tag 2), Inline (tag 0) and flat
-slice extents (tag 1). Header v6 introduces [atomic namespace storage](atomic-namespace.md); directory payloads and metadata chunk v2 keep their encodings.
-Pre-freeze inode v1–v11 and file-index page v1–v3 are rejected.
+Inode v13 uses `Indexed(FileRoot)` (enum tag 2), Inline (tag 0) and flat
+slice extents (tag 1). Header v9 requires the [clustered atomic namespace](atomic-namespace.md); directory payloads and metadata chunk v2 keep their encodings.
+Pre-freeze inode v1–v12 and file-index page v1–v3 are rejected.
 
 Small files retain the flat representation. Publication promotes a file when it
 exceeds 1,024 chunk references, 512 mutation groups, 2,048 last-writer intervals,
-or the inline inode encoding no longer fits. Indexed files remain indexed even
-when subsequently truncated. Their small data bytes can still be inline.
+or its encoded body exceeds the clustered writer target of **1 KiB**. Indexed files remain indexed even
+when subsequently truncated. Their data can still be inline up to **256 bytes**, independently of the 64 KiB
+metadata-page size limit.
 
 ```
 FileRoot {
@@ -62,14 +63,12 @@ the complete metadata index once per cold working state; writer-side lazy maps
 and streaming GC remain future performance improvements. The configured memory
 budget can reject an index smaller than the format maximum.
 
-New immutable chunks and index pages must upload before the inode's one If-Match
-CAS. A failure retains the old root. Data packs are retained for volume-wide offline GC;
-private predecessor index pages may be retired after CAS.
-Only a confirmed successful CAS permits deletion of exact excluded predecessor
-index pages. Partial failures may leave unpublished pages for offline GC. Metadata
-and link updates preserve the file roots. Old readers encountering retired pages
-refresh the inode with bounded retries. A missing object still referenced by the
-current inode is an I/O error.
+New immutable data packs and metadata revisions must upload before the namespace
+root CAS. File/inode and private-index edits publish together through that one
+CAS; failures retain the old committed tree. Retiring predecessor index keys is
+a logical namespace edit in the same transaction. Their physical revisions/pages
+remain readable to pinned roots and snapshots until exclusive offline GC.
+A missing page still referenced by a committed tree is an I/O error.
 No volume-wide counter, journal, new server, or application lock is introduced.
 
 ## Validation

@@ -78,10 +78,24 @@ async fn old_clone_capabilities_cannot_decrypt_future_source_records_for_both_su
             }
         }
         let name = v.inode_name(&id).unwrap();
-        let physical = v.physical_name(&name).await;
-        let encoded = server.state.objects.lock().unwrap()[&physical].0.clone();
+        let encoded = v
+            .store
+            .get(&name, crate::format::inode::MAX_INODE_SIZE)
+            .await
+            .unwrap()
+            .unwrap()
+            .bytes;
         let object = crate::format::inode::InodeObject::decode(&encoded).unwrap();
-        assert!(objects::open_shared_inode(&copy.key, &v.fs_id, &name, &id, &object).is_err());
+        assert!(
+            objects::open_shared_inode(
+                &copy.key,
+                &v.fs_id,
+                &v.inode_aad_name(&id).unwrap(),
+                &id,
+                &object
+            )
+            .is_err()
+        );
         let mut reader = v.file(copy, &server.cache).unwrap();
         assert_eq!(
             reader.read(0, 256 * 1024).await.unwrap(),
@@ -222,14 +236,14 @@ async fn multi_chunk_share_copy_batches_inode_publications_and_preserves_bytes()
     source.write(0, &bytes).await.unwrap();
     source.commit().await.unwrap();
     let etag = source.base.etag.clone();
-    let before = server.state.inode_puts.load(Ordering::SeqCst);
+    let before = server.state.root_puts.load(Ordering::SeqCst);
     let copy = v
         .clone_file_for_share(id, v.root, "share", &server.cache)
         .await
         .unwrap();
-    // Intermediate generations are staged locally. Only the final child and
-    // parent inode revisions upload, and one namespace CAS publishes both.
-    assert_eq!(server.state.inode_puts.load(Ordering::SeqCst) - before, 2);
+    // Intermediate generations are staged locally; one root CAS publishes
+    // final child/parent headers without individual revision PUTs.
+    assert_eq!(server.state.root_puts.load(Ordering::SeqCst) - before, 1);
     assert_eq!(copy.body.generation, 0);
     assert!(copy.body.mutations.is_empty());
     assert_eq!(v.load(id).await.unwrap().etag, etag);

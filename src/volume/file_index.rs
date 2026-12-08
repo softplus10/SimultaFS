@@ -198,7 +198,7 @@ impl Volume {
             }
         }
         l.body.mutations = mutations.into_values().collect();
-        if root.size <= inode::MAX_INLINE_SIZE as u64 {
+        if root.size <= inode::FILE_INLINE_SIZE as u64 {
             l.body.content = InodeContent::Inline(root.inline.clone());
         } else {
             if allocated != root.allocated {
@@ -440,7 +440,7 @@ impl Volume {
             && count <= 1024
             && body.mutations.len() <= 512
             && range_count <= 2048
-            && body.encoded_len().is_ok()
+            && body.encoded_len().is_ok_and(|len| len <= 1024)
         {
             let wire_memory = Arc::new(
                 self.resources

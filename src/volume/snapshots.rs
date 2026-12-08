@@ -393,11 +393,23 @@ impl Volume {
             .snapshot_inventory(&snapshot.info, &physical, options.max_objects)
             .await?;
         let tree = snapshot.volume.reachable(&inventory).await?;
-        let ids: BTreeMap<_, _> = tree
-            .inodes
-            .keys()
-            .map(|id| Ok((*id, crypto::random_uuid()?)))
-            .collect::<Result<_>>()?;
+        let mut ids = BTreeMap::from([(snapshot.info.root, self.allocate_inode(&parent)?)]);
+        let mut queue = std::collections::VecDeque::from([snapshot.info.root]);
+        while let Some(old_parent) = queue.pop_front() {
+            let loaded = snapshot.volume.load(old_parent).await?;
+            let new_parent = ids[&old_parent];
+            for entry in snapshot.volume.directory(&loaded).await?.entries {
+                if let std::collections::btree_map::Entry::Vacant(slot) = ids.entry(entry.id) {
+                    slot.insert(self.allocate_inode(&new_parent)?);
+                    if entry.kind == inode::DIRECTORY {
+                        queue.push_back(entry.id);
+                    }
+                }
+            }
+        }
+        if ids.len() != tree.inodes.len() {
+            return Err(Error::Invalid);
+        }
         snapshot
             .volume
             .copy_snapshot_tree(self, &tree, &ids)

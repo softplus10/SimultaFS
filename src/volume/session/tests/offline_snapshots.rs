@@ -273,7 +273,7 @@ async fn capture_and_delete_are_online_but_restore_requires_offline() {
 async fn failed_catalog_publication_leaves_only_collectable_orphans() {
     let server = Server::new();
     let v = volume(&server, 1).await;
-    *server.state.deny_put_once.lock().unwrap() = Some((v.snapshot_catalog_name(), 1));
+    *server.state.deny_put_once.lock().unwrap() = Some(("unit/namespace/root".into(), 1));
     assert!(v.create_snapshot("failed", offline()).await.is_err());
     assert!(v.list_snapshots().await.unwrap().is_empty());
     let report = sweep(&v).await;
@@ -292,7 +292,7 @@ async fn failed_restore_entry_publication_keeps_snapshot_and_current_namespace()
     let server = Server::new();
     let v = volume(&server, 1).await;
     let info = v.create_snapshot("saved", offline()).await.unwrap();
-    *server.state.deny_put_once.lock().unwrap() = Some((v.inode_name(&v.root).unwrap(), 1));
+    *server.state.deny_put_once.lock().unwrap() = Some(("unit/namespace/root".into(), 1));
     assert!(
         v.restore_snapshot(info.id, v.root, "failed", offline())
             .await
@@ -311,8 +311,15 @@ async fn missing_or_corrupt_catalog_and_missing_snapshot_inode_abort_gc_before_d
     let server = Server::new();
     let v = volume(&server, 1).await;
     let info = v.create_snapshot("saved", offline()).await.unwrap();
-    let key = v.physical_name(&v.snapshot_catalog_name()).await;
-    let catalog = server.state.objects.lock().unwrap().remove(&key).unwrap();
+    // Inject faults into canonical metadata, including its bundled copy.
+    let key = v.snapshot_catalog_name();
+    let catalog = v
+        .store
+        .get(&key, crate::format::header::MAX_SIZE)
+        .await
+        .unwrap()
+        .unwrap();
+    v.store.delete(&key).await.unwrap();
     let deletes = server.state.delete_started.load(Ordering::SeqCst);
     assert!(
         v.collect_garbage(GcOptions {
@@ -323,12 +330,9 @@ async fn missing_or_corrupt_catalog_and_missing_snapshot_inode_abort_gc_before_d
         .is_err()
     );
     assert!(v.cold_view().list_snapshots().await.is_err());
-    server
-        .state
-        .objects
-        .lock()
-        .unwrap()
-        .insert(key.clone(), (vec![0; 20], catalog.1.clone()));
+    let PutResult::Applied(bad_etag) = v.store.put(&key, vec![0; 20], None).await.unwrap() else {
+        panic!()
+    };
     assert!(
         v.collect_garbage(GcOptions {
             delete: true,
@@ -337,10 +341,17 @@ async fn missing_or_corrupt_catalog_and_missing_snapshot_inode_abort_gc_before_d
         .await
         .is_err()
     );
-    server.state.objects.lock().unwrap().insert(key, catalog);
-    let view = v.snapshot_volume(&info);
-    let key = v.physical_name(&view.inode_name(&view.root).unwrap()).await;
-    server.state.objects.lock().unwrap().remove(&key);
+    v.store
+        .put(&key, catalog.bytes, Some(&bad_etag))
+        .await
+        .unwrap();
+    // A missing retained radix page must also fail closed before any deletion.
+    let page_key = format!(
+        "{}namespace/pages/{}",
+        v.prefix,
+        uuid::Uuid::from_bytes(info.tree.id).simple()
+    );
+    server.state.objects.lock().unwrap().remove(&page_key);
     assert!(
         v.collect_garbage(GcOptions {
             delete: true,
@@ -368,10 +379,24 @@ async fn catalog_ciphertext_cannot_be_moved_to_another_volume_or_prefix() {
     )
     .await
     .unwrap();
-    let a_key = a.physical_name(&a.snapshot_catalog_name()).await;
-    let b_key = b.physical_name(&b.snapshot_catalog_name()).await;
-    let data = server.state.objects.lock().unwrap()[&a_key].clone();
-    server.state.objects.lock().unwrap().insert(b_key, data);
+    let a_key = a.snapshot_catalog_name();
+    let b_key = b.snapshot_catalog_name();
+    let data = a
+        .store
+        .get(&a_key, crate::format::header::MAX_SIZE)
+        .await
+        .unwrap()
+        .unwrap();
+    let target = b
+        .store
+        .get(&b_key, crate::format::header::MAX_SIZE)
+        .await
+        .unwrap()
+        .unwrap();
+    b.store
+        .put(&b_key, data.bytes, Some(&target.etag))
+        .await
+        .unwrap();
     assert!(b.cold_view().list_snapshots().await.is_err());
 }
 
@@ -434,6 +459,18 @@ async fn empty_inline_and_large_all_hole_files_keep_their_saved_representations(
 async fn a_concurrent_commit_rebases_capture_without_changing_its_t0_tree() {
     let server = Server::new();
     let v = volume(&server, 1).await;
+    let catalog = v.read_snapshot_catalog().await.unwrap();
+    v.publish_snapshot_catalog(
+        &catalog.catalog,
+        &[crate::format::header::Extension {
+            kind: 0x8ffe,
+            required: false,
+            value: vec![42; 3072],
+        }],
+        Some(&catalog.etag),
+    )
+    .await
+    .unwrap();
     let started = server.state.started.load(Ordering::SeqCst);
     let metadata_puts = server.state.metadata_puts.load(Ordering::SeqCst);
     *server.state.block.lock().unwrap() = true;
@@ -458,8 +495,8 @@ async fn a_concurrent_commit_rebases_capture_without_changing_its_t0_tree() {
     );
     assert_eq!(
         server.state.metadata_puts.load(Ordering::SeqCst) - metadata_puts,
-        2,
-        "one live inode revision and one catalog revision; rebase must reuse the prepared catalog"
+        1,
+        "one external catalog revision, embedded live inode, no catalog reupload on rebase"
     );
     assert_eq!(v.list_snapshots().await.unwrap().len(), 1);
     {
@@ -576,6 +613,7 @@ async fn restore_fails_on_a_concurrent_commit_without_repeating_its_inventory() 
     let v = volume(&server, 1).await;
     let other = v.create(v.root, "other", inode::FILE).await.unwrap();
     let saved = v.create_snapshot("saved", offline()).await.unwrap();
+    server.externalize(&v, v.root).await;
     *server.state.inode.lock().unwrap() = v.inode_name(&v.root).unwrap();
     *server.state.block_inode.lock().unwrap() = true;
     let started = server.state.inode_started.load(Ordering::SeqCst);
@@ -623,6 +661,7 @@ async fn capture_exceeds_the_former_copy_limit_without_scanning_or_copying_inode
     let scans = server.state.list_requests.load(Ordering::SeqCst);
     let inode_puts = server.state.inode_puts.load(Ordering::SeqCst);
     let metadata_puts = server.state.metadata_puts.load(Ordering::SeqCst);
+    let page_puts = server.state.page_puts.load(Ordering::SeqCst);
     let commits = v.store.namespace_store().unwrap().metrics().commits;
     let info = v
         .create_snapshot("large", SnapshotOptions::default())
@@ -632,8 +671,9 @@ async fn capture_exceeds_the_former_copy_limit_without_scanning_or_copying_inode
     assert_eq!(server.state.inode_puts.load(Ordering::SeqCst), inode_puts);
     assert_eq!(
         server.state.metadata_puts.load(Ordering::SeqCst) - metadata_puts,
-        1
+        0
     );
+    assert!(server.state.page_puts.load(Ordering::SeqCst) - page_puts <= 4);
     assert_eq!(
         v.store.namespace_store().unwrap().metrics().commits - commits,
         1

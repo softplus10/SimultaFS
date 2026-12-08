@@ -202,7 +202,7 @@ fn inode_aad_binds_filesystem_location_and_wrapped_key() {
 }
 
 #[test]
-fn v12_matches_independently_encoded_fixtures_and_rejects_old_versions() {
+fn v13_matches_independently_encoded_fixtures_and_rejects_old_versions() {
     fn hex(s: &str) -> Vec<u8> {
         s.split_whitespace()
             .map(|v| u8::from_str_radix(v, 16).unwrap())
@@ -210,11 +210,11 @@ fn v12_matches_independently_encoded_fixtures_and_rejects_old_versions() {
     }
     assert_eq!(
         body().encode().unwrap(),
-        hex(include_str!("fixtures/inode-inline-v12.hex"))
+        hex(include_str!("fixtures/inode-inline-v13.hex"))
     );
     assert_eq!(
         object().encode().unwrap(),
-        hex(include_str!("fixtures/inode-object-v12.hex"))
+        hex(include_str!("fixtures/inode-object-v13.hex"))
     );
     let b = InodeBody {
         content: InodeContent::Chunks(chunks()),
@@ -222,7 +222,7 @@ fn v12_matches_independently_encoded_fixtures_and_rejects_old_versions() {
     };
     assert_eq!(
         b.encode().unwrap(),
-        hex(include_str!("fixtures/inode-chunks-v12.hex"))
+        hex(include_str!("fixtures/inode-chunks-v13.hex"))
     );
     assert_eq!(
         InodeBody::decode(&hex(include_str!("fixtures/inode-chunks-v7.hex"))),
@@ -243,6 +243,14 @@ fn v12_matches_independently_encoded_fixtures_and_rejects_old_versions() {
     assert_eq!(
         InodeObject::decode(&hex(include_str!("fixtures/inode-object-v11.hex"))),
         Err(FormatError::UnsupportedVersion(11))
+    );
+    assert_eq!(
+        InodeBody::decode(&hex(include_str!("fixtures/inode-inline-v12.hex"))),
+        Err(FormatError::UnsupportedVersion(12))
+    );
+    assert_eq!(
+        InodeObject::decode(&hex(include_str!("fixtures/inode-object-v12.hex"))),
+        Err(FormatError::UnsupportedVersion(12))
     );
     for old in [
         include_str!("fixtures/inode-inline-v9.hex"),

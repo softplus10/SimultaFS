@@ -212,7 +212,14 @@ async fn file_publication_joins_create_and_keeps_later_link_metadata() {
 async fn blocked_file_revision_upload_does_not_hold_other_commits() {
     let server = Server::new();
     let v = formatted(&server).await;
-    let loaded = v.create(v.root, "slow", FILE).await.unwrap();
+    let mut loaded = v.create(v.root, "slow", FILE).await.unwrap();
+    loaded
+        .object_extensions
+        .push(crate::format::header::Extension {
+            kind: 0x8ffe,
+            required: false,
+            value: vec![42; 3072],
+        });
     let id = loaded.body.id;
     let mut file = v.file(loaded, &server.cache).unwrap();
     file.write(0, b"slow data").await.unwrap();
@@ -369,6 +376,13 @@ async fn coordinated_writeback_batches_use_existing_etags_and_keep_failure_latch
     b.write(0, b"second").await.unwrap();
     let q = v.enable_commit_queue().unwrap();
     let worker = tokio::spawn(q.clone().run());
+    a.base
+        .object_extensions
+        .push(crate::format::header::Extension {
+            kind: 0x8ffe,
+            required: false,
+            value: vec![42; 3072],
+        });
     let key = v.inode_name(&aid).unwrap();
     *server.state.deny_put_once.lock().unwrap() = Some((key, 1));
     let results = FileSession::commit_small_batch(&mut [&mut a, &mut b], &[false, false]).await;
