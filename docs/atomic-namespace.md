@@ -69,7 +69,7 @@ salt and purpose `SimultaFS/v1/namespace`. AAD binds the namespace schema,
 filesystem ID, physical object name, algorithm and nonce. Canonical Postcard frames
 are `SMTFSNSE`/`SMTFSNPE` for encrypted envelopes and `SMTFSNSR`/`SMTFSNSP`
 for plaintext payloads, all version 5. Root payload contains a u64 generation,
-optional page reference, recent commit UUIDs and encrypted GC state (retained history, deletion manifest, control revision, reader registrations and minimum accepted generation). A reference has a UUID and u32
+optional page reference, recent commit UUIDs and encrypted GC state (active/sealed history, scan checkpoint, deletion manifest, collector ownership, control revision, reader registrations and minimum accepted generation). A reference has a UUID and u32
 encoded plaintext length. Leaves contain the canonical ciphertext for nonempty revisions up to 2 KiB;
 UUID and length remain their logical identity, even without an external object.
 Larger values and zero-length generic records use external revisions. Cache misses

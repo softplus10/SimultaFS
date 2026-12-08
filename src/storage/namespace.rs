@@ -122,6 +122,7 @@ struct Inner {
     read_refresh: tokio::sync::Mutex<()>,
     lease: Arc<Mutex<online_gc::LeaseState>>,
     lease_refresh: tokio::sync::Mutex<()>,
+    gc_run: Arc<tokio::sync::Mutex<()>>,
 }
 #[derive(Clone)]
 pub struct NamespaceStore {
@@ -153,6 +154,7 @@ struct Staging {
     deaths: BTreeMap<[u8; 16], (u64, [u8; 16])>,
     unlinked: BTreeMap<[u8; 16], String>,
     retired_snapshots: Vec<Reference>,
+    releases: Vec<Reference>,
 }
 pub(crate) struct Savepoint(Staging);
 #[derive(Debug)]
@@ -235,6 +237,7 @@ impl NamespaceStore {
                 read_refresh: tokio::sync::Mutex::default(),
                 lease: Arc::default(),
                 lease_refresh: tokio::sync::Mutex::default(),
+                gc_run: Arc::new(tokio::sync::Mutex::default()),
             }),
         }
     }
@@ -950,6 +953,24 @@ impl NamespaceStore {
                 if attempt > 1 {
                     transaction.backoff(preparation_started.elapsed()).await;
                     snapshot = self.snapshot("maintenance").await?;
+                    if snapshot.root.recent.contains(&transaction.id) {
+                        self.inner.metrics.commits.fetch_add(1, Ordering::Relaxed);
+                        self.finish_deletes(&data_deletes).await?;
+                        return Ok(true);
+                    }
+                    self.validate_client(&snapshot.root)?;
+                    if transaction.snapshot.root.generation < snapshot.root.gc.floor {
+                        return Ok(false);
+                    }
+                    if !self.inner.base.root_cas_conflicts_are_definitive()
+                        && snapshot
+                            .root
+                            .generation
+                            .saturating_sub(attempted_generation)
+                            > snapshot.root.recent.len() as u64
+                    {
+                        return Err("namespace commit outcome exceeds retained history; do not replay automatically".into());
+                    }
                     if !self
                         .validate_reads(&snapshot, transaction, &reads, full_scan)
                         .await?
@@ -1006,6 +1027,7 @@ impl NamespaceStore {
             // An earlier attempt has now been ruled out by the retained receipt
             // check. Only this CAS can introduce a new ambiguous outcome.
             attempted_generation = snapshot.root.generation;
+            self.check_lease()?;
             let checked_at = std::time::Instant::now();
             match self
                 .inner
@@ -1014,7 +1036,6 @@ impl NamespaceStore {
                 .await
             {
                 Ok(PutResult::Applied(etag)) => {
-                    self.check_lease()?;
                     self.remember_root(
                         Snapshot {
                             root,
@@ -1091,11 +1112,18 @@ impl NamespaceStore {
         if expected.is_some_and(|etag| etag != snapshot.etag) {
             return Err("namespace changed before offline sweep".into());
         }
-        if snapshot.root.gc.history.is_some() || snapshot.root.gc.pending.is_some() {
+        if snapshot.root.gc.history.is_some()
+            || snapshot.root.gc.pending.is_some()
+            || !snapshot.root.gc.archives.is_empty()
+            || snapshot.root.gc.scanning.is_some()
+        {
             self.discard_history_offline().await?;
             snapshot = self.snapshot("maintenance").await?;
         }
         let mut marked = BTreeSet::from([self.root_key()]);
+        for (reference, _) in self.gc_history(&snapshot.root, usize::MAX).await? {
+            marked.insert(self.gc_key("history", &reference));
+        }
         let mut trees: Vec<_> = snapshot.root.tree.clone().into_iter().collect();
         trees.extend_from_slice(roots);
         let mut visited = BTreeMap::new();
@@ -1621,6 +1649,15 @@ impl ObjectStore for NamespaceStore {
     }
 }
 impl ObjectStore for Transaction {
+    fn retire_pack_refs(&self, job: Reference) -> Result<()> {
+        let mut stage = self.stage.lock().unwrap();
+        if stage.closed || stage.releases.len() >= crate::format::gc::MAX_ITEMS {
+            return Err("GC release job limit/closed transaction".into());
+        }
+        stage.releases.push(job);
+        Ok(())
+    }
+
     fn index_reader(&self, roots: &[String]) -> Option<Arc<dyn ObjectStore>> {
         let stage = self.stage.lock().unwrap();
         if roots.iter().any(|key| {
@@ -1651,7 +1688,10 @@ impl ObjectStore for Transaction {
     }
     fn retire_pack(&self, pack: [u8; 16], birth: u64, retirement: [u8; 16]) -> Result<()> {
         let mut stage = self.stage.lock().unwrap();
-        if stage.closed || stage.deaths.len() >= crate::format::gc::MAX_ITEMS {
+        if stage.closed
+            || (stage.deaths.len() >= crate::format::gc::MAX_ITEMS
+                && !stage.deaths.contains_key(&pack))
+        {
             return Err("GC pack death limit/closed transaction".into());
         }
         stage.deaths.insert(pack, (birth, retirement));
@@ -1659,7 +1699,10 @@ impl ObjectStore for Transaction {
     }
     fn retire_inode(&self, inode: [u8; 16], revision: String) -> Result<()> {
         let mut stage = self.stage.lock().unwrap();
-        if stage.closed || stage.unlinked.len() >= crate::format::gc::MAX_ITEMS {
+        if stage.closed
+            || (stage.unlinked.len() >= crate::format::gc::MAX_ITEMS
+                && !stage.unlinked.contains_key(&inode))
+        {
             return Err("GC inode retirement limit/closed transaction".into());
         }
         stage.unlinked.insert(inode, revision);

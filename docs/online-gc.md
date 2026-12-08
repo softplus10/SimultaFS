@@ -11,15 +11,34 @@ simultafs gc --prefix test/ --password-file /private/password --online --delete
 simultafs gc --prefix test/ --password-file /private/password --online --delete --retention-seconds 172800
 ```
 
+Mounts run an elected background collector every five minutes.
+`mount --gc-interval-seconds 0` disables it; `--gc-retention-seconds N`
+changes that mount's retention policy. `--gc-max-objects` adjusts the work budget. All mounts of a volume should use the same
+retention setting. The worker operates on committed state, independently of the
+foreground commit queue and the local encrypted WAL overlay. Dropping its task
+can interrupt preparation/deletion; the persisted checkpoint or manifest is resumed
+by the next worker. A worker registration shares the root CAS and reader lease, so
+only one client owns a collection at a time. A shared last-collection timestamp
+avoids duplicate periodic scans by other mounts; pending work bypasses that delay. Completion/error releases the worker
+ownership even when ordinary open files keep that client's reader lease alive.
+An aborted task stops renewing worker ownership, allowing takeover after expiry.
+
 Online mode defaults to retaining retired roots for 24 hours. Readers, open files
 and snapshots can retain objects longer. `--max-objects` bounds history records,
 mark sets and the deletion plan. Limit or validation failures stop planning;
-no physical deletion starts without a durable fenced plan. Root-CAS contention
-can exhaust a planning attempt; rerun GC while mounts continue to operate.
+no physical deletion starts without a durable fenced plan. Root-CAS contention can exhaust a short publication attempt; automatic collection
+retries on its next interval. Content writes during marking no longer invalidate
+the scan or force its history uploads to repeat.
 Report mode does not delete or seal data; like every reader, it maintains its
-reader registration. Sharing and inode-prune edits retain the existing
-transaction read/write/ciphertext limits; a large clone, truncate or private-index
-prune can fail atomically at those limits. The object budget is independently
+reader registration. Sharing additions retain the existing transaction read/write/ciphertext limits;
+a very large clone can still fail atomically at those limits. Large releases and
+private-index retirement use immutable encrypted `namespace/releases/<uuid>` pages.
+The file edit and job reference publish in the same CAS. Cursor advancement, up
+to 128 pack releases and up to 128 private-key retirements commit atomically per
+page. The worker verifies the latest inode revision before dropping a reference;
+a reintroduced pack is retained. Jobs survive restart and do not make a large
+truncate/unlink fill one transaction or block unrelated collection. Each planning
+pass processes at most 64 release pages before persisting its progress. The object budget is independently
 configurable and is not a fixed physical-object-count ceiling.
 
 ## One publication protocol
@@ -29,7 +48,14 @@ record containing the previous tree, its generation, retirement time, pack death
 and newly unlinked inode revisions. Its pointer is published in the same root CAS
 as inode/directory/index changes. Losing preparations are not history. There is
 one extra immutable history PUT per content commit; periodic reader registration
-CAS updates do not create content generations or history records.
+CAS updates do not create content generations or history records. Root GC state
+selects the active append chain, sealed history segments, an optional scan checkpoint
+and an optional deletion manifest. A collector rotates the active chain into a
+sealed segment with one control CAS. Writers immediately append to the new chain.
+The checkpoint stores the captured tree and sealed heads. Completion swaps only
+the sealed heads and preserves every newer active-chain commit. Idle segments are
+compacted after eight accumulate; expiration is always a generation prefix, so
+allowed clock skew cannot expire a later pack lifetime ahead of an older death.
 
 Extents carry the pack's original inode owner and a conservative birth-generation
 lower bound. Clipping, index promotion, reflink and restore preserve this summary.
@@ -37,6 +63,13 @@ An ordinary unshared live pack has no sharing-table entry. A first clone creates
 an encrypted logical `shared-packs/<pack uuid>` record in the metadata B+Tree.
 Its sorted set contains inode IDs, deduplicated across all slices of the same
 pack. Removing a slice does not remove an inode which retains another slice.
+Pack maps and release jobs for normal queued writes are prepared outside the
+commit lane. Indexed pack accounting streams extent leaves without hydrating the
+version index or reserving 512 bytes for every record. A new owned UUID with no
+sharing row does not consume a negative read-set slot: it cannot be cloned before
+its inode publication, prior last releases have tombstones, and the inode ETag
+still fences concurrent owner publications. Existing rows and all clone additions
+retain ordinary key-level OCC.
 Singleton entries remain after sharing: the last clone can outlive the owner.
 
 The last inode reference writes an empty sharing record and a pack-death entry
@@ -66,7 +99,9 @@ GC retains all roots at or above every active client's low watermark, including
 the snapshot catalogs visible in those retained roots. Deleting a snapshot name
 therefore does not invalidate an already opened snapshot view.
 
-Clients renew every 30 seconds. A registration lasts 180 seconds, local operations
+Clients renew every 30 seconds. An explicitly released idle registration stays
+released; a heartbeat never creates a new identity. Idle watermarks use the fresh
+root, and administrative errors as well as successes release unused registrations. A registration lasts 180 seconds, local operations
 stop after 120 seconds without successful renewal, and GC adds a further 30-second
 margin before removing a registration. Hosts must have clocks synchronized within
 30 seconds and must not step wall clocks forward across the lease window. A
@@ -87,14 +122,21 @@ Long-lived open files and stale pinned views deliberately retain more history.
    immutable metadata pages are visited once per mark set. Compare expired-root
    metadata against retained metadata; there is no physical LIST or per-inode
    pack scan. Catalog revisions and snapshot IDs are memoized; generation interval
-   queries use an ordered set. Test pack deaths against snapshot intervals and the sharing table.
+   queries use an ordered set. Retired traversal skips authenticated subtrees already
+   marked live. Test pack deaths against snapshot intervals and the sharing table.
 2. Eligible unlinked inodes are pruned by conditional inode-revision checks. Their
    private index pages and pack-reference releases commit atomically. A relink
    or inode write invalidates that prune. Open file guards defer eligibility.
-3. Upload a compacted history chain and encrypted deletion-manifest pages. A root
-   CAS atomically swaps the history pointer, installs the manifest, drops expired
-   registrations and advances the minimum accepted generation. An intervening
-   writer or snapshot change invalidates this plan before deletion.
+3. Seal only zero-reference packs whose retirement IDs still match the captured
+   deaths. Revival or a later lifetime invalidates that pack candidate through OCC.
+   Upload compacted sealed history and encrypted deletion-manifest pages. A short
+   root CAS preserves the latest live tree, active append chain and current clients,
+   swaps the sealed heads, installs the manifest and advances the generation floor.
+   New content commits do not require a rescan. A newly admitted older reader or
+   changed collector checkpoint still prevents installation. The captured live,
+   retained and snapshot trees protect all old sources usable by future writers;
+   new uploads have fresh UUIDs. Every rebase, including after backoff, validates
+   client membership and the floor before reusing those sources.
 4. Delete only the UUID objects named by that installed plan, with at most four
    requests in flight. Ordinary writers preserve the pending-manifest pointer.
    A failed or killed collector leaves the manifest for the next `--delete` run.
@@ -110,10 +152,12 @@ sweep. Online GC normally removes its empty sealed table entries after deletion.
 
 `gc --offline --delete` retains its exclusive-maintenance contract: stop all
 clients, readers, mappings and upload workers. It releases online history and
-reader registrations before the existing reachability/orphan sweep, so those
-clients must remount afterward. It re-seeds conservative deaths for packs held
-only by snapshots, so deleting those snapshots can subsequently reclaim their
-packs online. Online GC adds no Drive-flush durability guarantee
+reader registrations after a successful non-destructive inventory preflight,
+so old clients must remount afterward. It repairs sharing sets from the live inode
+census and seeds conservative deaths for snapshot-only packs before destructive
+phases. History normalization preserves those current death IDs without retaining
+old metadata trees, including if a later phase fails. Deleting those snapshots can
+subsequently reclaim their packs online. Online GC adds no Drive-flush durability guarantee
 to a gateway which acknowledges its local durable cache before remote upload.
 
 ### Gateways with delayed writeback
@@ -122,7 +166,10 @@ Reader heartbeats update `namespace/root` every 30 seconds. An idle-only
 60-second writeback timer can therefore keep the mutable root dirty indefinitely,
 even after user writes stop. A gateway used for remote backup must flush this
 object by a maximum dirty age while it is still being updated. This PR does not
-change or deploy the rclone gateway; its validation uses a real MinIO endpoint.
+deploy or reconfigure the running gateway. A pinned candidate build and patches
+are included in [gateway maximum dirty age](rclone-online-gc.md). The candidate
+preserves first-dirty time across cached replacements and metadata recovery, caps
+queued deadlines and flushes an overdue destination before replacing it again.
 All clients must still share one strongly conditional, crash-durable endpoint.
 
 ## Validation

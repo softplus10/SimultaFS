@@ -15,11 +15,21 @@ pub struct Client {
     pub generation: u64,
     pub expires: u64,
 }
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Worker {
+    pub id: [u8; 16],
+    pub expires: u64,
+}
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct State {
     /// Orders control-register updates which do not create content generations.
     pub control: u64,
     pub history: Option<Reference>,
+    #[serde(deserialize_with = "codec::bounded::<_, _, 16>")]
+    pub archives: Vec<Reference>,
+    pub scanning: Option<Reference>,
+    pub worker: Option<Worker>,
+    pub last_collection: u64,
     pub pending: Option<Reference>,
     pub floor: u64,
     #[serde(deserialize_with = "codec::bounded::<_, _, MAX_CLIENTS>")]
@@ -55,6 +65,17 @@ pub struct History {
     pub unlinked: Vec<Unlinked>,
     #[serde(deserialize_with = "codec::bounded::<_, _, MAX_ITEMS>")]
     pub retired_snapshots: Vec<Reference>,
+    #[serde(deserialize_with = "codec::bounded::<_, _, MAX_ITEMS>")]
+    pub releases: Vec<Reference>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ReleaseJob {
+    pub inode: [u8; 16],
+    pub next: Option<Reference>,
+    #[serde(deserialize_with = "codec::bounded::<_, _, 128>")]
+    pub packs: Vec<([u8; 16], PackStamp)>,
+    #[serde(deserialize_with = "codec::bounded::<_, _, 128>")]
+    pub keys: Vec<String>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SharedPack {
@@ -90,6 +111,12 @@ impl State {
         for r in [&self.history, &self.pending].into_iter().flatten() {
             r.validate(MAX_RECORD)?;
         }
+        if self.archives.len() > 16 {
+            return Err(FormatError::TooLarge);
+        }
+        for r in self.archives.iter().chain(self.scanning.iter()) {
+            r.validate(MAX_RECORD)?;
+        }
         Ok(())
     }
 }
@@ -108,3 +135,4 @@ macro_rules! record {
 record!(History, b"SMTFSGCH");
 record!(SharedPack, b"SMTFSGCS");
 record!(Deletions, b"SMTFSGCD");
+record!(ReleaseJob, b"SMTFSGCJ");

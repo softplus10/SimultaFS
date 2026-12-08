@@ -139,6 +139,82 @@ impl Volume {
         }
         Ok((pieces, memory))
     }
+    /// Stream only extent leaves for GC/reference accounting. Version pages are
+    /// unnecessary, and one page at a time is charged instead of 512 B/record.
+    pub(super) async fn file_gc_summary(
+        &self,
+        l: &Loaded,
+        names: bool,
+    ) -> Result<(
+        std::collections::BTreeMap<[u8; 16], crate::format::gc::PackStamp>,
+        Vec<String>,
+    )> {
+        let InodeContent::Indexed(root) = &l.body.content else {
+            let mut packs = std::collections::BTreeMap::new();
+            for p in super::pieces(&l.body) {
+                if p.lifetime.owner == [0; 16]
+                    || packs
+                        .insert(p.object, p.lifetime.clone())
+                        .is_some_and(|old| old != p.lifetime)
+                {
+                    return Err(Error::Invalid);
+                }
+            }
+            return Ok((
+                packs,
+                if names {
+                    self.index_page_names(l)?
+                } else {
+                    vec![]
+                },
+            ));
+        };
+        let mut packs = std::collections::BTreeMap::new();
+        let mut keys = vec![];
+        let mut seen = BTreeSet::new();
+        for (tree, extents) in [(&root.extents, true), (&root.versions, false)] {
+            if !extents && !names {
+                continue;
+            }
+            let Some(tree) = tree else { continue };
+            let mut todo = vec![(tree.child.clone(), tree.height)];
+            while let Some((child, height)) = todo.pop() {
+                if !seen.insert(child.id) {
+                    return Err(Error::Invalid);
+                }
+                let _memory = self
+                    .resources
+                    .work_memory(u64::from(child.len) * 8 + 1024)?;
+                let mut cache = BTreeMap::new();
+                if let Some(page) = l.index.as_ref().and_then(|i| i.pages.get(&child.id)) {
+                    cache.insert(child.id, page.clone());
+                }
+                let page = self.index_page(l, &child, height, &mut cache).await?;
+                if names {
+                    keys.push(self.file_page_name(l, &child)?);
+                }
+                match page {
+                    Page::Branch(children) => {
+                        todo.extend(children.into_iter().map(|c| (c, height - 1)))
+                    }
+                    Page::Leaf(records) if extents => {
+                        for r in records {
+                            let p = r.piece()?;
+                            if p.lifetime.owner == [0; 16]
+                                || packs
+                                    .insert(p.object, p.lifetime.clone())
+                                    .is_some_and(|old| old != p.lifetime)
+                            {
+                                return Err(Error::Invalid);
+                            }
+                        }
+                    }
+                    Page::Leaf(_) => {}
+                }
+            }
+        }
+        Ok((packs, keys))
+    }
     pub(super) async fn hydrate_file(&self, l: &mut Loaded) -> Result<()> {
         let InodeContent::Indexed(root) = &l.body.content else {
             return Ok(());
@@ -412,9 +488,55 @@ impl Volume {
             .publish_file_expected_inner(l, body, expected)
             .await?;
         let writes = recorder.finish().await?;
-        Ok(super::commit_queue::Mutation::Publish(Box::new(
-            super::commit_queue::PreparedPublish { loaded, writes },
-        )))
+        Ok(super::commit_queue::Mutation::Publish(Box::new({
+            let before = if expected.is_some() {
+                self.file_gc_summary(l, false).await?.0
+            } else {
+                BTreeMap::new()
+            };
+            let after = self.file_gc_summary(&loaded, false).await?.0;
+            let removed: Vec<_> = before
+                .iter()
+                .filter(|(id, _)| !after.contains_key(*id))
+                .map(|(id, s)| (*id, s.clone()))
+                .collect();
+            let retired = if let Some(old) = &l.index {
+                let keep = loaded.index.as_ref().map(|i| &i.pages);
+                old.pages
+                    .iter()
+                    .filter(|(id, _)| !keep.is_some_and(|p| p.contains_key(*id)))
+                    .map(|(id, p)| {
+                        let (first, end, count) = p.bounds();
+                        self.file_page_name(
+                            l,
+                            &Child {
+                                first,
+                                end,
+                                count,
+                                id: *id,
+                                len: p.encoded_len()? as u32,
+                            },
+                        )
+                    })
+                    .collect::<Result<Vec<_>>>()?
+            } else {
+                vec![]
+            };
+            let keys = if retired.len() > 128 { retired } else { vec![] };
+            let release = if removed.len() > 128 || !keys.is_empty() {
+                self.create_release_job(loaded.body.id, removed, keys)
+                    .await?
+            } else {
+                None
+            };
+            super::commit_queue::PreparedPublish {
+                loaded,
+                writes,
+                before,
+                after,
+                release,
+            }
+        })))
     }
 
     /// New clone inodes use create-only publication after their private pages upload.
@@ -592,7 +714,15 @@ impl Volume {
                 .memory(wire.encoded_len()? as u64 * 8 + 4096)?,
         );
         let etag = self.publish(l, &wire, expected).await?;
-        self.delete_objects(retired).await;
+        if retired.len() > 128 {
+            if self.store.is_transaction_view()
+                && let Some(job) = self.create_release_job(body.id, vec![], retired).await?
+            {
+                self.store.retire_pack_refs(job)?;
+            } // preupload's caller registers the combined job outside the lane
+        } else {
+            self.delete_objects(retired).await;
+        }
         Ok(Loaded {
             _memory: wire_memory,
             body,

@@ -28,7 +28,8 @@ UUID packs with independent encrypted records. `--chunk-size` sets the record/re
 unit (default 8 MiB); `--pack-size` sets the S3 PUT plaintext target (default 32 MiB).
 See [data packs](docs/data-packs.md) for packing limits and barrier/memory flush policy.
 Committed retired versions and dead packs support [online GC](docs/online-gc.md)
-with retained roots, snapshot protection and reader fencing. Unpublished orphans
+with retained roots, snapshot protection and reader fencing. Mounts collect in
+the background every five minutes; the interval and retention are configurable. Unpublished orphans
 still require exclusive offline GC. New clean opens validate the latest inode.
 Numeric uid/gid/mode/timestamps are persisted. Full POSIX semantics remain future work. Offline namespace checking
 and repair use [fsck](docs/fsck.md); offline inspection and collection use

@@ -48,6 +48,9 @@ pub(super) enum Kind {
     },
     Publish {
         id: Id,
+        before: BTreeMap<Id, crate::format::gc::PackStamp>,
+        after: BTreeMap<Id, crate::format::gc::PackStamp>,
+        release: Option<crate::format::namespace::Reference>,
     },
 }
 #[derive(Clone, Serialize, Deserialize)]
@@ -310,6 +313,9 @@ impl LocalNamespace {
                 affected.push(p.loaded.body.id);
                 Kind::Publish {
                     id: p.loaded.body.id,
+                    before: p.before.clone(),
+                    after: p.after.clone(),
+                    release: p.release.clone(),
                 }
             }
             _ => return Err(Error::Invalid),
@@ -506,20 +512,19 @@ impl LocalNamespace {
                     .await?;
                 Reply::Loaded(Box::new(volume.load(*id).await?))
             }
-            Publish { id } => {
-                let before = match volume.load(*id).await {
-                    Ok(mut l) => {
-                        volume.hydrate_file(&mut l).await?;
-                        Some(l)
-                    }
-                    Err(Error::Missing) => None,
-                    Err(e) => return Err(e),
-                };
+            Publish {
+                id,
+                before,
+                after: packs,
+                release,
+            } => {
                 if !tx.stage_journaled(&record.writes).await? {
                     return Err(Error::Conflict);
                 }
                 let after = volume.load(*id).await?;
-                volume.reconcile_pack_refs(before.as_ref(), &after).await?;
+                volume
+                    .reconcile_pack_maps(*id, before, packs, release.as_ref())
+                    .await?;
                 if after.body.nlink == 0 {
                     volume.store.retire_inode(*id, after.etag.clone())?;
                 }

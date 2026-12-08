@@ -137,7 +137,9 @@ pub use online_gc::{OnlineGcOptions, OnlineGcReport};
 pub mod resources;
 pub use fsck::{FsckOptions, FsckReport};
 pub use gc::{GcOptions, GcReport};
+mod background_gc;
 pub mod commit_queue;
+pub use background_gc::{BackgroundGc, BackgroundGcOptions};
 mod cow;
 
 mod metadata;
@@ -287,14 +289,19 @@ impl Volume {
             .with_empty_caches();
         let transaction = namespace.begin().await?;
         transaction.require_unchanged_root();
-        let result = operation(Arc::new(self.view(transaction.clone()))).await?;
-        if namespace.commit(&transaction).await? {
-            drop(transaction);
-            namespace.release_idle_reader_fence().await?;
-            Ok(result)
-        } else {
-            Err(Error::Conflict)
+        let outcome = match operation(Arc::new(self.view(transaction.clone()))).await {
+            Ok(result) => match namespace.commit(&transaction).await {
+                Ok(true) => Ok(result),
+                Ok(false) => Err(Error::Conflict),
+                Err(e) => Err(e.into()),
+            },
+            Err(e) => Err(e),
+        };
+        drop(transaction);
+        if let Err(e) = namespace.release_idle_reader_fence().await {
+            log::debug!("administrative reader cleanup deferred: {e}");
         }
+        outcome
     }
     #[cfg(test)]
     fn cold_view(&self) -> Self {

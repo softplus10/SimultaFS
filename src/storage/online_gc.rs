@@ -12,6 +12,16 @@ pub(super) struct LeaseState {
     heartbeat: bool,
     active: BTreeMap<u64, usize>,
     pending_floor: Option<u64>,
+    gc_active: bool,
+}
+pub(crate) struct GcActivity {
+    state: Arc<Mutex<LeaseState>>,
+    _run: tokio::sync::OwnedMutexGuard<()>,
+}
+impl Drop for GcActivity {
+    fn drop(&mut self) {
+        self.state.lock().unwrap().gc_active = false;
+    }
 }
 struct Renewal(Arc<Mutex<LeaseState>>);
 impl Drop for Renewal {
@@ -30,7 +40,11 @@ pub struct ReaderPin {
 }
 impl ReaderPin {
     pub fn check(&self) -> Result<()> {
-        check(&mut self.state.lock().unwrap())
+        let mut state = self.state.lock().unwrap();
+        if self.generation < state.floor {
+            return Err(stale());
+        }
+        check(&mut state)
     }
 }
 impl Drop for ReaderPin {
@@ -73,6 +87,40 @@ pub(crate) fn now() -> Result<u64> {
 }
 
 impl NamespaceStore {
+    pub(crate) async fn gc_activity(&self) -> Result<GcActivity> {
+        let run = self.inner.gc_run.clone().lock_owned().await;
+        self.check_lease()?;
+        self.inner.lease.lock().unwrap().gc_active = true;
+        Ok(GcActivity {
+            state: self.inner.lease.clone(),
+            _run: run,
+        })
+    }
+    pub(crate) async fn release_gc_worker(&self) -> Result<()> {
+        let id = self.inner.lease.lock().unwrap().id;
+        for _ in 0..ATTEMPTS {
+            let (mut root, etag) = self.gc_root().await?;
+            if root.gc.worker.as_ref().map(|w| w.id) != id || id.is_none() {
+                return Ok(());
+            }
+            let old = root.clone();
+            root.gc.worker = None;
+            if self
+                .replace_register(
+                    &Snapshot {
+                        root: old,
+                        etag,
+                        pin: None,
+                    },
+                    &root,
+                )
+                .await?
+            {
+                return Ok(());
+            }
+        }
+        Err("GC worker release CAS budget exhausted".into())
+    }
     #[cfg(test)]
     pub(crate) fn expire_reader_for_test(&self) {
         self.inner.lease.lock().unwrap().deadline = Some(Instant::now() - Duration::from_secs(1));
@@ -159,8 +207,7 @@ impl NamespaceStore {
                     tokio::time::sleep(Duration::from_secs(30)).await;
                     let Some(inner) = weak.upgrade() else { break };
                     let owner = NamespaceStore { inner };
-                    let _refresh = owner.inner.lease_refresh.lock().await;
-                    if let Err(e) = owner.renew_locked(true).await {
+                    if let Err(e) = owner.renew_existing_reader().await {
                         log::warn!("online GC reader fence renewal failed: {e}");
                         // Retry transient errors while the original local lease
                         // remains valid. Expired clients can never renew in place.
@@ -173,10 +220,18 @@ impl NamespaceStore {
         }
         Ok(snapshot)
     }
+    pub(crate) async fn renew_existing_reader(&self) -> Result<bool> {
+        let _refresh = self.inner.lease_refresh.lock().await;
+        if self.inner.lease.lock().unwrap().deadline.is_none() {
+            return Ok(false);
+        }
+        self.renew_locked(true).await?;
+        Ok(true)
+    }
     async fn renew_locked(&self, force: bool) -> Result<()> {
         let started = Instant::now();
         let known = self.generation_lower_bound();
-        let (id, registered, floor) = {
+        let (id, registered, mut floor, worker_active) = {
             let mut state = self.inner.lease.lock().unwrap();
             check(&mut state)?;
             if !force && state.deadline.is_some() {
@@ -198,11 +253,18 @@ impl NamespaceStore {
                 .unwrap_or(known)
                 .max(state.floor);
             state.pending_floor = Some(floor);
-            (id, state.deadline.is_some(), floor)
+            (id, state.deadline.is_some(), floor, state.gc_active)
         };
         let _renewal = Renewal(self.inner.lease.clone());
         for _ in 0..ATTEMPTS {
             let mut snapshot = self.snapshot("reader_fence").await?;
+            {
+                let mut state = self.inner.lease.lock().unwrap();
+                if state.active.is_empty() {
+                    floor = snapshot.root.generation.max(state.floor);
+                    state.pending_floor = Some(floor);
+                }
+            }
             if registered {
                 self.validate_client(&snapshot.root)?;
             }
@@ -231,6 +293,12 @@ impl NamespaceStore {
                     generation: floor,
                     expires,
                 });
+            }
+            if let Some(worker) = &mut snapshot.root.gc.worker
+                && worker.id == id
+                && worker_active
+            {
+                worker.expires = expires;
             }
             if self.replace_register(&snapshot, &snapshot.root).await? {
                 let mut state = self.inner.lease.lock().unwrap();
@@ -275,6 +343,9 @@ impl NamespaceStore {
             let (mut root, etag) = self.gc_root().await?;
             let old = root.clone();
             root.gc.clients.retain(|c| c.id != id);
+            if root.gc.worker.as_ref().is_some_and(|w| w.id == id) {
+                root.gc.worker = None;
+            }
             if old.gc.clients.len() == root.gc.clients.len()
                 || self
                     .replace_register(
@@ -371,7 +442,7 @@ impl NamespaceStore {
             &wire::aad(&self.inner.fs, name, &envelope.region)?,
         )?)
     }
-    async fn put_gc(&self, kind: &str, plain: Vec<u8>) -> Result<Reference> {
+    pub(crate) async fn put_gc(&self, kind: &str, plain: Vec<u8>) -> Result<Reference> {
         let reference = Reference {
             id: crypto::random_uuid()?,
             len: plain.len() as u32,
@@ -383,7 +454,7 @@ impl NamespaceStore {
             PutResult::Conflict => Err("immutable GC record collision".into()),
         }
     }
-    async fn get_gc(
+    pub(crate) async fn get_gc(
         &self,
         kind: &str,
         reference: &Reference,
@@ -407,7 +478,7 @@ impl NamespaceStore {
         root: &Root,
         transaction: &Transaction,
     ) -> Result<Reference> {
-        let (deaths, unlinked, retired_snapshots) = {
+        let (deaths, unlinked, retired_snapshots, releases) = {
             let stage = transaction.stage.lock().unwrap();
             (
                 stage
@@ -428,6 +499,7 @@ impl NamespaceStore {
                     })
                     .collect(),
                 stage.retired_snapshots.clone(),
+                stage.releases.clone(),
             )
         };
         self.put_gc(
@@ -440,6 +512,7 @@ impl NamespaceStore {
                 deaths,
                 unlinked,
                 retired_snapshots,
+                releases,
             }
             .encode()?,
         )
@@ -449,6 +522,108 @@ impl NamespaceStore {
         let snapshot = self.snapshot("online_gc").await?;
         Ok((snapshot.root, snapshot.etag))
     }
+    /// Rotate the active append chain by one short control CAS. Writers append
+    /// to the new chain while the persistent captured tree/archives are scanned.
+    /// Another collector can resume this exact checkpoint after process failure.
+    pub(crate) async fn gc_begin(&self) -> Result<Root> {
+        self.renew_reader_fence().await?;
+        let id = self
+            .inner
+            .lease
+            .lock()
+            .unwrap()
+            .id
+            .ok_or("GC worker not registered")?;
+        for _ in 0..ATTEMPTS {
+            let (mut root, etag) = self.gc_root().await?;
+            if root.gc.worker.as_ref().is_some_and(|w| {
+                w.id != id && w.expires.saturating_add(gc::CLOCK_MARGIN) >= now().unwrap_or(0)
+            }) {
+                return Err(std::io::Error::from(std::io::ErrorKind::WouldBlock).into());
+            }
+            let old = root.clone();
+            root.gc.worker = Some(gc::Worker {
+                id,
+                expires: now()?.saturating_add(gc::LEASE_SECONDS),
+            });
+            if let Some(reference) = &root.gc.scanning {
+                let mut captured = Root::decode(&self.get_gc("scans", reference).await?)?;
+                captured.gc.scanning = Some(reference.clone());
+                captured.gc.worker = root.gc.worker.clone();
+                if self
+                    .replace_register(
+                        &Snapshot {
+                            root: old,
+                            etag,
+                            pin: None,
+                        },
+                        &root,
+                    )
+                    .await?
+                {
+                    return Ok(captured);
+                }
+                continue;
+            }
+            if root.gc.pending.is_some() {
+                return Err("finish pending GC manifest before capturing a scan".into());
+            }
+            if let Some(head) = root.gc.history.take() {
+                root.gc.archives.push(head);
+            }
+            let reference = self.put_gc("scans", root.encode()?).await?;
+            root.gc.scanning = Some(reference);
+            if self
+                .replace_register(
+                    &Snapshot {
+                        root: old,
+                        etag,
+                        pin: None,
+                    },
+                    &root,
+                )
+                .await?
+            {
+                return Ok(root);
+            }
+        }
+        Err("GC capture CAS budget exhausted".into())
+    }
+    pub(crate) async fn gc_finish_idle(&self, captured: &Root) -> Result<()> {
+        let Some(reference) = &captured.gc.scanning else {
+            return Ok(());
+        };
+        for _ in 0..ATTEMPTS {
+            let (mut root, etag) = self.gc_root().await?;
+            if root.gc.scanning.as_ref() != Some(reference)
+                || root.gc.worker.as_ref().map(|w| w.id)
+                    != captured.gc.worker.as_ref().map(|w| w.id)
+            {
+                return Ok(());
+            }
+            let old = root.clone();
+            root.gc.scanning = None;
+            root.gc.last_collection = now()?;
+            if self
+                .replace_register(
+                    &Snapshot {
+                        root: old,
+                        etag,
+                        pin: None,
+                    },
+                    &root,
+                )
+                .await?
+            {
+                self.inner
+                    .base
+                    .delete(&self.gc_key("scans", reference))
+                    .await?;
+                return Ok(());
+            }
+        }
+        Err("GC checkpoint close contention".into())
+    }
     pub(crate) async fn gc_history(
         &self,
         root: &Root,
@@ -456,19 +631,28 @@ impl NamespaceStore {
     ) -> Result<Vec<(Reference, History)>> {
         let mut records = Vec::new();
         let mut seen = BTreeSet::new();
-        let mut next = root.gc.history.clone();
-        let mut upper = root.generation;
-        while let Some(reference) = next {
-            if records.len() >= limit || !seen.insert(reference.id) {
-                return Err("GC history limit/cycle".into());
+        for head in root.gc.history.iter().chain(&root.gc.archives) {
+            let mut next = Some(head.clone());
+            let mut upper = root.generation;
+            while let Some(reference) = next {
+                if records.len() >= limit || !seen.insert(reference.id) {
+                    return Err("GC history limit/cycle".into());
+                }
+                let record = History::decode(&self.get_gc("history", &reference).await?)?;
+                if record.generation >= upper {
+                    return Err("GC history generation order".into());
+                }
+                upper = record.generation;
+                next = record.previous.clone();
+                records.push((reference, record));
             }
-            let record = History::decode(&self.get_gc("history", &reference).await?)?;
-            if record.generation >= upper {
-                return Err("GC history generation order".into());
-            }
-            upper = record.generation;
-            next = record.previous.clone();
-            records.push((reference, record));
+        }
+        records.sort_by_key(|(_, h)| std::cmp::Reverse(h.generation));
+        if records
+            .windows(2)
+            .any(|r| r[0].1.generation == r[1].1.generation)
+        {
+            return Err("GC duplicate generation".into());
         }
         Ok(records)
     }
@@ -478,12 +662,20 @@ impl NamespaceStore {
         marked: &mut BTreeSet<String>,
         visited: &mut BTreeMap<[u8; 16], u32>,
         limit: usize,
+        protected: Option<&BTreeMap<[u8; 16], u32>>,
     ) -> Result<()> {
         let mut local = BTreeSet::new();
         let mut todo = vec![(tree.clone(), vec![])];
         while let Some((r, path)) = todo.pop() {
             if !local.insert(r.id) {
                 return Err("GC repeated metadata page".into());
+            }
+            if let Some(len) = protected.and_then(|p| p.get(&r.id)) {
+                if *len != r.len {
+                    return Err("GC protected page length mismatch".into());
+                }
+                self.page(&r, &path).await?;
+                continue;
             }
             if let Some(len) = visited.get(&r.id) {
                 if *len != r.len {
@@ -524,6 +716,14 @@ impl NamespaceStore {
         keys: &BTreeSet<String>,
         floor: u64,
     ) -> Result<bool> {
+        self.check_lease()?;
+        if root.gc.scanning.is_none() {
+            return Err("GC plan requires a durable scan checkpoint".into());
+        }
+        let (latest, _) = self.gc_root().await?;
+        if latest.gc.scanning != root.gc.scanning || latest.gc.archives != root.gc.archives {
+            return Ok(false);
+        }
         let mut previous = None;
         for record in records.iter().rev() {
             let mut record = record.clone();
@@ -552,10 +752,10 @@ impl NamespaceStore {
         for _ in 0..ATTEMPTS {
             let (fresh, etag) = self.gc_root().await?;
             let clock = now()?;
-            if fresh.generation != root.generation
-                || fresh.tree != root.tree
-                || fresh.gc.history != root.gc.history
-                || fresh.gc.pending != root.gc.pending
+            if fresh.gc.worker.as_ref().map(|w| w.id) != root.gc.worker.as_ref().map(|w| w.id)
+                || fresh.gc.scanning != root.gc.scanning
+                || fresh.gc.archives != root.gc.archives
+                || fresh.gc.pending.is_some()
                 || fresh.gc.floor != root.gc.floor
                 || fresh.gc.clients.iter().any(|c| {
                     c.expires.saturating_add(gc::CLOCK_MARGIN) >= clock && c.generation < floor
@@ -564,9 +764,12 @@ impl NamespaceStore {
                 return Ok(false);
             }
             let mut updated = fresh.clone();
-            updated.gc.history = previous.clone();
+            updated.gc.archives = previous.clone().into_iter().collect();
+            updated.gc.scanning = None;
+            updated.gc.last_collection = clock;
             updated.gc.pending = pending.clone();
             updated.gc.floor = floor;
+            self.check_lease()?;
             updated
                 .gc
                 .clients
@@ -662,7 +865,35 @@ impl NamespaceStore {
             .filter_map(|key| key.strip_prefix(&format!("{}packs/", self.inner.prefix)))
             .map(|id| format!("{}shared-packs/{id}", self.inner.prefix))
             .collect();
+        let progress: Vec<_> = keys
+            .iter()
+            .filter_map(|key| {
+                key.strip_prefix(&format!("{}namespace/releases/", self.inner.prefix))
+            })
+            .map(|id| format!("{}gc/releases/{id}", self.inner.prefix))
+            .collect();
         let result: Result<()> = async {
+            for group in progress.chunks(128) {
+                for _ in 0..ATTEMPTS {
+                    let tx = self.begin().await?;
+                    for key in group {
+                        if let Some(object) = tx.get(key, 4096).await? {
+                            let cursor: Option<Reference> = crate::format::codec::unframe(
+                                b"SMTFSGCP",
+                                1,
+                                4096,
+                                &self.open_gc(key, &object.bytes)?,
+                            )?;
+                            if cursor.is_none() {
+                                tx.delete_checked(key, &object.etag).await?;
+                            }
+                        }
+                    }
+                    if self.commit(&tx).await? {
+                        break;
+                    }
+                }
+            }
             for group in packs.chunks(256) {
                 let mut done = false;
                 for _ in 0..ATTEMPTS {
@@ -710,16 +941,58 @@ impl NamespaceStore {
                         .all(|c| !c.is_empty() && c != "." && c != "..")
             });
         }
-        ["namespace/pages/", "namespace/history/", "packs/"]
-            .iter()
-            .any(|prefix| key.strip_prefix(prefix).is_some_and(uuid))
+        [
+            "namespace/pages/",
+            "namespace/history/",
+            "namespace/scans/",
+            "namespace/releases/",
+            "packs/",
+        ]
+        .iter()
+        .any(|prefix| key.strip_prefix(prefix).is_some_and(uuid))
     }
     /// Exclusive offline maintenance intentionally releases all history/pins.
     pub(crate) async fn discard_history_offline(&self) -> Result<()> {
         for _ in 0..ATTEMPTS {
             let (mut root, etag) = self.gc_root().await?;
             let old = root.clone();
+            // Preserve current snapshot-only lifetimes without retaining metadata
+            // trees that the exclusive sweep is about to remove.
+            let mut retained = Vec::new();
+            if let Some(tree) = &root.tree {
+                let frozen = self.frozen(tree.clone());
+                for (_, mut record) in self.gc_history(&root, usize::MAX).await? {
+                    let mut deaths = Vec::new();
+                    for death in record.deaths {
+                        let key = format!(
+                            "{}shared-packs/{}",
+                            self.inner.prefix,
+                            uuid::Uuid::from_bytes(death.pack).simple()
+                        );
+                        if let Some(object) = frozen.get(&key, gc::MAX_RECORD + 1024).await? {
+                            let pack = gc::SharedPack::decode(&self.open_gc(&key, &object.bytes)?)?;
+                            if pack.inodes.is_empty() && pack.retirement == Some(death.retirement) {
+                                deaths.push(death);
+                            }
+                        }
+                    }
+                    record.tree = None;
+                    record.unlinked.clear();
+                    record.retired_snapshots.clear();
+                    record.releases.clear();
+                    record.deaths = deaths;
+                    if !record.deaths.is_empty() {
+                        retained.push(record);
+                    }
+                }
+            }
+            let mut history = None;
+            for mut record in retained.into_iter().rev() {
+                record.previous = history;
+                history = Some(self.put_gc("history", record.encode()?).await?);
+            }
             root.gc = gc::State {
+                history,
                 floor: root.generation,
                 ..Default::default()
             };

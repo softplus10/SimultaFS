@@ -1553,3 +1553,261 @@ async fn canonical_revisions_rebase_across_root_collapse_without_reupload_and_su
         vec![42; 8]
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a disposable real S3/MinIO bucket"]
+async fn online_gc_background_makes_progress_while_an_independent_writer_keeps_committing() {
+    use simultafs::storage::s3::{ConnectionError, ObjectPage, StoredObject};
+    use simultafs::storage::{BoxFuture, ObjectStore};
+    use simultafs::volume::{BackgroundGcOptions, MetadataUpdate};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    struct SlowScan(Connection);
+    impl ObjectStore for SlowScan {
+        fn root_cas_conflicts_are_definitive(&self) -> bool {
+            true
+        }
+        fn get<'a>(
+            &'a self,
+            k: &'a str,
+            n: usize,
+        ) -> BoxFuture<'a, Result<Option<StoredObject>, ConnectionError>> {
+            Box::pin(async move {
+                if k.contains("/namespace/history/") || k.contains("/namespace/pages/") {
+                    tokio::time::sleep(Duration::from_millis(8)).await;
+                }
+                self.0.get(k, n).await
+            })
+        }
+        fn get_data_range<'a>(
+            &'a self,
+            k: &'a str,
+            o: u64,
+            n: usize,
+        ) -> BoxFuture<'a, Result<Option<StoredObject>, ConnectionError>> {
+            Box::pin(self.0.get_data_range(k, o, n))
+        }
+        fn put<'a>(
+            &'a self,
+            k: &'a str,
+            b: Vec<u8>,
+            e: Option<&'a str>,
+        ) -> BoxFuture<'a, Result<PutResult, ConnectionError>> {
+            Box::pin(self.0.put(k, b, e))
+        }
+        fn head_etag<'a>(&'a self, k: &'a str) -> BoxFuture<'a, Result<String, ConnectionError>> {
+            Box::pin(self.0.head_etag(k))
+        }
+        fn delete<'a>(&'a self, k: &'a str) -> BoxFuture<'a, Result<(), ConnectionError>> {
+            Box::pin(self.0.delete(k))
+        }
+        fn delete_checked<'a>(
+            &'a self,
+            k: &'a str,
+            e: &'a str,
+        ) -> BoxFuture<'a, Result<(), ConnectionError>> {
+            Box::pin(self.0.delete_checked(k, e))
+        }
+        fn list_page<'a>(
+            &'a self,
+            k: &'a str,
+            t: Option<&'a str>,
+        ) -> BoxFuture<'a, Result<ObjectPage, ConnectionError>> {
+            Box::pin(self.0.list_page(k, t))
+        }
+    }
+    let c = connection();
+    let prefix = prefix();
+    let v = Volume::format(
+        c.clone(),
+        prefix.clone(),
+        b"continuous gc",
+        WriterPolicy::default(),
+    )
+    .await
+    .unwrap();
+    let id = v.create(v.root, "data", inode::FILE).await.unwrap().body.id;
+    let cache = std::env::temp_dir().join(format!(
+        "simultafs-gc-continuous-{}",
+        uuid::Uuid::from_bytes(crypto::random_uuid().unwrap())
+    ));
+    std::fs::create_dir(&cache).unwrap();
+    let mut f = v.file(v.load(id).await.unwrap(), &cache).unwrap();
+    f.write(0, &vec![5; 8192]).await.unwrap();
+    f.commit().await.unwrap();
+    drop(f);
+    let old = c
+        .list_page(&format!("{prefix}packs/"), None)
+        .await
+        .unwrap()
+        .objects[0]
+        .key
+        .clone();
+    let mut f = v.file(v.load(id).await.unwrap(), &cache).unwrap();
+    f.write(0, &vec![6; 8192]).await.unwrap();
+    f.commit().await.unwrap();
+    drop(f);
+    for i in 0..24 {
+        v.create(v.root, &format!("seed-{i}"), inode::FILE)
+            .await
+            .unwrap();
+    }
+    // Release the fixture builder's old reader registration before measuring
+    // the independently opened writer and collector.
+    v.collect_garbage_online(simultafs::volume::OnlineGcOptions::default())
+        .await
+        .unwrap();
+    let writer = Volume::open(
+        c.clone(),
+        prefix.clone(),
+        b"continuous gc",
+        None,
+        WriterPolicy::default(),
+    )
+    .await
+    .unwrap();
+    let store: Arc<dyn ObjectStore> = Arc::new(SlowScan(c.clone()));
+    let collector = Volume::open(
+        store,
+        prefix.clone(),
+        b"continuous gc",
+        None,
+        WriterPolicy::default(),
+    )
+    .await
+    .unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let count = Arc::new(AtomicUsize::new(0));
+    let task = {
+        let stop = stop.clone();
+        let count = count.clone();
+        tokio::spawn(async move {
+            while !stop.load(Ordering::SeqCst) {
+                let n = count.load(Ordering::SeqCst) as u32 + 1;
+                writer
+                    .update_metadata(
+                        id,
+                        &MetadataUpdate {
+                            uid: Some(n),
+                            gid: Some(n),
+                            ..Default::default()
+                        },
+                        (0, 0),
+                    )
+                    .await
+                    .unwrap();
+                count.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+    };
+    let gc = collector
+        .start_background_gc(BackgroundGcOptions {
+            interval: Duration::from_millis(20),
+            retention: Duration::ZERO,
+            max_objects: 100000,
+        })
+        .unwrap();
+    let completed = tokio::time::timeout(Duration::from_secs(90), async {
+        while gc.completed_rounds() == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    stop.store(true, Ordering::SeqCst);
+    task.await.unwrap();
+    drop(gc);
+    completed.unwrap();
+    let commits = count.load(Ordering::SeqCst);
+    assert!(commits > 3, "writer must stay active throughout GC");
+    assert!(
+        c.get_data_range(&old, 0, 1).await.unwrap().is_none(),
+        "GC reclaimed the old pack without waiting for the writer to stop"
+    );
+    let current = v.load(id).await.unwrap();
+    assert_eq!(current.body.metadata.uid, current.body.metadata.gid);
+    let mut f = v.file(current, &cache).unwrap();
+    assert_eq!(f.read(0, 8192).await.unwrap(), vec![6; 8192]);
+    drop(f);
+    eprintln!(
+        "background GC finished with {commits} foreground commits; old pack removed; live data intact"
+    );
+    std::fs::remove_dir(cache).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a disposable real S3/MinIO bucket"]
+async fn online_gc_releases_more_than_a_transaction_of_real_packs() {
+    use simultafs::volume::OnlineGcOptions;
+    let c = connection();
+    let prefix = prefix();
+    let v = Volume::format(
+        c.clone(),
+        prefix.clone(),
+        b"large release",
+        WriterPolicy {
+            chunk_size: 65536,
+            pack_size: 65536,
+            parallelism: 8,
+        },
+    )
+    .await
+    .unwrap();
+    let id = v
+        .create(v.root, "large", inode::FILE)
+        .await
+        .unwrap()
+        .body
+        .id;
+    let cache = std::env::temp_dir().join(format!(
+        "simultafs-gc-large-release-{}",
+        uuid::Uuid::from_bytes(crypto::random_uuid().unwrap())
+    ));
+    std::fs::create_dir(&cache).unwrap();
+    let mut f = v.file(v.load(id).await.unwrap(), &cache).unwrap();
+    for i in 0..1100 {
+        f.write(i * 65536, &vec![(i % 251) as u8; 65536])
+            .await
+            .unwrap();
+    }
+    f.commit().await.unwrap();
+    let mut total = 0;
+    let mut token = None;
+    loop {
+        let page = c
+            .list_page(&format!("{prefix}packs/"), token.as_deref())
+            .await
+            .unwrap();
+        total += page.objects.len();
+        token = page.next;
+        if token.is_none() {
+            break;
+        }
+    }
+    assert_eq!(total, 1100);
+    assert_eq!(f.read(0, 65536).await.unwrap(), vec![0; 65536]);
+    assert_eq!(
+        f.read(1099 * 65536, 65536).await.unwrap(),
+        vec![(1099 % 251) as u8; 65536]
+    );
+    f.resize(0).unwrap();
+    f.commit().await.unwrap();
+    drop(f);
+    let report = v
+        .collect_garbage_online(OnlineGcOptions {
+            delete: true,
+            retention: Duration::ZERO,
+            max_objects: 100000,
+        })
+        .await
+        .unwrap();
+    assert!(
+        c.list_page(&format!("{prefix}packs/"), None)
+            .await
+            .unwrap()
+            .objects
+            .is_empty()
+    );
+    assert_eq!(v.load(id).await.unwrap().body.size().unwrap(), 0);
+    eprintln!("1100 real encrypted packs truncated and reclaimed: {report:?}");
+    std::fs::remove_dir(cache).unwrap();
+}

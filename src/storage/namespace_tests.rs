@@ -31,6 +31,10 @@ struct Memory {
     value_gate: Mutex<Option<Arc<tokio::sync::Barrier>>>,
     reject_value: AtomicBool,
     ambiguous_conflict: AtomicBool,
+    expire_after_applied: Mutex<Option<NamespaceStore>>,
+    forced_root_conflicts: AtomicU64,
+    root_reads: AtomicU64,
+    fence_on_root_read: Mutex<Option<(u64, NamespaceStore)>>,
 }
 impl ObjectStore for Memory {
     fn root_cas_conflicts_are_definitive(&self) -> bool {
@@ -44,6 +48,20 @@ impl ObjectStore for Memory {
     ) -> BoxFuture<'a, Result<Option<StoredObject>>> {
         Box::pin(async move {
             self.gets.fetch_add(1, Ordering::SeqCst);
+            if key.ends_with("/namespace/root") {
+                let n = self.root_reads.fetch_add(1, Ordering::SeqCst) + 1;
+                let fence = {
+                    let mut gate = self.fence_on_root_read.lock().unwrap();
+                    if gate.as_ref().is_some_and(|(target, _)| *target == n) {
+                        gate.take().map(|(_, ns)| ns)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(ns) = fence {
+                    ns.discard_history_offline().await?;
+                }
+            }
             if key.contains("/namespace/pages/") {
                 let delay = self.page_read_delay_ms.load(Ordering::SeqCst);
                 if delay > 0 {
@@ -118,6 +136,11 @@ impl ObjectStore for Memory {
                 return Ok(PutResult::Conflict);
             }
             let etag = format!("\"{}\"", self.serial.fetch_add(1, Ordering::SeqCst));
+            if root && self.forced_root_conflicts.load(Ordering::SeqCst) > 0 {
+                self.forced_root_conflicts.fetch_sub(1, Ordering::SeqCst);
+                objects.get_mut(key).unwrap().etag = etag;
+                return Ok(PutResult::Conflict);
+            }
             if root && let Some(replacement) = self.root_replacement.lock().unwrap().take() {
                 objects.insert(
                     key.into(),
@@ -137,6 +160,9 @@ impl ObjectStore for Memory {
             );
             if root && self.lose_root.swap(false, Ordering::SeqCst) {
                 return Err("injected lost response".into());
+            }
+            if root && let Some(ns) = self.expire_after_applied.lock().unwrap().take() {
+                ns.expire_reader_for_test();
             }
             Ok(PutResult::Applied(etag))
         })
@@ -292,7 +318,8 @@ async fn online_gc_heartbeats_preserve_full_scan_content_guards_and_prepared_pla
         "heartbeat-only CAS must allow full-scan rebase"
     );
     drop(tx);
-    let (root, etag) = ns.gc_root().await.unwrap();
+    let root = ns.gc_begin().await.unwrap();
+    let etag = ns.gc_root().await.unwrap().1;
     let history = ns.gc_history(&root, 100).await.unwrap();
     let records: Vec<_> = history.iter().map(|(_, h)| h.clone()).collect();
     let old: std::collections::BTreeSet<_> = history
@@ -1481,4 +1508,77 @@ async fn rebase_reuses_a_prepared_leaf_when_a_winner_collapses_the_root() {
     assert_eq!(bytes(&n, "unit/k0255").await, Some(vec![99; 8]));
     assert_eq!(bytes(&n, "unit/k0254").await, Some(vec![42; 8]));
     assert_eq!(n.metrics().rebases, 1);
+}
+
+#[tokio::test]
+async fn online_gc_an_applied_cas_is_success_even_if_lease_expires_before_response() {
+    let (memory, ns) = setup().await;
+    let tx = ns.begin().await.unwrap();
+    tx.put("unit/committed", vec![9], None).await.unwrap();
+    *memory.expire_after_applied.lock().unwrap() = Some(ns.clone());
+    assert!(ns.commit(&tx).await.unwrap());
+    assert!(ns.begin().await.is_err());
+    assert_eq!(
+        bytes(&ns.with_empty_caches(), "unit/committed").await,
+        Some(vec![9])
+    );
+}
+#[tokio::test]
+async fn online_gc_released_idle_readers_are_not_reregistered_by_heartbeat() {
+    let (_, ns) = setup().await;
+    let tx = ns.begin().await.unwrap();
+    drop(tx);
+    assert!(ns.release_idle_reader_fence().await.unwrap());
+    let (before, etag) = ns.gc_root().await.unwrap();
+    assert!(before.gc.clients.is_empty());
+    assert!(!ns.renew_existing_reader().await.unwrap());
+    assert_eq!(ns.gc_root().await.unwrap().1, etag);
+}
+#[tokio::test]
+async fn online_gc_prepared_segment_survives_new_content_commits() {
+    let (_, ns) = setup().await;
+    ns.put("unit/a", vec![1], None).await.unwrap();
+    let captured = ns.gc_begin().await.unwrap();
+    let history = ns.gc_history(&captured, 100).await.unwrap();
+    let records: Vec<_> = history.iter().map(|(_, h)| h.clone()).collect();
+    ns.put("unit/new", vec![2], None).await.unwrap();
+    let active = ns.gc_root().await.unwrap().0.gc.history;
+    let keys = history
+        .iter()
+        .map(|(r, _)| ns.gc_key("history", r))
+        .collect();
+    assert!(
+        ns.gc_install(&captured, "unused", &records, &keys, captured.gc.floor)
+            .await
+            .unwrap()
+    );
+    assert_eq!(ns.gc_root().await.unwrap().0.gc.history, active);
+    ns.gc_resume(100).await.unwrap();
+    assert_eq!(bytes(&ns, "unit/new").await, Some(vec![2]));
+    assert_eq!(
+        ns.gc_history(&ns.gc_root().await.unwrap().0, 100)
+            .await
+            .unwrap()
+            .len(),
+        history.len() + 1
+    );
+}
+
+#[tokio::test]
+async fn online_gc_backoff_refresh_rechecks_a_new_client_fence() {
+    let (memory, ns) = setup().await;
+    let tx = ns.begin().await.unwrap();
+    tx.put("unit/pending", vec![8], None).await.unwrap();
+    memory.root_reads.store(0, Ordering::SeqCst);
+    memory.forced_root_conflicts.store(2, Ordering::SeqCst);
+    *memory.fence_on_root_read.lock().unwrap() = Some((3, ns.with_empty_caches()));
+    let error = ns.commit(&tx).await.unwrap_err();
+    assert_eq!(
+        error
+            .downcast_ref::<std::io::Error>()
+            .unwrap()
+            .raw_os_error(),
+        Some(libc::ESTALE)
+    );
+    assert_eq!(bytes(&ns.with_empty_caches(), "unit/pending").await, None);
 }

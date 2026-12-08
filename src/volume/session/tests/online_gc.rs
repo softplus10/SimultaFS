@@ -432,3 +432,275 @@ async fn retained_roots_and_dry_run_do_not_delete_objects() {
     assert!(report.candidate_packs > 0);
     assert!(exists(&server, &v, &old));
 }
+
+#[tokio::test]
+async fn offline_sweep_removes_unlinked_inodes_from_shared_referrers() {
+    let server = Server::new();
+    let v = volume(&server).await;
+    let id = v.create(v.root, "owner", FILE).await.unwrap().body.id;
+    write(&v, &server, id, 81).await;
+    let old = packs(&v, id).await;
+    let clone = v.clone_file(id, v.root, "clone").await.unwrap().body.id;
+    v.unlink(v.root, "owner").await.unwrap();
+    v.collect_garbage(crate::volume::GcOptions {
+        delete: true,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    for id in &old {
+        assert_eq!(
+            v.read_shared_pack(id).await.unwrap().unwrap().0.inodes,
+            vec![clone]
+        );
+    }
+    v.unlink(v.root, "clone").await.unwrap();
+    v.collect_garbage_online(options()).await.unwrap();
+    v.collect_garbage_online(options()).await.unwrap();
+    assert!(!exists(&server, &v, &old));
+}
+
+#[tokio::test]
+async fn failed_offline_inventory_does_not_discard_online_history() {
+    let server = Server::new();
+    let v = volume(&server).await;
+    let id = v.create(v.root, "file", FILE).await.unwrap().body.id;
+    write(&v, &server, id, 82).await;
+    let snap = v
+        .create_snapshot("saved", SnapshotOptions::default())
+        .await
+        .unwrap();
+    let old = packs(&v, id).await;
+    write(&v, &server, id, 83).await;
+    let ns = v.store.namespace_store().unwrap();
+    let before = ns.gc_root().await.unwrap().0.gc.history;
+    assert!(
+        v.collect_garbage(crate::volume::GcOptions {
+            delete: true,
+            max_objects: 1
+        })
+        .await
+        .is_err()
+    );
+    assert_eq!(ns.gc_root().await.unwrap().0.gc.history, before);
+    v.delete_snapshot(snap.id, SnapshotOptions::default())
+        .await
+        .unwrap();
+    v.collect_garbage_online(options()).await.unwrap();
+    assert!(!exists(&server, &v, &old));
+}
+
+#[tokio::test]
+async fn background_gc_collects_without_a_manual_command() {
+    let server = Server::new();
+    let v = volume(&server).await;
+    let id = v.create(v.root, "file", FILE).await.unwrap().body.id;
+    write(&v, &server, id, 84).await;
+    let old = packs(&v, id).await;
+    write(&v, &server, id, 85).await;
+    let worker = v
+        .start_background_gc(crate::volume::BackgroundGcOptions {
+            interval: Duration::from_millis(20),
+            retention: Duration::ZERO,
+            max_objects: 10000,
+        })
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while exists(&server, &v, &old) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    drop(worker);
+    assert_eq!(data(&v, &server, id).await, vec![85; 8192]);
+}
+
+#[tokio::test]
+async fn only_one_client_owns_a_resumable_gc_scan() {
+    let server = Server::new();
+    let v = volume(&server).await;
+    let other = Volume::open(
+        Connection::test_client(&server.endpoint),
+        "unit/".into(),
+        b"online",
+        None,
+        v.writer,
+    )
+    .await
+    .unwrap();
+    let ns = v.store.namespace_store().unwrap();
+    let _pin = ns.begin().await.unwrap();
+    let captured = ns.gc_begin().await.unwrap();
+    let second = other.store.namespace_store().unwrap();
+    let _other = second.begin().await.unwrap();
+    let e = second.gc_begin().await.unwrap_err();
+    assert_eq!(
+        e.downcast_ref::<std::io::Error>().unwrap().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    assert_eq!(
+        ns.gc_root().await.unwrap().0.gc.scanning,
+        captured.gc.scanning
+    );
+}
+
+async fn many_packs(
+    v: &Arc<Volume>,
+    server: &Server,
+    name: &str,
+) -> ([u8; 16], BTreeSet<[u8; 16]>) {
+    let loaded = v.create(v.root, name, FILE).await.unwrap();
+    let mut body = loaded.body.clone();
+    let mut extents = vec![];
+    let mut ids = BTreeSet::new();
+    // Synthetic authenticated metadata stresses cardinality without allocating
+    // 256 MiB of plaintext. These fixture packs are never read as file data.
+    for offset in 0..4200 {
+        let object = crate::crypto::random_uuid().unwrap();
+        ids.insert(object);
+        let mut piece = Piece::whole(
+            offset,
+            1,
+            object,
+            0,
+            crate::format::inode::DataContext {
+                id: crate::crypto::random_uuid().unwrap(),
+                key: crate::crypto::random_array().unwrap(),
+            },
+        );
+        piece.lifetime = crate::format::gc::PackStamp {
+            owner: body.id,
+            birth: 1,
+        };
+        server
+            .state
+            .objects
+            .lock()
+            .unwrap()
+            .insert(v.data_name(&object), (vec![0; 41], "fixture".into()));
+        extents.push(piece);
+    }
+    body.content = InodeContent::Chunks(crate::format::inode::ChunkedContent {
+        size: 4200,
+        extents,
+    });
+    v.publish_file_expected(&loaded, body, Some(&loaded.etag))
+        .await
+        .unwrap();
+    (loaded.body.id, ids)
+}
+
+#[tokio::test]
+async fn more_than_4096_pack_releases_are_resumable_for_truncate_and_unlink() {
+    let server = Server::new();
+    let v = volume(&server).await;
+    let (id, old) = many_packs(&v, &server, "truncate").await;
+    let mut f = v.file(v.load(id).await.unwrap(), &server.cache).unwrap();
+    f.resize(0).unwrap();
+    f.commit().await.unwrap();
+    drop(f);
+    v.collect_garbage_online(options()).await.unwrap();
+    assert!(!exists(&server, &v, &old));
+    assert_eq!(v.load(id).await.unwrap().body.size().unwrap(), 0);
+    let (id, old) = many_packs(&v, &server, "unlink").await;
+    v.unlink(v.root, "unlink").await.unwrap();
+    v.collect_garbage_online(options()).await.unwrap();
+    v.collect_garbage_online(options()).await.unwrap();
+    assert!(matches!(v.load(id).await, Err(Error::Missing)));
+    assert!(!exists(&server, &v, &old));
+}
+
+async fn set_oldest_death_time(v: &Volume, server: &Server, id: [u8; 16], timestamp: u64) {
+    let ns = v.store.namespace_store().unwrap();
+    let (mut root, _) = ns.gc_root().await.unwrap();
+    let mut history = ns.gc_history(&root, 1000).await.unwrap();
+    let (_, old) = history
+        .iter_mut()
+        .rev()
+        .find(|(_, h)| h.deaths.iter().any(|d| d.pack == id))
+        .unwrap();
+    old.retired_at = timestamp;
+    let mut head = None;
+    for (_, mut h) in history.into_iter().rev() {
+        h.previous = head;
+        head = Some(ns.put_gc("history", h.encode().unwrap()).await.unwrap());
+    }
+    root.gc.history = head;
+    root.gc.archives.clear();
+    root.gc.control += 1;
+    let key =
+        crate::crypto::kdf::derive(&v.master, &v.fs_id, crate::crypto::kdf::Purpose::Namespace)
+            .unwrap();
+    let bytes = crate::format::namespace::seal(
+        &key,
+        &v.fs_id,
+        "unit/namespace/root",
+        &v.suite,
+        &root.encode().unwrap(),
+        true,
+    )
+    .unwrap();
+    server.state.objects.lock().unwrap().insert(
+        "unit/namespace/root".into(),
+        (bytes, format!("\"clock-{}\"", root.gc.control)),
+    );
+}
+#[tokio::test]
+async fn clock_skew_cannot_expire_a_later_lifetime_before_an_older_death() {
+    let server = Server::new();
+    let v = volume(&server).await;
+    let id = v.create(v.root, "file", FILE).await.unwrap().body.id;
+    write(&v, &server, id, 86).await;
+    let old = packs(&v, id).await;
+    let pack = *old.first().unwrap();
+    write(&v, &server, id, 87).await;
+    // Model a superseding zero-reference lifetime with a different retirement ID.
+    v.transaction(|view| async move {
+        let (mut row, etag) = view.read_shared_pack(&pack).await?.unwrap();
+        let retirement = crate::crypto::random_uuid()?;
+        row.retirement = Some(retirement);
+        view.write_shared_pack(&pack, &row, Some(&etag)).await?;
+        view.store.retire_pack(pack, row.birth, retirement)?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    set_oldest_death_time(
+        &v,
+        &server,
+        pack,
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 25,
+    )
+    .await;
+    v.collect_garbage_online(options()).await.unwrap();
+    assert!(
+        exists(&server, &v, &old),
+        "later generation must wait for the older history boundary"
+    );
+    set_oldest_death_time(&v, &server, pack, 0).await;
+    v.collect_garbage_online(options()).await.unwrap();
+    assert!(!exists(&server, &v, &old));
+    v.collect_garbage_online(options()).await.unwrap(); // no missing-sharing-row poison
+}
+
+#[tokio::test]
+async fn completed_collector_releases_election_even_with_a_pinned_open_file() {
+    let server = Server::new();
+    let v = volume(&server).await;
+    let id = v.create(v.root, "open", FILE).await.unwrap().body.id;
+    write(&v, &server, id, 88).await;
+    let _file = v.file(v.load(id).await.unwrap(), &server.cache).unwrap();
+    v.collect_garbage_online(options()).await.unwrap();
+    let ns = v.store.namespace_store().unwrap();
+    let root = ns.gc_root().await.unwrap().0;
+    assert!(root.gc.worker.is_none());
+    assert!(!root.gc.clients.is_empty());
+    let other = ns.with_empty_caches();
+    let _pin = other.begin().await.unwrap();
+    other.gc_begin().await.unwrap();
+}
