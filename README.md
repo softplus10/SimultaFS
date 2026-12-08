@@ -1,4 +1,4 @@
-> Clustered inode B+Tree test branch. See [the architecture](docs/design/clustered-inode-table.md) and [MinIO measurements](docs/benchmarks/clustered-inode-btree-2026-12-08.md). This format is not deployed to the existing Drive volume.
+> Clustered inode B+Tree test branch. See [the architecture](docs/design/clustered-inode-table.md) and [MinIO measurements](docs/benchmarks/metadata-write-amplification-2026-12-08.md). This format is not deployed to the existing Drive volume.
 
 # SimultaFS
 
@@ -163,7 +163,7 @@ compatibility requires running `s3 check` with that provider's endpoint and cred
 
 ## Object formats and encryption
 
-- [Header v8](docs/header-format.md): password keyslots, protected root inode ID
+- [Header v9](docs/header-format.md): password keyslots, protected root inode ID
   and filesystem-wide inode naming configuration.
 - [Inode v13/UUID data packs](docs/object-format.md): wrapped per-inode key, common
   inode/data encryption profile, inline data or partial-record slice extents.
@@ -190,17 +190,17 @@ not received a security audit.
 
 The current storage schema intentionally breaks compatibility with previous volumes:
 
-- Header `SMTFSHDR` / `SMTFSCFG` v8 ([header-format.md](docs/header-format.md))
+- Header `SMTFSHDR` / `SMTFSCFG` v9 ([header-format.md](docs/header-format.md))
 - Inode `SMTFSINO` / `SMTFSINB` v13 and data-chunk / pack-record v2 ([object-format.md](docs/object-format.md), [data-packs.md](docs/data-packs.md))
 - Directory payload `SMTFSDIR` v1/v2 and directory page `SMTFSDPG` v1 ([directory-index.md](docs/directory-index.md))
-- Namespace root/B+Tree pages v3 ([atomic-namespace.md](docs/atomic-namespace.md))
+- Namespace root/B+Tree pages v4 ([atomic-namespace.md](docs/atomic-namespace.md))
 - File index page `SMTFSFPG` v4 ([file-index.md](docs/file-index.md))
 - Snapshot catalog `SMTFSSCT` / `SMTFSSCO` v3 ([offline-snapshots.md](docs/offline-snapshots.md))
 
 Filenames are fixed as UTF-8 (1–255 bytes) and inode kinds are fixed to regular
 files, directories and symlinks (no FIFO/socket/device `mknod` kinds). Earlier
-pre-freeze experimental versions (header v1–v5, inode v1–v11, file-index v1–v3,
-snapshot catalog v1) remain rejected. Future format additions should prefer
+experimental versions (header v1–v8, inode v1–v12, namespace v1–v3,
+file-index v1–v3, snapshot catalog v1) remain rejected. Future format additions should prefer
 forward-compatible `Extension` records, new algorithm IDs, versioned frames or
 separate reserved object namespaces, and any breaking version bump requires a
 documented compatibility or migration path.
@@ -275,7 +275,7 @@ Rename, rmdir, hard links, symlinks and object-free sparse ranges are implemente
 Whole-file [COW clones](docs/copy-on-write.md) use `simultafs clone SOURCE DESTINATION`
 within one volume, reusing committed data records with private inode keys/index pages.
 Cross-directory rename, mkdir and link-count changes commit atomically through the
-[namespace root CAS](docs/atomic-namespace.md). Header v8/inode v13 are a breaking
+[namespace root CAS](docs/atomic-namespace.md). Header v9/inode v13 are a breaking
 format change: recreate a fresh volume or export/import with separate old/new clients.
 Online orphan reclamation remains separate work.
 

@@ -265,9 +265,17 @@ async fn persistence_cow_sparse_truncate_conflicts_and_directory_merge() {
     assert!(!physical_name.contains("~inode:"));
     let revision_prefix = format!("{prefix}namespace/objects/{physical_name}.");
     let revisions = c.list_page(&revision_prefix, None).await.unwrap();
-    assert!(!revisions.objects.is_empty());
+    assert!(
+        revisions.objects.is_empty(),
+        "embedded inode has no duplicate revision"
+    );
     assert!(revisions.next.is_none());
-    for revision in revisions.objects {
+    let pages = c
+        .list_page(&format!("{prefix}namespace/pages/"), None)
+        .await
+        .unwrap();
+    assert!(!pages.objects.is_empty());
+    for revision in pages.objects {
         let root = c
             .get(&revision.key, inode::MAX_INODE_SIZE)
             .await
@@ -1183,4 +1191,80 @@ async fn cached_metadata_keeps_concurrent_namespace_and_file_writes_atomic() {
     drop(second);
     drop(seed);
     std::fs::remove_dir_all(cache).unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable real S3/MinIO bucket"]
+async fn canonical_revisions_rebase_across_root_collapse_without_reupload_and_survive_sweep() {
+    use simultafs::{
+        crypto::{SecretKey, encryption},
+        storage::{ObjectStore, namespace::NamespaceStore},
+    };
+    let c = connection();
+    let prefix = prefix();
+    let n = NamespaceStore::new(
+        c.clone().into(),
+        prefix.clone(),
+        [42; 16],
+        SecretKey::from_bytes([7; 32]),
+        encryption::algorithm(1).unwrap(),
+    );
+    n.initialize().await.unwrap();
+    let seed = n.begin().await.unwrap();
+    for i in 0..256 {
+        seed.put(&format!("{prefix}k{i:04}"), vec![42; 8], None)
+            .await
+            .unwrap();
+    }
+    assert!(n.commit(&seed).await.unwrap());
+    let snapshot_tree = n.begin().await.unwrap().capture_tree().unwrap();
+    let frozen = n.frozen(snapshot_tree.clone());
+    let writer = n.begin().await.unwrap();
+    let key = format!("{prefix}k0255");
+    let etag = writer.head_etag(&key).await.unwrap();
+    writer.put(&key, vec![99; 8], Some(&etag)).await.unwrap();
+    let winner = n.begin().await.unwrap();
+    for i in 0..128 {
+        winner.delete(&format!("{prefix}k{i:04}")).await.unwrap();
+    }
+    assert!(n.commit(&winner).await.unwrap());
+    let pages = format!("{prefix}namespace/pages/");
+    let before = c.list_page(&pages, None).await.unwrap().objects.len();
+    assert!(n.commit(&writer).await.unwrap());
+    let after = c.list_page(&pages, None).await.unwrap().objects.len();
+    assert_eq!(
+        after - before,
+        2,
+        "prepared leaf is reused when it becomes the root"
+    );
+    assert_eq!(n.metrics().rebases, 1);
+    assert_eq!(n.metrics().cas_conflicts, 1);
+    assert!(
+        c.list_page(&format!("{prefix}namespace/objects/"), None)
+            .await
+            .unwrap()
+            .objects
+            .is_empty()
+    );
+    assert_eq!(
+        n.sweep_versions(&[snapshot_tree], None, 10000)
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        frozen.get(&key, 8).await.unwrap().unwrap().bytes,
+        vec![42; 8]
+    );
+    assert_eq!(n.get(&key, 8).await.unwrap().unwrap().bytes, vec![99; 8]);
+    assert!(n.get(&format!("{prefix}k0000"), 8).await.unwrap().is_none());
+    assert_eq!(
+        frozen
+            .get(&format!("{prefix}k0000"), 8)
+            .await
+            .unwrap()
+            .unwrap()
+            .bytes,
+        vec![42; 8]
+    );
 }

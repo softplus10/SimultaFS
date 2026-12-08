@@ -41,7 +41,9 @@ async fn unapplied_chunk_put_connection_loss_fails_fsync_and_retry_keeps_bytes()
 #[tokio::test]
 async fn lost_inode_put_reply_readback_confirms_commit_without_deleting_packs() {
     let server = Server::new();
-    let (volume, mut file) = server.file_with_single_record_packs(128 * 1024).await;
+    let (volume, mut file) = server
+        .external_file_with_single_record_packs(128 * 1024)
+        .await;
     file.write(0, &vec![1; 128 * 1024]).await.unwrap();
     file.commit().await.unwrap();
     let retired = chunk_names(&volume, &file.base.body);
@@ -68,7 +70,9 @@ async fn lost_inode_put_reply_readback_confirms_commit_without_deleting_packs() 
 #[tokio::test]
 async fn ambiguous_inode_put_with_failed_readback_reports_error_without_cleanup() {
     let server = Server::new();
-    let (volume, mut file) = server.file_with_single_record_packs(128 * 1024).await;
+    let (volume, mut file) = server
+        .external_file_with_single_record_packs(128 * 1024)
+        .await;
     file.write(0, &vec![1; 128 * 1024]).await.unwrap();
     file.commit().await.unwrap();
     let retired = chunk_names(&volume, &file.base.body);
@@ -145,7 +149,9 @@ async fn successful_cas_changes_references_and_retains_packs_until_volume_gc() {
 #[tokio::test]
 async fn failed_publication_preserves_packs_and_success_does_not_depend_on_delete() {
     let server = Server::new();
-    let (volume, mut file) = server.file_with_single_record_packs(128 * 1024).await;
+    let (volume, mut file) = server
+        .external_file_with_single_record_packs(128 * 1024)
+        .await;
     file.write(0, &vec![1; 128 * 1024]).await.unwrap();
     file.commit().await.unwrap();
     let before = chunk_names(&volume, &file.base.body);
@@ -354,7 +360,9 @@ async fn background_failure_is_reported_at_fsync_and_retry_keeps_local_data() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn failed_inode_commit_never_reports_success_and_retry_reuses_uploaded_chunks() {
     let server = Server::new();
-    let (volume, mut file) = server.file_with_single_record_packs(128 * 1024).await;
+    let (volume, mut file) = server
+        .external_file_with_single_record_packs(128 * 1024)
+        .await;
     let id = file.base.body.id;
     file.write(0, &vec![6; 128 * 1024]).await.unwrap();
     wait_for(|| server.state.completed.load(Ordering::SeqCst) > 0).await;

@@ -30,6 +30,8 @@ pub(super) struct State {
     pub(super) block_inode: Mutex<bool>,
     pub(super) inode_started: AtomicUsize,
     pub(super) inode_puts: AtomicUsize,
+    pub(super) root_puts: AtomicUsize,
+    pub(super) page_puts: AtomicUsize,
     pub(super) metadata_puts: AtomicUsize,
     pub(super) gate: Condvar,
     pub(super) deny_chunks: AtomicBool,
@@ -77,6 +79,8 @@ impl Server {
             block_inode: Mutex::new(false),
             inode_started: AtomicUsize::new(0),
             inode_puts: AtomicUsize::new(0),
+            root_puts: AtomicUsize::new(0),
+            page_puts: AtomicUsize::new(0),
             metadata_puts: AtomicUsize::new(0),
             gate: Condvar::new(),
             deny_chunks: AtomicBool::new(false),
@@ -136,6 +140,15 @@ impl Server {
             cache,
         }
     }
+    pub(super) async fn externalize(&self, v: &Arc<Volume>, id: [u8; 16]) {
+        let mut l = v.load(id).await.unwrap();
+        l.object_extensions.push(crate::format::header::Extension {
+            kind: 0x8ffe,
+            required: false,
+            value: vec![42; 3072],
+        });
+        v.publish(&l, &l.body, Some(&l.etag)).await.unwrap();
+    }
     pub(super) fn release(&self) {
         *self.state.block.lock().unwrap() = false;
         *self.state.block_inode.lock().unwrap() = false;
@@ -159,6 +172,23 @@ impl Server {
         &self,
         writer: WriterPolicy,
     ) -> (Arc<Volume>, FileSession) {
+        self.make_file(writer, false).await
+    }
+    pub(super) async fn external_file_with_single_record_packs(
+        &self,
+        chunk_size: usize,
+    ) -> (Arc<Volume>, FileSession) {
+        self.make_file(
+            WriterPolicy {
+                chunk_size,
+                pack_size: chunk_size,
+                parallelism: 2,
+            },
+            true,
+        )
+        .await
+    }
+    async fn make_file(&self, writer: WriterPolicy, external: bool) -> (Arc<Volume>, FileSession) {
         let master = SecretKey::generate().unwrap();
         let namespace = crate::storage::namespace::NamespaceStore::new(
             Arc::new(Connection::test_client(&self.endpoint)),
@@ -199,7 +229,15 @@ impl Server {
                 content: InodeContent::Inline(vec![]),
                 extensions: vec![],
             },
-            object_extensions: vec![],
+            object_extensions: if external {
+                vec![crate::format::header::Extension {
+                    kind: 0x8ffe,
+                    required: false,
+                    value: vec![42; 3072],
+                }]
+            } else {
+                vec![]
+            },
             key: Arc::new(SecretKey::generate().unwrap()),
             suite: encryption::algorithm(1).unwrap(),
             etag: String::new(),
@@ -414,6 +452,12 @@ fn serve(mut stream: TcpStream, s: &State) -> std::io::Result<()> {
                     }
                     if body.starts_with(b"SMTFSINO") {
                         s.inode_puts.fetch_add(1, Ordering::SeqCst);
+                    }
+                    if key.contains("/namespace/pages/") {
+                        s.page_puts.fetch_add(1, Ordering::SeqCst);
+                    }
+                    if key.ends_with("/namespace/root") {
+                        s.root_puts.fetch_add(1, Ordering::SeqCst);
                     }
                     objects.insert(key.clone(), (body, etag.clone()));
                     if is_payload {

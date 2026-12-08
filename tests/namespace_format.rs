@@ -155,3 +155,19 @@ fn bundled_leaves_validate_bytes_lengths_paths_and_versions() {
         Err(FormatError::UnsupportedVersion(1))
     ));
 }
+
+#[test]
+fn rejects_copy_based_namespace_versions_before_reading_canonical_values() {
+    let root = Root {
+        generation: 0,
+        tree: None,
+        recent: vec![],
+    };
+    for version in [1u16, 2, 3] {
+        let mut bytes = root.encode().unwrap();
+        bytes[8..10].copy_from_slice(&version.to_le_bytes());
+        assert!(
+            matches!(Root::decode(&bytes),Err(FormatError::UnsupportedVersion(v)) if v==version)
+        );
+    }
+}

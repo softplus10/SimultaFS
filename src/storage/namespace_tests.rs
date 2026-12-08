@@ -270,7 +270,7 @@ async fn failed_root_publish_leaves_no_partial_metadata_and_offline_sweep_reclai
     assert!(n.commit(&t).await.is_err());
     assert!(bytes(&n, "unit/parent").await.is_none());
     assert!(bytes(&n, "unit/child").await.is_none());
-    assert!(n.sweep_versions(&[], None, 100_000).await.unwrap() >= 3);
+    assert_eq!(n.sweep_versions(&[], None, 100_000).await.unwrap(), 1);
     assert_eq!(m.objects.lock().unwrap().len(), 1);
 }
 #[tokio::test]
@@ -332,7 +332,7 @@ async fn btree_splits_path_copies_and_deletes_preserve_all_other_values() {
         );
         assert!(bytes(old.as_ref(), &k).await.is_some());
     }
-    assert!(n.sweep_versions(&[], None, 100_000).await.unwrap() > 90);
+    assert!(n.sweep_versions(&[], None, 100_000).await.unwrap() > 0);
     for i in 90..180 {
         assert!(bytes(&n, &format!("unit/k{i:04}")).await.is_some());
     }
@@ -424,8 +424,8 @@ async fn a_stale_first_cas_rebases_disjoint_work_and_reuses_preparations() {
     );
     assert_eq!(
         revisions() - before_revisions,
-        2,
-        "no revision reupload after CAS failure"
+        0,
+        "embedded revisions never upload external duplicates, including after CAS failure"
     );
     assert_eq!(n.metrics().cas_conflicts, 2);
     assert_eq!(bytes(&n, &ka).await, Some(vec![3]));
@@ -889,7 +889,7 @@ async fn revision_and_page_uploads_overlap_before_root_publication() {
     let (m, n) = setup().await;
     let transaction = n.begin().await.unwrap();
     transaction
-        .put("unit/small", vec![7; 1024], None)
+        .put("unit/small", vec![7; 4096], None)
         .await
         .unwrap();
     let root_before = m.objects.lock().unwrap()["unit/namespace/root"]
@@ -918,7 +918,10 @@ async fn revision_and_page_uploads_overlap_before_root_publication() {
     );
     gate.wait().await;
     assert!(commit.await.unwrap().unwrap());
-    assert_eq!(bytes(&n, "unit/small").await, Some(vec![7; 1024]));
+    assert_eq!(
+        n.get("unit/small", 4096).await.unwrap().unwrap().bytes,
+        vec![7; 4096]
+    );
 }
 
 #[tokio::test]
@@ -926,7 +929,7 @@ async fn failed_revision_upload_never_publishes_a_dangling_root() {
     let (m, n) = setup().await;
     let transaction = n.begin().await.unwrap();
     transaction
-        .put("unit/failure", vec![1], None)
+        .put("unit/failure", vec![1; 4096], None)
         .await
         .unwrap();
     let root_before = m.objects.lock().unwrap()["unit/namespace/root"]
@@ -1116,4 +1119,298 @@ async fn btree_multilevel_mixed_insert_delete_matches_map_and_pinned_snapshot() 
         assert_eq!(bytes(&n, &key).await, expected.get(&key).cloned());
         assert_eq!(bytes(old.as_ref(), &key).await, Some(value));
     }
+}
+
+#[tokio::test]
+async fn embedded_values_survive_value_cache_eviction_without_any_external_object() {
+    let (m, n) = setup().await;
+    let tx = n.begin().await.unwrap();
+    for i in 0..20 {
+        tx.put(&format!("unit/e{i:02}"), vec![i as u8; 128], None)
+            .await
+            .unwrap();
+    }
+    tx.put("unit/empty", Vec::new(), None).await.unwrap();
+    assert!(n.commit(&tx).await.unwrap());
+    // Empty values use the explicit external representation; nonempty small
+    // values are canonical in a leaf and never have a duplicate object.
+    assert_eq!(
+        m.objects
+            .lock()
+            .unwrap()
+            .keys()
+            .filter(|k| k.contains("/namespace/objects/"))
+            .count(),
+        1
+    );
+    let old_tree = n.begin().await.unwrap().capture_tree().unwrap();
+    let frozen = n.frozen(old_tree.clone());
+    let first = frozen.get("unit/e00", 128).await.unwrap().unwrap();
+    let old = first.etag.clone();
+    n.put("unit/e00", vec![99; 128], Some(&old)).await.unwrap();
+    n.evict_value_cache();
+    let before = m.gets.load(Ordering::SeqCst);
+    assert_eq!(
+        frozen.get("unit/e00", 128).await.unwrap().unwrap().bytes,
+        vec![0; 128]
+    );
+    assert_eq!(
+        m.gets.load(Ordering::SeqCst),
+        before,
+        "cache miss must use the pinned leaf, not a nonexistent duplicate"
+    );
+    assert!(frozen.get("unit/e00", 127).await.is_err());
+    n.evict_value_cache();
+    assert_eq!(
+        frozen.get("unit/e19", 128).await.unwrap().unwrap().bytes,
+        vec![19; 128]
+    );
+    let duplicate = format!("unit/namespace/objects/e00.{}", old.trim_matches('"'));
+    m.put(&duplicate, vec![0; 128], None).await.unwrap();
+    assert_eq!(
+        n.sweep_versions(&[old_tree], None, 100000).await.unwrap(),
+        1
+    );
+    assert!(!m.objects.lock().unwrap().contains_key(&duplicate));
+    n.evict_value_cache();
+    assert_eq!(
+        frozen.get("unit/e00", 128).await.unwrap().unwrap().bytes,
+        vec![0; 128]
+    );
+    assert_eq!(
+        n.with_empty_caches()
+            .get("unit/e00", 128)
+            .await
+            .unwrap()
+            .unwrap()
+            .bytes,
+        vec![99; 128]
+    );
+}
+#[tokio::test]
+async fn prepared_embedded_replacements_publish_only_the_final_value() {
+    let (m, n) = setup().await;
+    let recorder = n.preupload();
+    let PutResult::Applied(first) = recorder.put("unit/key", vec![1; 128], None).await.unwrap()
+    else {
+        panic!()
+    };
+    recorder
+        .put("unit/key", vec![2; 128], Some(&first))
+        .await
+        .unwrap();
+    let writes = recorder.finish().await.unwrap();
+    assert_eq!(
+        m.objects.lock().unwrap().len(),
+        1,
+        "recording compact values has no physical PUT"
+    );
+    let tx = n.begin().await.unwrap();
+    assert!(tx.stage_prepared(&writes).await.unwrap());
+    assert!(n.commit(&tx).await.unwrap());
+    assert_eq!(
+        m.objects.lock().unwrap().len(),
+        2,
+        "only the leaf and root register persist"
+    );
+    assert_eq!(
+        bytes(&n.with_empty_caches(), "unit/key").await,
+        Some(vec![2; 128])
+    );
+}
+async fn sparse_tree(groups: &[(usize, usize)]) -> (Arc<Memory>, NamespaceStore, Vec<String>) {
+    use crate::format::namespace as wire;
+    let (m, n) = setup().await;
+    let mut children = Vec::new();
+    let mut keys = Vec::new();
+    let mut index = 0;
+    for (g, &(count, size)) in groups.iter().enumerate() {
+        let mut entries = Vec::new();
+        for _ in 0..count {
+            let key = format!("k{index:05}");
+            let mut id = [1; 16];
+            id[..8].copy_from_slice(&(index as u64 + 1).to_le_bytes());
+            entries.push(wire::Entry {
+                key: key.clone(),
+                value: wire::Reference {
+                    id,
+                    len: size as u32,
+                },
+                inline: vec![42; size],
+            });
+            keys.push(format!("unit/{key}"));
+            index += 1;
+        }
+        let page = wire::Page::Leaf(entries);
+        let plain = page.encode().unwrap();
+        let (first, last, height) = page.bounds();
+        let r = wire::Reference {
+            id: [g as u8 + 10; 16],
+            len: plain.len() as u32,
+        };
+        let name = format!(
+            "unit/namespace/pages/{}",
+            uuid::Uuid::from_bytes(r.id).simple()
+        );
+        let ciphertext = wire::seal(
+            &SecretKey::from_bytes([2; 32]),
+            &[1; 16],
+            &name,
+            &encryption::algorithm(1).unwrap(),
+            &plain,
+            false,
+        )
+        .unwrap();
+        m.put(&name, ciphertext, None).await.unwrap();
+        children.push(wire::Child {
+            first: first.into(),
+            last: last.into(),
+            height,
+            page: r,
+        });
+    }
+    let page = wire::Page::Branch(children);
+    let plain = page.encode().unwrap();
+    let r = wire::Reference {
+        id: [200; 16],
+        len: plain.len() as u32,
+    };
+    let name = format!(
+        "unit/namespace/pages/{}",
+        uuid::Uuid::from_bytes(r.id).simple()
+    );
+    m.put(
+        &name,
+        wire::seal(
+            &SecretKey::from_bytes([2; 32]),
+            &[1; 16],
+            &name,
+            &encryption::algorithm(1).unwrap(),
+            &plain,
+            false,
+        )
+        .unwrap(),
+        None,
+    )
+    .await
+    .unwrap();
+    let root = wire::Root {
+        generation: 0,
+        tree: Some(r),
+        recent: vec![],
+    };
+    let etag = m.head_etag("unit/namespace/root").await.unwrap();
+    m.put(
+        "unit/namespace/root",
+        wire::seal(
+            &SecretKey::from_bytes([2; 32]),
+            &[1; 16],
+            "unit/namespace/root",
+            &encryption::algorithm(1).unwrap(),
+            &root.encode().unwrap(),
+            true,
+        )
+        .unwrap(),
+        Some(&etag),
+    )
+    .await
+    .unwrap();
+    (m, n, keys)
+}
+#[tokio::test]
+async fn deleting_one_key_does_not_compact_unrelated_sparse_siblings() {
+    let (m, n, keys) = sparse_tree(&[
+        (20, crate::format::namespace::TARGET_PAGE / 20 - 16),
+        (2, 500),
+        (2, 500),
+        (2, 500),
+    ])
+    .await;
+    let pages = || {
+        m.objects
+            .lock()
+            .unwrap()
+            .keys()
+            .filter(|k| k.contains("/namespace/pages/"))
+            .count()
+    };
+    let before = pages();
+    n.delete(&keys[0]).await.unwrap();
+    assert_eq!(
+        pages() - before,
+        2,
+        "only the changed leaf and its parent, no unrelated merges"
+    );
+    for key in &keys[1..] {
+        assert!(bytes(&n, key).await.is_some());
+    }
+}
+#[tokio::test]
+async fn merged_drafts_and_collapsed_root_are_never_uploaded() {
+    let (m, n, keys) = sparse_tree(&[(3, 100), (3, 100), (3, 100)]).await;
+    let pages = || {
+        m.objects
+            .lock()
+            .unwrap()
+            .keys()
+            .filter(|k| k.contains("/namespace/pages/"))
+            .count()
+    };
+    let before = pages();
+    n.delete(&keys[0]).await.unwrap();
+    assert_eq!(
+        pages() - before,
+        1,
+        "only the surviving merged leaf, no intermediate merges/wrappers"
+    );
+    for key in &keys[1..] {
+        assert_eq!(bytes(&n, key).await, Some(vec![42; 100]));
+    }
+}
+
+#[tokio::test]
+async fn rebase_reuses_a_prepared_leaf_when_a_winner_collapses_the_root() {
+    let (m, n) = setup().await;
+    let tx = n.begin().await.unwrap();
+    for i in 0..256 {
+        tx.put(&format!("unit/k{i:04}"), vec![42; 8], None)
+            .await
+            .unwrap();
+    }
+    assert!(n.commit(&tx).await.unwrap());
+    let writer = n.begin().await.unwrap();
+    let etag = writer.head_etag("unit/k0255").await.unwrap();
+    writer
+        .put("unit/k0255", vec![99; 8], Some(&etag))
+        .await
+        .unwrap();
+    let winner = n.begin().await.unwrap();
+    for i in 0..128 {
+        winner.delete(&format!("unit/k{i:04}")).await.unwrap();
+    }
+    assert!(n.commit(&winner).await.unwrap());
+    let before = m
+        .objects
+        .lock()
+        .unwrap()
+        .keys()
+        .filter(|k| k.contains("/namespace/pages/"))
+        .count();
+    assert!(n.commit(&writer).await.unwrap());
+    let after = m
+        .objects
+        .lock()
+        .unwrap()
+        .keys()
+        .filter(|k| k.contains("/namespace/pages/"))
+        .count();
+    assert_eq!(
+        after - before,
+        2,
+        "initial leaf/parent prepare only; rebase publishes the same leaf as root without reupload"
+    );
+    assert_eq!(bytes(&n, "unit/k0000").await, None);
+    assert_eq!(bytes(&n, "unit/k0255").await, Some(vec![99; 8]));
+    assert_eq!(bytes(&n, "unit/k0254").await, Some(vec![42; 8]));
+    assert_eq!(n.metrics().rebases, 1);
 }

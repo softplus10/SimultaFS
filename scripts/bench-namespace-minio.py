@@ -60,6 +60,7 @@ def summarize(events):
         for client in sorted({e['client'] for e in events})}
     result['response_bytes'] = sum(e.get('response_bytes', 0) for e in events)
     result['upload_bytes'] = sum(e.get('upload_bytes', 0) for e in events)
+    result['upload_bytes_by_category'] = {category: sum(e.get('upload_bytes', 0) for e in events if e['category'] == category) for category in sorted({e['category'] for e in events if e['method'] == 'PUT'})}
     return result
 
 
@@ -78,6 +79,9 @@ def main():
     parser.add_argument('--background-entries', type=int, default=0, help='Other files outside the measured directory (0..10000).')
     parser.add_argument('--directory-file-bytes', type=int, default=0, help='Bytes per foreground file for directory-only benchmarks (0..65536).')
     parser.add_argument('--metadata-updates', type=int, default=0, help='Alternate chmod on one file and measure upload/retained bytes (0..10000).')
+    parser.add_argument('--file-updates', type=int, default=0, help='Overwrite and fsync one small file repeatedly (0..10000).')
+    parser.add_argument('--update-files', type=int, default=1, help='Spread updates across this many foreground files.')
+    parser.add_argument('--seed-fsync', action='store_true', help='Explicitly fsync each seeded nonempty FUSE file.')
     parser.add_argument('--seed-helper', help='Matching directory_seed executable for bounded atomic import; measurement still uses FUSE.')
     parser.add_argument('--metadata-cache-seconds', type=int, default=0, help='Client metadata TTL; 0 retains strict benchmark visibility.')
     args = parser.parse_args()
@@ -89,6 +93,12 @@ def main():
         parser.error('directory/background entries must be 0..10000')
     if not 0 <= args.metadata_updates <= 10000 or (args.metadata_updates and not args.directory_entries):
         parser.error('metadata updates require directory entries and must be 0..10000')
+    if not 0 <= args.file_updates <= 10000 or (args.file_updates and not args.directory_entries):
+        parser.error('file updates require directory entries and must be 0..10000')
+    if args.metadata_updates and args.file_updates:
+        parser.error('choose either metadata-updates or file-updates')
+    if args.update_files < 1 or (args.directory_entries and args.update_files > args.directory_entries):
+        parser.error('update files must be 1..directory-entries')
     if not 0 <= args.directory_file_bytes <= 65536:
         parser.error('directory file bytes must be 0..65536')
     if args.background_entries and not args.directory_entries:
@@ -272,7 +282,7 @@ def main():
         if args.directory_entries:
             # Attribute mutations need files owned by the mounting user. The
             # library import intentionally follows Volume::create defaults (uid 0).
-            if args.seed_helper and not args.metadata_updates:
+            if args.seed_helper and not (args.metadata_updates or args.file_updates):
                 stop(0)
                 with phase('seed_directory', setup=True):
                     subprocess.run([str(Path(args.seed_helper).resolve()), str(password), prefix,
@@ -289,12 +299,15 @@ def main():
                     if payload and path.parent.name == 'target':
                         with path.open('xb') as stream:
                             stream.write(payload)
+                            if args.seed_fsync:
+                                stream.flush()
+                                os.fsync(stream.fileno())
                     else:
                         create_empty(path)
                 with phase('seed_directory', setup=True):
                     with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
                         list(pool.map(seed, paths))
-                stop(0)
+                    stop(0)  # Include all writeback in the seed publication counts.
                 start(0)  # A fresh process also discards the inode/radix caches.
             target = mounts[0]/'target'
             args.latency_ms = configured_latency
@@ -310,7 +323,7 @@ def main():
                 with phase('verify_file_contents'):
                     for i in [0,args.directory_entries-1]:
                         assert (target/f'file-{i:05}.png').read_bytes() == bytes([73])*args.directory_file_bytes
-            if args.metadata_updates:
+            if args.metadata_updates or args.file_updates:
                 args.latency_ms = 0
                 def inventory_bytes():
                     output = subprocess.check_output([binary, 's3', 'usage', '--prefix', prefix,
@@ -318,9 +331,16 @@ def main():
                     return {line.split(':',1)[0]: int(line.split(':',1)[1])
                             for line in output.splitlines() if line.startswith('Current listed')}
                 before_inventory = inventory_bytes()
-                with phase('metadata_updates', updates=args.metadata_updates, added_round_trip_ms=0) as row:
-                    for i in range(args.metadata_updates):
-                        os.chmod(target/'file-00000.png', 0o640 if i % 2 == 0 else 0o600)
+                operation = 'metadata_updates' if args.metadata_updates else 'file_updates'
+                with phase(operation, updates=args.metadata_updates or args.file_updates, update_files=args.update_files, added_round_trip_ms=0) as row:
+                    for i in range(args.metadata_updates or args.file_updates):
+                        if args.metadata_updates:
+                            os.chmod(target/f'file-{i % args.update_files:05}.png', (0o640 if i % 2 == 0 else 0o660) if args.update_files > 1 else (0o640 if i % 2 == 0 else 0o600))
+                        else:
+                            write_sync(target/f'file-{i % args.update_files:05}.png', i.to_bytes(8,'little') + b'fsync-data')
+                if args.file_updates and args.update_files == 1:
+                    expected = (args.file_updates-1).to_bytes(8,'little') + b'fsync-data'
+                    assert (target/'file-00000.png').read_bytes() == expected + bytes([73]) * max(0,args.directory_file_bytes-len(expected))
                 phases[-1]['inventory_before'] = before_inventory
                 phases[-1]['inventory_after'] = inventory_bytes()
                 args.latency_ms = configured_latency
@@ -488,8 +508,8 @@ def main():
         version = subprocess.check_output([minio, '--version'], text=True).splitlines()[0]
         report = dict(label=args.label, measured_at=datetime.datetime.now(datetime.timezone.utc).isoformat(),
             backend='isolated local MinIO', filesystem=filesystem, minio_version=version, minio_sha256=sha256(minio),
-            binary_sha256=sha256(binary), seed_helper_sha256=sha256(args.seed_helper) if args.seed_helper and not args.metadata_updates else None, added_round_trip_ms=args.latency_ms,
-            settings=dict(clients=[1] if args.directory_entries or args.copy_only else [1,2,4,8],rounds=args.rounds,parallelism=2,s3_requests=8,proxy_connection='close',copy_only=args.copy_only,metadata_cache_seconds=args.metadata_cache_seconds, directory_entries=args.directory_entries, background_entries=args.background_entries, directory_file_bytes=args.directory_file_bytes, metadata_updates=args.metadata_updates, atomic_seed=bool(args.seed_helper) and not args.metadata_updates),
+            binary_sha256=sha256(binary), seed_helper_sha256=sha256(args.seed_helper) if args.seed_helper and not (args.metadata_updates or args.file_updates) else None, added_round_trip_ms=args.latency_ms,
+            settings=dict(clients=[1] if args.directory_entries or args.copy_only else [1,2,4,8],rounds=args.rounds,parallelism=2,s3_requests=8,proxy_connection='close',copy_only=args.copy_only,metadata_cache_seconds=args.metadata_cache_seconds, directory_entries=args.directory_entries, background_entries=args.background_entries, directory_file_bytes=args.directory_file_bytes, metadata_updates=args.metadata_updates, atomic_seed=bool(args.seed_helper) and not (args.metadata_updates or args.file_updates), file_updates=args.file_updates, seed_fsync=args.seed_fsync, update_files=args.update_files),
             verified=verified and not cleanup_errors, cleanup_errors=cleanup_errors, phases=phases)
         (work/'report.json').write_text(json.dumps(report,indent=2)+'\n')
         if not cleanup_errors:

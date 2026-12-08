@@ -97,9 +97,16 @@ async fn offline_gc_marks_indexed_pages_hardlinks_sparse_files_and_preserves_for
         .await
         .unwrap()
         .1;
-    let mut pages = pages;
-    for key in &mut pages {
-        *key = v.physical_name(key).await;
+    let mut original_pages = Vec::new();
+    for key in &pages {
+        original_pages.push(
+            v.store
+                .get(key, inode::MAX_INODE_SIZE)
+                .await
+                .unwrap()
+                .unwrap()
+                .bytes,
+        );
     }
     let before = {
         let mut objects = server.state.objects.lock().unwrap();
@@ -127,11 +134,22 @@ async fn offline_gc_marks_indexed_pages_hardlinks_sparse_files_and_preserves_for
         for key in garbage.iter().chain([&unused]) {
             assert!(!objects.contains_key(key));
         }
-        for key in pages.iter().chain(chunk_names(&v, &contents).iter()) {
+        for key in chunk_names(&v, &contents).iter() {
             assert!(objects.contains_key(key));
         }
         assert!(objects.contains_key("unit/notes.txt"));
         assert!(objects.contains_key(&format!("other/{}", "b".repeat(64))));
+    }
+    for (key, expected) in pages.iter().zip(&original_pages) {
+        assert_eq!(
+            &v.store
+                .get(key, inode::MAX_INODE_SIZE)
+                .await
+                .unwrap()
+                .unwrap()
+                .bytes,
+            expected
+        );
     }
     assert_eq!(v.collect_garbage(sweep()).await.unwrap().deleted_objects, 0);
     let mut read = v.file(v.load(id).await.unwrap(), &server.cache).unwrap();

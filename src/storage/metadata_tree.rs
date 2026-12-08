@@ -1,8 +1,127 @@
 //! Ordered immutable metadata B+Tree. Structural rewrites never enter the logical read set.
 use super::*;
+use std::sync::atomic::AtomicBool;
+
+pub(super) type Nodes = Vec<Arc<Node>>;
+pub(super) struct Node {
+    child: Child,
+    page: Option<Arc<Page>>,
+    plain: Option<zeroize::Zeroizing<Vec<u8>>>,
+    // A one-child chain is kept in memory until its parent decides whether it
+    // survives root collapse. Wide nodes have already queued their children.
+    sole: Option<Arc<Node>>,
+    queued: AtomicBool,
+}
+impl Node {
+    fn existing(child: Child) -> Arc<Self> {
+        Arc::new(Self {
+            child,
+            page: None,
+            plain: None,
+            sole: None,
+            queued: AtomicBool::new(true),
+        })
+    }
+    fn weight(&self) -> usize {
+        let decoded = self.page.as_ref().map_or(0, |page| match page.as_ref() {
+            Page::Leaf(entries) => {
+                entries.capacity() * std::mem::size_of::<Entry>()
+                    + entries
+                        .iter()
+                        .map(|e| e.key.capacity() + e.inline.capacity())
+                        .sum::<usize>()
+            }
+            Page::Branch(children) => {
+                children.capacity() * std::mem::size_of::<Child>()
+                    + children
+                        .iter()
+                        .map(|c| c.first.capacity() + c.last.capacity())
+                        .sum::<usize>()
+            }
+        });
+        std::mem::size_of::<Self>()
+            + self.child.first.capacity()
+            + self.child.last.capacity()
+            + self.plain.as_ref().map_or(0, |p| p.capacity())
+            + decoded
+            + self.sole.as_ref().map_or(0, |c| c.weight())
+    }
+}
+impl Prepared {
+    fn get(&self, key: &PreparedKey, context: &[u8]) -> Result<Option<Nodes>> {
+        let Some((bounds, nodes)) = self.entries.get(key) else {
+            return Ok(None);
+        };
+        // A stable immutable page can move between child/root positions during
+        // rebase. Validate child bounds, without making position its identity.
+        if !context.is_empty() && context != bounds {
+            return Err("metadata child range mismatch".into());
+        }
+        Ok(Some(nodes.clone()))
+    }
+    fn insert(&mut self, key: PreparedKey, bounds: Vec<u8>, nodes: Nodes) {
+        let weight: usize = nodes.iter().map(|n| n.weight()).sum::<usize>()
+            + bounds.capacity()
+            + std::mem::size_of::<PreparedKey>()
+            + nodes.capacity() * std::mem::size_of::<Arc<Node>>();
+        // Memo eviction releases discarded draft pages; the active frontier and
+        // bounded upload queue own any nodes still needed by this attempt.
+        if self.entries.len() >= 4096 || self.bytes + weight > 16 * 1024 * 1024 {
+            self.entries.clear();
+            self.bytes = 0;
+        }
+        if weight <= 16 * 1024 * 1024 {
+            self.bytes += weight;
+            self.entries.insert(key, (bounds, nodes));
+        }
+    }
+}
+
+/// Fill pages greedily, then balance the final two. Unlike average-size cuts,
+/// variable-sized records cannot create a third tiny page for a two-page split.
+fn chunks<T>(items: Vec<T>, count: usize, size: impl Fn(&T) -> usize) -> Vec<Vec<T>> {
+    let cap = wire::TARGET_PAGE - 32;
+    let mut result = Vec::new();
+    let mut current = Vec::new();
+    let mut bytes = 0;
+    for item in items {
+        let weight = size(&item);
+        if !current.is_empty() && (bytes + weight > cap || current.len() >= count) {
+            result.push(std::mem::take(&mut current));
+            bytes = 0;
+        }
+        bytes += weight;
+        current.push(item);
+    }
+    if !current.is_empty() {
+        result.push(current);
+    }
+    if result.len() > 1 {
+        let right = result.pop().unwrap();
+        let mut both = result.pop().unwrap();
+        let original = both.len();
+        both.extend(right);
+        let total: usize = both.iter().map(&size).sum();
+        let mut left = 0;
+        let mut best = (usize::MAX, original);
+        for index in 1..both.len() {
+            left += size(&both[index - 1]);
+            if index <= count && both.len() - index <= count && left <= cap && total - left <= cap {
+                let distance = left.abs_diff(total - left);
+                if distance < best.0 {
+                    best = (distance, index);
+                }
+            }
+        }
+        let right = both.split_off(best.1);
+        result.push(both);
+        result.push(right);
+    }
+    result
+}
 
 impl NamespaceStore {
-    pub(super) async fn lookup(&self, root: &Root, key: &str) -> Result<Option<Reference>> {
+    pub(super) async fn lookup_entry(&self, root: &Root, key: &str) -> Result<Option<Entry>> {
         let mut next = root.tree.clone();
         let mut context = Vec::new();
         let mut seen = BTreeSet::new();
@@ -14,18 +133,7 @@ impl NamespaceStore {
             match page.as_ref() {
                 Page::Leaf(entries) => {
                     let index = entries.partition_point(|e| e.key.as_str() < key);
-                    let Some(entry) = entries.get(index).filter(|e| e.key == key) else {
-                        return Ok(None);
-                    };
-                    // Only touch the requested revision on a cache hit, not all neighbors.
-                    if !entry.inline.is_empty() {
-                        let name = self.value_key(&entry.key, &entry.value);
-                        let mut values = self.inner.values.lock().unwrap();
-                        if values.get(&name, entry.inline.len()).is_none() {
-                            values.insert(&name, &entry.inline, &entry.value.etag());
-                        }
-                    }
-                    return Ok(Some(entry.value.clone()));
+                    return Ok(entries.get(index).filter(|e| e.key == key).cloned());
                 }
                 Page::Branch(children) => {
                     let index = children
@@ -42,8 +150,10 @@ impl NamespaceStore {
         }
         Ok(None)
     }
-
-    async fn save_node(&self, page: Page, uploads: &mut PageUploads) -> Result<Child> {
+    pub(super) async fn lookup(&self, root: &Root, key: &str) -> Result<Option<Reference>> {
+        Ok(self.lookup_entry(root, key).await?.map(|e| e.value))
+    }
+    fn draft(&self, page: Page, sole: Option<Arc<Node>>) -> Result<Arc<Node>> {
         let (first, last, height) = page.bounds();
         if height as usize > wire::MAX_DEPTH {
             return Err("metadata tree too deep".into());
@@ -54,129 +164,130 @@ impl NamespaceStore {
             id: crypto::random_uuid()?,
             len: plain.len() as u32,
         };
-        let child = Child {
-            first,
-            last,
-            height,
-            page: reference.clone(),
-        };
-        let key = self.page_key(&reference);
-        let bytes = wire::seal(
-            &self.inner.key,
-            &self.inner.fs,
-            &key,
-            &self.inner.suite,
-            &plain,
-            false,
-        )?;
-        let owner = self.clone();
-        uploads.spawn(async move {
-            match owner.inner.base.put_immutable(&key, bytes).await? {
-                PutResult::Applied(_) => {
-                    let page = Arc::new(page);
-                    let mut cache = owner.inner.pages.lock().unwrap();
-                    cache.insert((reference.id, reference.len, Vec::new()), page);
-                    Ok(())
+        Ok(Arc::new(Node {
+            child: Child {
+                first,
+                last,
+                height,
+                page: reference,
+            },
+            page: Some(Arc::new(page)),
+            plain: Some(plain),
+            sole,
+            queued: AtomicBool::new(false),
+        }))
+    }
+    async fn node_page(&self, node: &Node) -> Result<Arc<Page>> {
+        match &node.page {
+            Some(page) => Ok(page.clone()),
+            None => self.page(&node.child.page, &node.child.context()).await,
+        }
+    }
+    fn upload_node<'a>(
+        &'a self,
+        node: &'a Arc<Node>,
+        uploads: &'a mut PageUploads,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            if node.queued.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+            if let Some(child) = &node.sole {
+                self.upload_node(child, uploads).await?;
+            }
+            let reference = node.child.page.clone();
+            let key = self.page_key(&reference);
+            let bytes = wire::seal(
+                &self.inner.key,
+                &self.inner.fs,
+                &key,
+                &self.inner.suite,
+                node.plain.as_ref().ok_or("missing draft page")?,
+                false,
+            )?;
+            node.queued.store(true, Ordering::Relaxed);
+            let page = node.page.clone().ok_or("missing draft node")?;
+            let owner = self.clone();
+            uploads.spawn(async move {
+                match owner.inner.base.put_immutable(&key, bytes).await? {
+                    PutResult::Applied(_) => {
+                        owner
+                            .inner
+                            .pages
+                            .lock()
+                            .unwrap()
+                            .insert((reference.id, reference.len, Vec::new()), page);
+                        Ok(())
+                    }
+                    PutResult::Conflict => Err("immutable metadata page collision".into()),
                 }
-                PutResult::Conflict => Err("immutable metadata page collision".into()),
+            });
+            if uploads.len() >= 4 {
+                uploads.join_next().await.unwrap()??;
             }
+            Ok(())
+        })
+    }
+    fn pack_leaves(&self, entries: Vec<Entry>) -> Result<Nodes> {
+        chunks(entries, wire::LEAF_ENTRIES, |e| {
+            e.key.len() + e.inline.len() + 48
+        })
+        .into_iter()
+        .map(|entries| self.draft(Page::Leaf(entries), None))
+        .collect()
+    }
+    async fn pack_branches(&self, children: Nodes, uploads: &mut PageUploads) -> Result<Nodes> {
+        let groups = chunks(children, wire::FANOUT, |c| {
+            c.child.first.len() + c.child.last.len() + 48
         });
-        if uploads.len() >= 4 {
-            uploads.join_next().await.unwrap()??;
-        }
-        Ok(child)
-    }
-
-    async fn pack_leaves(
-        &self,
-        entries: Vec<Entry>,
-        uploads: &mut PageUploads,
-    ) -> Result<Vec<Child>> {
-        let total: usize = entries
-            .iter()
-            .map(|e| e.key.len() + e.inline.len() + 48)
-            .sum();
-        let groups = total
-            .div_ceil(wire::TARGET_PAGE - 32)
-            .max(entries.len().div_ceil(wire::LEAF_ENTRIES))
-            .max(1);
-        let target = total.div_ceil(groups);
         let mut result = Vec::new();
-        let mut chunk = Vec::new();
-        let mut bytes = 0usize;
-        for entry in entries {
-            let size = entry.key.len() + entry.inline.len() + 48;
-            if !chunk.is_empty() && (bytes + size > target || chunk.len() >= wire::LEAF_ENTRIES) {
-                result.push(
-                    self.save_node(Page::Leaf(std::mem::take(&mut chunk)), uploads)
-                        .await?,
-                );
-                bytes = 0;
-            }
-            bytes += size;
-            chunk.push(entry);
-        }
-        if !chunk.is_empty() {
-            result.push(self.save_node(Page::Leaf(chunk), uploads).await?);
-        }
-        Ok(result)
-    }
-    async fn pack_branches(
-        &self,
-        children: Vec<Child>,
-        uploads: &mut PageUploads,
-    ) -> Result<Vec<Child>> {
-        let total: usize = children
-            .iter()
-            .map(|c| c.first.len() + c.last.len() + 48)
-            .sum();
-        let groups = total
-            .div_ceil(wire::TARGET_PAGE - 32)
-            .max(children.len().div_ceil(wire::FANOUT))
-            .max(1);
-        let target = total.div_ceil(groups);
-        let mut result = Vec::new();
-        let mut chunk = Vec::new();
-        let mut bytes = 0usize;
-        for child in children {
-            let size = child.first.len() + child.last.len() + 48;
-            if !chunk.is_empty() && (bytes + size > target || chunk.len() >= wire::FANOUT) {
-                result.push(
-                    self.save_node(Page::Branch(std::mem::take(&mut chunk)), uploads)
-                        .await?,
-                );
-                bytes = 0;
-            }
-            bytes += size;
-            chunk.push(child);
-        }
-        if !chunk.is_empty() {
-            result.push(self.save_node(Page::Branch(chunk), uploads).await?);
+        for group in groups {
+            let sole = if group.len() == 1 {
+                Some(group[0].clone())
+            } else {
+                for node in &group {
+                    self.upload_node(node, uploads).await?;
+                }
+                None
+            };
+            result.push(self.draft(
+                Page::Branch(group.iter().map(|n| n.child.clone()).collect()),
+                sole,
+            )?);
         }
         Ok(result)
     }
     pub(super) async fn finish_tree(
         &self,
-        mut nodes: Vec<Child>,
+        mut nodes: Nodes,
         uploads: &mut PageUploads,
     ) -> Result<Option<Reference>> {
         while nodes.len() > 1 {
             nodes = self.pack_branches(nodes, uploads).await?;
         }
+        let Some(mut root) = nodes.pop() else {
+            while let Some(result) = uploads.join_next().await {
+                result??;
+            }
+            return Ok(None);
+        };
+        loop {
+            let page = self.node_page(&root).await?;
+            match page.as_ref() {
+                Page::Branch(children) if children.len() == 1 => {
+                    root = root
+                        .sole
+                        .clone()
+                        .unwrap_or_else(|| Node::existing(children[0].clone()));
+                }
+                _ => break,
+            }
+        }
+        self.upload_node(&root, uploads).await?;
         while let Some(result) = uploads.join_next().await {
             result??;
         }
-        let Some(mut root) = nodes.pop() else {
-            return Ok(None);
-        };
-        // Collapse root chains after deletions, preserving internal level invariants.
-        loop {
-            let page = self.page(&root.page, &root.context()).await?;
-            match page.as_ref() {
-                Page::Branch(children) if children.len() == 1 => root = children[0].clone(),
-                _ => return Ok(Some(root.page)),
-            }
-        }
+        Ok(Some(root.child.page.clone()))
     }
     pub(super) fn apply<'a>(
         &'a self,
@@ -185,7 +296,7 @@ impl NamespaceStore {
         changes: Changes,
         prepared: &'a mut Prepared,
         uploads: &'a mut PageUploads,
-    ) -> BoxFuture<'a, Result<Vec<Child>>> {
+    ) -> BoxFuture<'a, Result<Nodes>> {
         Box::pin(async move {
             let mut digest = sha2::Sha256::new();
             for (key, value) in &changes {
@@ -201,28 +312,50 @@ impl NamespaceStore {
                 }
             }
             let (id, len) = current.as_ref().map_or(([0; 16], 0), |r| (r.id, r.len));
-            let memo = (id, len, context.clone(), digest.finalize().into());
-            if let Some(result) = prepared.get(&memo) {
-                return Ok(result.clone());
+            let memo = (id, len, digest.finalize().into());
+            if let Some(result) = prepared.get(&memo, &context)? {
+                return Ok(result);
             }
-            let page = match current {
-                Some(r) => self.page(&r, &context).await?.as_ref().clone(),
-                None => Page::Leaf(vec![]),
+            let page = match &current {
+                Some(r) => self.page(r, &context).await?,
+                None => Arc::new(Page::Leaf(vec![])),
             };
+            let existing = current.map(|page_ref| {
+                let (first, last, height) = page.bounds();
+                Node::existing(Child {
+                    first: first.into(),
+                    last: last.into(),
+                    height,
+                    page: page_ref,
+                })
+            });
+            let bounds = existing
+                .as_ref()
+                .map_or_else(Vec::new, |node| node.child.context());
             let deleting = changes.values().any(Option::is_none);
-            let result = match page {
+            let result = match page.as_ref() {
                 Page::Leaf(entries) => {
-                    let mut entries: BTreeMap<_, _> =
-                        entries.into_iter().map(|e| (e.key.clone(), e)).collect();
-                    for (key, value) in changes {
-                        if let Some(value) = value {
-                            entries.insert(key, value);
-                        } else {
-                            entries.remove(&key);
+                    let unchanged = changes.iter().all(|(key, value)| {
+                        let i = entries.partition_point(|e| &e.key < key);
+                        entries.get(i).filter(|e| &e.key == key) == value.as_ref()
+                    });
+                    if unchanged {
+                        existing.into_iter().collect()
+                    } else {
+                        let mut entries: BTreeMap<_, _> = entries
+                            .iter()
+                            .cloned()
+                            .map(|e| (e.key.clone(), e))
+                            .collect();
+                        for (key, value) in changes {
+                            if let Some(value) = value {
+                                entries.insert(key, value);
+                            } else {
+                                entries.remove(&key);
+                            }
                         }
+                        self.pack_leaves(entries.into_values().collect())?
                     }
-                    self.pack_leaves(entries.into_values().collect(), uploads)
-                        .await?
                 }
                 Page::Branch(children) => {
                     let mut groups: BTreeMap<usize, Changes> = BTreeMap::new();
@@ -233,7 +366,7 @@ impl NamespaceStore {
                         groups.entry(index).or_default().insert(key, value);
                     }
                     let mut next = Vec::new();
-                    for (i, child) in children.into_iter().enumerate() {
+                    for (i, child) in children.iter().enumerate() {
                         if let Some(changes) = groups.remove(&i) {
                             next.extend(
                                 self.apply(
@@ -246,53 +379,52 @@ impl NamespaceStore {
                                 .await?,
                             );
                         } else {
-                            next.push(child);
+                            next.push(Node::existing(child.clone()));
                         }
                     }
                     if deleting {
                         next = self.merge_neighbors(next, uploads).await?;
                     }
-                    self.pack_branches(next, uploads).await?
+                    if next.iter().map(|n| &n.child).eq(children.iter()) {
+                        existing.into_iter().collect()
+                    } else {
+                        self.pack_branches(next, uploads).await?
+                    }
                 }
             };
-            if prepared.len() >= 4096 {
-                prepared.clear();
-            }
-            prepared.insert(memo, result.clone());
+            prepared.insert(memo, bounds, result.clone());
             Ok(result)
         })
     }
-    async fn merge_neighbors(
-        &self,
-        children: Vec<Child>,
-        uploads: &mut PageUploads,
-    ) -> Result<Vec<Child>> {
-        // New child pages must be durable before examining them for a merge.
-        while let Some(result) = uploads.join_next().await {
-            result??;
-        }
-        let mut result: Vec<Child> = Vec::new();
+    async fn merge_neighbors(&self, children: Nodes, uploads: &mut PageUploads) -> Result<Nodes> {
+        let mut result: Nodes = Vec::new();
         for child in children {
             if let Some(previous) = result.last()
-                && previous.page.len as usize + child.page.len as usize <= wire::TARGET_PAGE
+                && (previous.page.is_some() || child.page.is_some())
+                && previous.child.page.len as usize + child.child.page.len as usize
+                    <= wire::TARGET_PAGE
             {
-                while let Some(result) = uploads.join_next().await {
-                    result??;
-                }
-                let left = self.page(&previous.page, &previous.context()).await?;
-                let right = self.page(&child.page, &child.context()).await?;
+                let left = self.node_page(previous).await?;
+                let right = self.node_page(&child).await?;
                 let merged = match (left.as_ref(), right.as_ref()) {
                     (Page::Leaf(a), Page::Leaf(b)) if a.len() + b.len() <= wire::LEAF_ENTRIES => {
                         Some(Page::Leaf(a.iter().chain(b).cloned().collect()))
                     }
                     (Page::Branch(a), Page::Branch(b)) if a.len() + b.len() <= wire::FANOUT => {
+                        // Unwrap pending single-child chains without uploading the
+                        // discarded wrapper; the merged branch still needs their children.
+                        for node in [previous, &child] {
+                            if let Some(sole) = &node.sole {
+                                self.upload_node(sole, uploads).await?;
+                            }
+                        }
                         Some(Page::Branch(a.iter().chain(b).cloned().collect()))
                     }
                     _ => None,
                 };
                 if let Some(page) = merged {
                     result.pop();
-                    result.push(self.save_node(page, uploads).await?);
+                    result.push(self.draft(page, None)?);
                     continue;
                 }
             }

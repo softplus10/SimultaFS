@@ -488,7 +488,7 @@ async fn indexed_missing_pages_and_failed_inode_publication_preserve_the_previou
     }
     *server.state.inode.lock().unwrap() = v.inode_name(&id).unwrap();
     f.write(0, b"local!").await.unwrap();
-    server.state.deny_inode.store(true, Ordering::SeqCst);
+    *server.state.deny_put_once.lock().unwrap() = Some(("unit/namespace/root".into(), 1));
     assert!(f.commit().await.is_err());
     assert_eq!(v.inode_etag(id).await.unwrap(), previous);
     {

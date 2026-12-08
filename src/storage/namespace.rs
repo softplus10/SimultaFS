@@ -58,7 +58,17 @@ impl PageCache {
         self.entries.push_back((key, page));
     }
 }
-type Prepared = BTreeMap<([u8; 16], u32, Vec<u8>, [u8; 32]), Vec<Child>>;
+type PreparedKey = ([u8; 16], u32, [u8; 32]);
+#[derive(Default)]
+struct Prepared {
+    entries: BTreeMap<PreparedKey, (Vec<u8>, tree::Nodes)>,
+    bytes: usize,
+}
+impl Prepared {
+    fn new() -> Self {
+        Self::default()
+    }
+}
 #[path = "metadata_tree.rs"]
 mod tree;
 type Changes = BTreeMap<String, Option<Entry>>;
@@ -121,7 +131,8 @@ struct Snapshot {
 struct Value {
     object: StoredObject,
     reference: Reference,
-    /// The immutable revision was uploaded before staging; commit only links it.
+    /// A prepared ID: external ciphertext is durable; embedded ciphertext is
+    /// published only with its leaf and needs no independent object.
     uploaded: bool,
 }
 #[derive(Clone, Default)]
@@ -223,6 +234,10 @@ impl NamespaceStore {
         )
     }
     #[cfg(test)]
+    pub(crate) fn evict_value_cache(&self) {
+        *self.inner.values.lock().unwrap() = MetadataCache::with_entries(4096);
+    }
+    #[cfg(test)]
     pub(crate) async fn physical_name(&self, key: &str) -> Result<String> {
         let relative = self.relative(key)?;
         let root = self.snapshot("maintenance").await?;
@@ -230,7 +245,30 @@ impl NamespaceStore {
             .lookup(&root.root, relative)
             .await?
             .ok_or("logical metadata missing")?;
-        Ok(self.value_key(relative, &reference))
+        if self
+            .lookup_entry(&root.root, relative)
+            .await?
+            .unwrap()
+            .inline
+            .is_empty()
+        {
+            return Ok(self.value_key(relative, &reference));
+        }
+        let mut reference = root.root.tree.unwrap();
+        let mut context = Vec::new();
+        loop {
+            let page = self.page(&reference, &context).await?;
+            match page.as_ref() {
+                Page::Leaf(_) => return Ok(self.page_key(&reference)),
+                Page::Branch(children) => {
+                    let i = children
+                        .partition_point(|c| c.first.as_str() <= relative)
+                        .saturating_sub(1);
+                    context = children[i].context();
+                    reference = children[i].page.clone();
+                }
+            }
+        }
     }
     pub fn frozen(&self, tree: Reference) -> Arc<dyn ObjectStore> {
         Arc::new(Frozen {
@@ -466,7 +504,13 @@ impl NamespaceStore {
         cache.insert(cache_key, page.clone());
         Ok(page)
     }
-    async fn object(&self, key: &str, r: &Reference, limit: usize) -> Result<Option<StoredObject>> {
+    async fn object(
+        &self,
+        root: &Root,
+        key: &str,
+        r: &Reference,
+        limit: usize,
+    ) -> Result<Option<StoredObject>> {
         if r.len as usize > limit {
             return Err("S3 object exceeds read limit".into());
         }
@@ -478,6 +522,29 @@ impl NamespaceStore {
                 return Err("namespace object length mismatch".into());
             }
             return Ok(Some((*object).clone()));
+        }
+        // Embedded ciphertext is authoritative even after both caches evict it.
+        // It has no external revision object. Resolve it from this exact pinned tree.
+        if r.len > 0 && r.len as usize <= wire::MAX_INLINE {
+            let entry = self
+                .lookup_entry(root, key)
+                .await?
+                .ok_or("namespace entry missing")?;
+            if entry.value != *r {
+                return Err("namespace revision mismatch".into());
+            }
+            if !entry.inline.is_empty() {
+                let etag = r.etag();
+                self.inner
+                    .values
+                    .lock()
+                    .unwrap()
+                    .insert(&name, &entry.inline, &etag);
+                return Ok(Some(StoredObject {
+                    bytes: entry.inline,
+                    etag,
+                }));
+            }
         }
         let object = self.inner.base.get_immutable(&name, limit).await?;
         let Some(object) = object else {
@@ -687,7 +754,10 @@ impl NamespaceStore {
                             v.as_ref().map(|v| {
                                 (
                                     v.reference.clone(),
-                                    (!v.uploaded).then(|| v.object.bytes.clone()),
+                                    (!v.uploaded
+                                        && (v.object.bytes.is_empty()
+                                            || v.object.bytes.len() > wire::MAX_INLINE))
+                                        .then(|| v.object.bytes.clone()),
                                     if v.object.bytes.len() <= wire::MAX_INLINE {
                                         v.object.bytes.clone()
                                     } else {
@@ -725,7 +795,7 @@ impl NamespaceStore {
         for (key, value) in writes {
             match value {
                 Some((reference, None, inline)) => {
-                    // Uploaded before the transaction staged it; link only.
+                    // Prepared or embedded: no separate revision PUT is needed.
                     changes.insert(
                         key.clone(),
                         Some(Entry {
@@ -951,7 +1021,7 @@ impl NamespaceStore {
         let mut trees: Vec<_> = snapshot.root.tree.clone().into_iter().collect();
         trees.extend_from_slice(roots);
         let mut visited = BTreeMap::new();
-        let mut marked_values = 0usize;
+        let mut seen_values = BTreeSet::new();
         for tree in trees {
             let mut local = BTreeSet::new();
             let mut todo = vec![(tree, vec![])];
@@ -978,10 +1048,11 @@ impl NamespaceStore {
                     Page::Leaf(entries) => {
                         for e in entries {
                             let name = self.value_key(&e.key, &e.value);
-                            if marked.insert(name) {
-                                marked_values += 1;
+                            seen_values.insert(name.clone());
+                            if e.inline.is_empty() {
+                                marked.insert(name);
                             }
-                            if marked_values > mark_limit {
+                            if seen_values.len() > mark_limit {
                                 return Err("namespace sweep object limit exceeded".into());
                             }
                         }
@@ -1080,8 +1151,8 @@ impl Transaction {
     ) -> Result<PutResult> {
         self.stage_value(key, bytes, expected, None).await
     }
-    /// Stage a revision whose immutable object is uploaded now (`None`) or was
-    /// already uploaded under `uploaded`. Conflict checks are identical.
+    /// Stage a fresh revision or replay a prepared ID. Prepared external spills
+    /// are durable; embedded values travel with the leaf. Checks are identical.
     async fn stage_value(
         &self,
         key: &str,
@@ -1207,7 +1278,7 @@ impl ObjectStore for NamespaceStore {
             let key = self.relative(key)?;
             let snapshot = self.read_snapshot("get").await?;
             match self.lookup(&snapshot.root, key).await? {
-                Some(r) => self.object(key, &r, limit).await,
+                Some(r) => self.object(&snapshot.root, key, &r, limit).await,
                 None => Ok(None),
             }
         })
@@ -1351,7 +1422,11 @@ impl ObjectStore for Transaction {
                 }
             }
             match self.original(relative).await? {
-                Some(r) => self.owner.object(relative, &r, limit).await,
+                Some(r) => {
+                    self.owner
+                        .object(&self.snapshot.root, relative, &r, limit)
+                        .await
+                }
                 None => Ok(None),
             }
         })
@@ -1473,9 +1548,9 @@ impl Transaction {
     }
 }
 
-/// A namespace write recorded outside any transaction. A put has already
-/// uploaded its immutable revision; replay stages only the reference and repeats
-/// the transaction's own conflict and resource checks.
+/// A namespace write recorded outside any transaction. External spills finish
+/// uploading before replay; embedded ciphertext stays local until the leaf PUT.
+/// Replay repeats the transaction's own conflict and resource checks.
 #[derive(Clone)]
 pub(crate) enum PreparedWrite {
     Put {
@@ -1494,10 +1569,10 @@ struct PreuploadState {
     writes: Vec<PreparedWrite>,
     staged: BTreeMap<String, Option<StoredObject>>,
 }
-/// Records a publication's namespace writes while uploading their immutable
-/// revisions immediately. Nothing becomes visible until a transaction replays
-/// the writes and its root CAS succeeds; an abandoned upload is an unreferenced
-/// revision, as after any failed CAS, and offline GC reclaims it.
+/// Prepares namespace writes outside the shared commit lane. Only external
+/// spills upload immediately; compact values are embedded in the final COW leaf.
+/// Nothing becomes visible until replay and root CAS. Abandoned external uploads
+/// remain unreachable and are reclaimed by exclusive offline GC.
 pub(crate) struct Preupload {
     owner: NamespaceStore,
     state: Mutex<PreuploadState>,
@@ -1513,7 +1588,7 @@ impl NamespaceStore {
     }
 }
 impl Preupload {
-    /// Wait for every revision upload; only then may the writes be staged.
+    /// Wait for external spills; compact values require no standalone upload.
     pub(crate) async fn finish(&self) -> Result<Vec<PreparedWrite>> {
         let mut uploads = self.uploads.lock().await;
         while let Some(result) = uploads.join_next().await {
@@ -1625,44 +1700,46 @@ impl ObjectStore for Preupload {
                 len: bytes.len() as u32,
             };
             let etag = reference.etag();
-            let name = self.owner.value_key(&relative, &reference);
-            let owner = self.owner.clone();
-            let logical_key = key.to_owned();
-            let upload = bytes.clone();
-            let cached_etag = etag.clone();
-            let mut uploads = self.uploads.lock().await;
-            uploads.spawn(async move {
-                let uploaded = owner
-                    .inner
-                    .base
-                    .put_immutable(&name, upload.clone())
-                    .await
-                    .map_err(|source| {
-                        Box::new(RevisionUploadFailure {
-                            key: logical_key.clone(),
-                            source,
-                        }) as ConnectionError
-                    })?;
-                match uploaded {
-                    PutResult::Applied(_) => {
-                        owner
-                            .inner
-                            .values
-                            .lock()
-                            .unwrap()
-                            .insert(&name, &upload, &cached_etag);
-                        Ok(())
+            if bytes.is_empty() || bytes.len() > wire::MAX_INLINE {
+                let name = self.owner.value_key(&relative, &reference);
+                let owner = self.owner.clone();
+                let logical_key = key.to_owned();
+                let upload = bytes.clone();
+                let cached_etag = etag.clone();
+                let mut uploads = self.uploads.lock().await;
+                uploads.spawn(async move {
+                    let uploaded = owner
+                        .inner
+                        .base
+                        .put_immutable(&name, upload.clone())
+                        .await
+                        .map_err(|source| {
+                            Box::new(RevisionUploadFailure {
+                                key: logical_key.clone(),
+                                source,
+                            }) as ConnectionError
+                        })?;
+                    match uploaded {
+                        PutResult::Applied(_) => {
+                            owner
+                                .inner
+                                .values
+                                .lock()
+                                .unwrap()
+                                .insert(&name, &upload, &cached_etag);
+                            Ok(())
+                        }
+                        PutResult::Conflict => Err(Box::new(RevisionUploadFailure {
+                            key: logical_key,
+                            source: "immutable namespace value collision".into(),
+                        }) as ConnectionError),
                     }
-                    PutResult::Conflict => Err(Box::new(RevisionUploadFailure {
-                        key: logical_key,
-                        source: "immutable namespace value collision".into(),
-                    }) as ConnectionError),
+                });
+                if uploads.len() >= 4 {
+                    uploads.join_next().await.unwrap()??;
                 }
-            });
-            if uploads.len() >= 4 {
-                uploads.join_next().await.unwrap()??;
+                drop(uploads);
             }
-            drop(uploads);
             self.record(
                 PreparedWrite::Put {
                     key: key.to_owned(),
@@ -1755,7 +1832,11 @@ impl ObjectStore for Frozen {
             }
             let relative = self.owner.relative(key)?;
             match self.owner.lookup(&self.snapshot.root, relative).await? {
-                Some(r) => self.owner.object(relative, &r, limit).await,
+                Some(r) => {
+                    self.owner
+                        .object(&self.snapshot.root, relative, &r, limit)
+                        .await
+                }
                 None => Ok(None),
             }
         })

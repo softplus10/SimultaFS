@@ -1,7 +1,7 @@
 # Clustered inode table implementation
 
 Status: implemented on `codex/clustered-inode-btree` for disposable-volume testing.
-Header v8, inode v13 and namespace v3 are a breaking format, with no migration.
+Header v9, inode v13 and namespace v4 are a breaking format, with no migration.
 The production Drive volume remains unchanged. PR #11 (`1d06e46`) is the
 cache/batched READDIRPLUS baseline; comparisons retain its byte budgets and TTL.
 
@@ -110,10 +110,13 @@ GET counts by root/page/revision/data, transferred bytes, latency, CPU and peak
 memory. For writes, record PUT counts/bytes, root conflicts, and physical bytes
 retained before GC after repeated metadata changes and fsync, including snapshots.
 
-Both the earlier radix prototype (`f1b10e0`) and this B+Tree implementation retain
-external immutable revision copies even for embedded values. This deliberately
-keeps upload failure handling, GC accounting and fallback reads unchanged; it
-does **not** remove their PUTs. COW still adds write/storage amplification.
+The initial v8/namespace-v3 implementation retained duplicate external copies.
+Header v9/namespace v4 instead treats embedded bytes as canonical, with cache-miss
+reads tied to the pinned tree. External spills retain one immutable object.
+Draft planning avoids uploading intermediate merge pages, unrelated sparse siblings
+and collapsed one-child wrappers. The 16 KiB target is retained after an 8 KiB control; smaller pages saved
+more bytes but increased first-list GETs. Physical identity, not root/child position,
+controls prepared-node reuse after CAS conflicts, with child bounds still checked.
 The old prototype results are in [the historical benchmark](../benchmarks/packed-inode-prototype-2026-12-08.md).
 The new implementation rejects older formats. No migration or production
 reformat is performed.
@@ -128,7 +131,7 @@ indexing and copying embedded inode headers both contribute. This is a read/writ
 tradeoff, not an overall performance win. See the
 [measured workloads](../benchmarks/clustered-inode-btree-2026-12-08.md).
 
-Further write work should examine the page-size target, avoiding duplicate revision
-copies, and removing unnecessary namespace indirection for already immutable
-auxiliary pages. Each needs separate GC/failure/consistency validation; none is
-assumed safe or included implicitly in these results.
+The [write-amplification follow-up](../benchmarks/metadata-write-amplification-2026-12-08.md)
+measures canonical embedded values, deferred COW planning and the 16 KiB target.
+Removing namespace indirection for already immutable auxiliary pages remains future
+work and would require separate GC/failure/consistency validation.

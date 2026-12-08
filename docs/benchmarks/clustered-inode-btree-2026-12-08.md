@@ -1,5 +1,7 @@
 # Clustered inode B+Tree on disposable MinIO (2026-12-08)
 
+Historical v8/namespace-v3 results. See the [write-amplification follow-up](metadata-write-amplification-2026-12-08.md) for the current v9/namespace-v4 implementation.
+
 The ordered global metadata tree and immutable birth-directory placement reduce
 cold attribute scans even with 10,000 unrelated files. This is a breaking-format
 implementation, tested on disposable volumes only. The existing Drive volume and
