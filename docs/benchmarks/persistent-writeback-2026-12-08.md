@@ -1,97 +1,98 @@
-# Encrypted persistent writeback: MinIO/FUSE (2026-12-08)
+# Encrypted WAL and local namespace: MinIO/FUSE (2026-12-08)
 
-This comparison uses a disposable localhost MinIO bucket and unique test prefixes.
-Both clients are unoptimized debug builds with default features, two upload slots,
-eight S3 request slots, a 20-second metadata TTL, a 2,000 ms writeback delay and a
-32-file batch limit. The pending queue resides on the host's XFS filesystem;
-it is not tmpfs. Compilation and other test suites were stopped during this run.
-Production gateway configuration and Drive data were not changed.
+A disposable localhost MinIO bucket and unique prefixes were used. Both binaries
+are default-feature debug builds, with two upload slots, eight S3 request slots,
+a 20-second metadata TTL, a 2,000 ms background delay and a 32-file batch limit.
+The encrypted queue is on host XFS, not tmpfs. No compilation or other test suite
+ran during measurement. Production gateway and Drive data were untouched.
 
-The baseline is `dc56b9f`, whose runtime source matches merged main `4cdc8c6`.
-The new client enables a 64 MiB encrypted persistent queue. The synthetic input is
-96 files of 4,096 bytes, copied using ordinary `cp -a`, followed by fsync of every
-file. Startup, format, crash checks and remount verification are outside the copy
-counters. Every file is checked byte for byte after a normal unmount/remount.
-Counts include actual HTTP attempts; upload bytes count request bodies, excluding
-headers. This is a single local sample, not a throughput or tail-latency guarantee.
-Tree IDs and timer grouping can change page counts between runs.
+The baseline runtime matches merged main `4cdc8c6` (`dc56b9f` control binary).
+The candidate enables a 64 MiB encrypted WAL and local namespace acknowledgement.
+Input: 96 files of 4,096 bytes, copied by ordinary `cp -a`, then explicitly fsynced.
+Format, startup, crash checks and remount verification are outside copy counters.
+Every file is verified after remount. Counts include actual HTTP attempts; bytes
+are uploaded bodies, excluding HTTP headers. Timer grouping and random tree IDs
+change page counts. This is one matched local sample, not a latency guarantee.
 
-| Metric | Baseline | Persistent queue + shared packs |
+| Metric | Main baseline | Encrypted WAL + local namespace |
 | --- | ---: | ---: |
-| Data pack PUTs | 96 | 17 |
-| Namespace root PUTs | 100 | 115 |
-| Namespace page PUTs | 258 | 296 |
-| GETs | 2 | 2 |
-| All HTTP requests | 456 | 430 |
-| Data pack body bytes | 397,056 | 397,056 |
-| All request body bytes | 2,578,497 | 2,806,791 |
-| Copy seconds | 27.694 | 37.917 |
-| Final fsync seconds | 1.440 | 1.693 |
-| Copy + fsync seconds | 29.134 | 39.610 |
+| Data object PUTs | 96 | 96 |
+| Namespace root PUT attempts | 99 | 10 |
+| Namespace page PUTs | 239 | 34 |
+| GETs | 2 | 0 |
+| All HTTP requests | 436 | 140 |
+| Upload body bytes | 2,320,282 | 680,403 |
+| Copy seconds | 26.079 | 21.358 |
+| Final fsync seconds | 1.414 | 2.937 |
+| Copy + fsync seconds | 27.493 | 24.294 |
 
-Data PUTs fell 82.3% and total HTTP requests
-fell 5.7%. Upload bodies increased
-8.9%, and completion took
-36.0% longer.
-This feature adds crash recovery and reduces data PUTs; the sample does not show
-an overall copy-speed improvement. Durable checkpoints add local file/directory
-syncs. Delaying data across independent CREATE operations also separates some
-publications that previously shared a namespace commit, increasing root/COW work.
-The copy remains dominated by metadata and durability costs. This run does not
-measure separate causal timings for each source of overhead or predict Drive speed.
+Requests fell 67.9% and upload body bytes fell
+70.7%. Visible copy time fell
+18.1%; copy plus remote fsync fell
+11.6%. The candidate
+leaves more work for final fsync; copy completion is a local durability boundary,
+not proof of remote publication. Local WAL work and one data upload per inode
+remain. This sample does not separately attribute all remaining CPU/disk costs.
 
-A deterministic library regression stages 32 files of 4 KiB before draining the
-shared writer and verifies **one pack PUT and one root CAS**, including all contents.
-Another regression verifies that exact-64-KiB writes do not upload prematurely.
-Real `cp` groups fewer files because CREATE calls still await remote publication
-and the background timer can expire before 32 files accumulate.
+## Phase counters and earlier iteration
 
-## Crash and conflict checks
+The baseline copy phase used 436 requests; final fsync
+used 0. The candidate copy phase used
+127 requests and final fsync used
+13. Both candidate phases used zero GETs. A clean
+barrier uses the single worker's completed-publication ordering instead of reading
+the root again. Pending changes still publish and validate through root CAS.
 
-The same real MinIO/FUSE script passes all of these before measuring the copy:
+An earlier WAL iteration used 239 requests, including 95 GETs, and took 26.46 s
+including fsync. Those GETs were primarily redundant clean barriers, not the
+steady-state copy path. A separate regression verifies cached-page writes need
+no synchronous root GET in local mode and that a later CAS cannot overwrite a
+foreign edit. The original PR iteration (`1753ac8`) instead shared packs across
+files and took 39.61 s for copy+fsync. That upload policy was canceled; its old
+17-pack result is not a claim about this implementation. New objects stay within
+one inode, so the candidate correctly performs 96 data PUTs.
 
-- An accepted 4 KiB file has an encrypted local record and zero data PUTs; SIGKILL
-  terminates the client before publication. A separate mounted client commits an
-  independent file. Recovery preserves both files and uploads the pending file
-  with one pack PUT and one root CAS. The recovery/read sample uses ten requests.
-- A second restart performs no duplicate data upload.
-- After another crash, a separate client changes the same inode. Recovery exits
-  before mounting, performs no PUT and retains the encrypted local intent. The
-  foreign client's bytes remain unchanged.
+## Correctness checks
 
-Sixteen targeted library regressions also cover a lost local ACK, preserving a
-newer foreign size/cache generation, disjoint rebase followed by restart, sparse
-shrink/extend history, shared-upload failures, destination binding/authentication,
-exclusive cache ownership, pending-byte quotas and failed directory syncs that
-must retain the previous acknowledged record. Unpublished clone/share construction
-must not create recovery records.
+The same real MinIO/FUSE script verifies:
 
-The crash model is process SIGKILL and injected I/O failures, not physical host
-power loss. Power-loss durability requires working file/directory fsync and storage
-that honors it. Explicit fsync still waits for the S3 root CAS; it does not prove
-that a writeback gateway has flushed data to Drive. Pending records are removed
-at the existing successful S3 publication boundary.
+- SIGKILL after a durable 4 KiB write, before its first data upload, with pending
+  directory/inode creation recovered too; an independent client's commit survives.
+- Recovery uses one data PUT; a second restart does not replay it again.
+- A same-inode remote edit isolates the file and retains encrypted pending bytes;
+  another pending file recovers and new healthy writes continue on the same mount.
+- Two persistent clients concurrently create files from the same root. All eight
+  independent data files survive; same-name creation is isolated to one client.
+  This run observes one failed root CAS, followed by successful revalidation.
+- Ordinary copy, explicit synchronization, normal shutdown and exact remount reads.
+
+Library coverage includes WAL grouping with rollback of one failed job, local
+acknowledgement before root CAS, mixed link/rename/unlink replay, restart recovery,
+backend failure without blocking unrelated admission, conflict persistence,
+remote cached-page conflicts, sparse writes, quotas, identity/authentication,
+upload failures and lost acknowledgements. Legacy multi-inode packs are explicitly
+constructed to verify GC keeps them until the last reference is removed, although
+new uploads no longer create them.
+
+The crash model is SIGKILL and injected I/O errors, not physical host power loss.
+Fsync still relies on the S3 gateway's acknowledgement contract; it does not prove
+that a deferred gateway has flushed to Drive. Online GC remains a separate design.
 
 ## Reproduction
 
-Build baseline and candidate separately and verify the executables before copying
-them to stable paths. Do not let a shared target directory substitute an older
-unhashed executable for the intended build. SHA-256 of the measured binaries:
+Keep binaries in separate stable paths and verify hashes. Measured binaries:
 
 - Baseline: `d9f9a6a85aeac4df3941ba9964e804ff2091a16e6328c9ea149d77f4a130e30d`
-- Candidate: `c1620fa71f8fe23c505ceba5a0e48c7d083abf600ffbda687fc76b511af1abea`
-
-With an existing disposable localhost MinIO bucket and its `S3_*` environment:
+- Candidate: `1ed221d13aee89ec3a6c5cd4b83e2bbf6dd978b04f1e2c637374941b06bb2c25`
 
 ```sh
 python3 scripts/check-persistent-writeback.py \
   --binary /private/candidate/simultafs \
   --baseline-binary /private/baseline/simultafs \
   --password-file /private/test-password \
-  --work-dir /tmp/pwb-unique-run \
-  --output /tmp/pwb-result.json --files 96
+  --work-dir /tmp/pwb-unique-run --output /tmp/pwb-result.json --files 96
 ```
 
-See [configuration and recovery semantics](../encrypted-writeback.md). The script
-also runs in S3/FUSE CI without a baseline binary to verify crash recovery,
-intervening-client behavior, exact contents and cross-file packing.
+A disposable localhost MinIO bucket and `S3_*` credentials are required. The
+script also runs in S3/FUSE CI without a control binary. See
+[configuration and recovery semantics](../encrypted-writeback.md).

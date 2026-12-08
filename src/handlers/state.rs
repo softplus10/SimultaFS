@@ -65,6 +65,12 @@ impl S3Filesystem {
                 polling.poll_once().await;
             }
         });
+        if volume.local_namespace_enabled() {
+            let recovered = runtime.block_on(volume.recover_persistent_writeback(&cache))?;
+            log::info!(
+                "recovered {recovered} encrypted pending file generations; conflicts remain isolated"
+            );
+        }
         Ok(Self {
             volume,
             runtime,
@@ -409,7 +415,12 @@ impl S3Filesystem {
 
     pub(super) fn commit(&self, fh: FileHandle) -> Result<(), Error> {
         let (id, _session) = self.writeback_handle(fh)?;
-        self.runtime.block_on(self.writeback.sync(id))
+        self.volume.check_file_usable(id)?;
+        self.runtime.block_on(self.writeback.sync(id))?;
+        if self.volume.local_namespace_enabled() {
+            self.runtime.block_on(self.commits.barrier())?;
+        }
+        self.volume.check_file_usable(id)
     }
 
     fn writeback_handle(&self, fh: FileHandle) -> Result<([u8; 16], Session), Error> {

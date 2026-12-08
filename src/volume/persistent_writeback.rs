@@ -29,6 +29,7 @@ use zeroize::{Zeroize, Zeroizing};
 pub const SMALL_FILE_LIMIT: usize = 64 * 1024;
 const MAX_RECORD: usize = 256 * 1024;
 const MAX_ENTRIES: usize = 65_536;
+const MAX_ENVELOPE: usize = 128 * 1024 * 1024;
 const MARKER: u16 = 0xb001;
 const MAGIC: &[u8; 8] = b"SMTFSWJ1";
 const MARKER_MAGIC: &[u8; 8] = b"SMTFSWB1";
@@ -41,8 +42,8 @@ pub struct Options {
     pub destination: String,
     pub max_bytes: u64,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Receipt {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Receipt {
     pub inode: Id,
     pub intent: Id,
     pub sequence: u64,
@@ -117,29 +118,56 @@ impl Intent {
         }
     }
 }
-struct Descriptor {
-    receipt: Receipt,
-    len: u64,
-    // A failed directory sync must never authorize retiring an older ACKed record.
-    durable: bool,
+mod database;
+use database::{Database, delete, get, put};
+use rusqlite::{OptionalExtension, params};
+pub(super) const DATA: i64 = 1;
+pub(super) const NAMESPACE: i64 = 2;
+pub(super) const PACK: i64 = 3;
+pub(super) const CONFLICT: i64 = 4;
+pub(super) const META: i64 = 5;
+
+struct Cipher {
+    key: SecretKey,
+    aad: Vec<u8>,
 }
-#[derive(Default)]
-struct State {
-    files: BTreeMap<Id, Descriptor>,
-    latest: BTreeMap<Id, Receipt>,
-    sequences: BTreeMap<Id, u64>,
-    owners: BTreeMap<Id, Id>,
-    memory: Option<super::resources::Memory>,
-    bytes: u64,
+impl Cipher {
+    fn seal(&self, name: &str, plain: &[u8]) -> Result<Vec<u8>> {
+        let mut region =
+            encryption::region(encryption::algorithm(encryption::XCHACHA20_POLY1305)?)?;
+        let mut aad = self.aad.clone();
+        aad.extend_from_slice(name.as_bytes());
+        encryption::seal(&mut region, &self.key, &aad, plain)?;
+        let mut bytes = MAGIC.to_vec();
+        bytes.extend(postcard::to_allocvec(&region).map_err(|e| Error::Other(e.into()))?);
+        if bytes.len() > MAX_ENVELOPE {
+            return Err(Error::TooLarge);
+        }
+        Ok(bytes)
+    }
+    fn open(&self, name: &str, bytes: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+        if bytes.len() > MAX_ENVELOPE || !bytes.starts_with(MAGIC) {
+            return Err(Error::Invalid);
+        }
+        let region: SealedRegion =
+            postcard::from_bytes(&bytes[8..]).map_err(|e| Error::Other(e.into()))?;
+        if region.algorithm != encryption::algorithm(encryption::XCHACHA20_POLY1305)? {
+            return Err(Error::Invalid);
+        }
+        let mut aad = self.aad.clone();
+        aad.extend_from_slice(name.as_bytes());
+        Ok(encryption::open(&region, &self.key, &aad)?)
+    }
 }
 pub struct Journal {
     directory: PathBuf,
     _lock: File,
-    dir: File,
-    key: SecretKey,
-    aad: Vec<u8>,
-    max_bytes: u64,
-    state: Mutex<State>,
+    cipher: Cipher,
+    db: Database,
+    client: std::sync::OnceLock<Id>,
+    blocked: Mutex<BTreeMap<Id, String>>,
+    uploaded: Mutex<std::collections::BTreeSet<Id>>,
+    failed_namespace: Mutex<std::collections::BTreeSet<u64>>,
     ready: std::sync::atomic::AtomicBool,
     recovery: tokio::sync::Mutex<()>,
     #[cfg(test)]
@@ -159,111 +187,63 @@ fn secure_file(path: &Path) -> Result<File> {
         || m.nlink() != 1
     {
         return Err(Error::Other(
-            "writeback files must be private, regular, singly linked files owned by this user"
-                .into(),
+            "writeback files must be private regular singly linked files owned by this user".into(),
         ));
     }
     Ok(file)
 }
+fn read_private(path: &Path) -> Result<Vec<u8>> {
+    let mut bytes = vec![];
+    secure_file(path)?
+        .take(MAX_RECORD as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_RECORD {
+        return Err(Error::TooLarge);
+    }
+    Ok(bytes)
+}
+fn atomic_create(directory: &Path, dir: &File, path: &Path, bytes: &[u8]) -> Result<()> {
+    let temp = directory.join(format!(
+        "{}.tmp",
+        uuid::Uuid::from_bytes(crypto::random_uuid()?).simple()
+    ));
+    let result = (|| -> Result<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&temp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        let old =
+            std::ffi::CString::new(temp.as_os_str().as_bytes()).map_err(|_| Error::Invalid)?;
+        let new =
+            std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|_| Error::Invalid)?;
+        if unsafe {
+            libc::renameat2(
+                libc::AT_FDCWD,
+                old.as_ptr(),
+                libc::AT_FDCWD,
+                new.as_ptr(),
+                libc::RENAME_NOREPLACE,
+            )
+        } != 0
+        {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        dir.sync_all()?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(temp);
+    }
+    result
+}
+fn id_string(id: Id) -> String {
+    uuid::Uuid::from_bytes(id).simple().to_string()
+}
 impl Journal {
-    fn path(&self, id: &Id) -> PathBuf {
-        self.directory
-            .join(format!("{}.pending", uuid::Uuid::from_bytes(*id).simple()))
-    }
-    fn seal(&self, name: &str, plain: &[u8]) -> Result<Vec<u8>> {
-        let mut region =
-            encryption::region(encryption::algorithm(encryption::XCHACHA20_POLY1305)?)?;
-        let mut aad = self.aad.clone();
-        aad.extend_from_slice(name.as_bytes());
-        encryption::seal(&mut region, &self.key, &aad, plain)?;
-        let mut bytes = MAGIC.to_vec();
-        bytes.extend(postcard::to_allocvec(&region).map_err(|e| Error::Other(e.into()))?);
-        if bytes.len() > MAX_RECORD {
-            return Err(Error::TooLarge);
-        }
-        Ok(bytes)
-    }
-    fn open(&self, name: &str, bytes: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
-        if bytes.len() > MAX_RECORD || !bytes.starts_with(MAGIC) {
-            return Err(Error::Invalid);
-        }
-        let region: SealedRegion =
-            postcard::from_bytes(&bytes[8..]).map_err(|e| Error::Other(e.into()))?;
-        if region.algorithm != encryption::algorithm(encryption::XCHACHA20_POLY1305)? {
-            return Err(Error::Invalid);
-        }
-        let mut aad = self.aad.clone();
-        aad.extend_from_slice(name.as_bytes());
-        Ok(encryption::open(&region, &self.key, &aad)?)
-    }
-    fn read(&self, path: &Path) -> Result<Vec<u8>> {
-        let mut bytes = vec![];
-        secure_file(path)?
-            .take(MAX_RECORD as u64 + 1)
-            .read_to_end(&mut bytes)?;
-        if bytes.len() > MAX_RECORD {
-            return Err(Error::TooLarge);
-        }
-        Ok(bytes)
-    }
-    fn atomic_create(&self, path: &Path, bytes: &[u8]) -> Result<()> {
-        let temp = self.directory.join(format!(
-            "{}.tmp",
-            uuid::Uuid::from_bytes(crypto::random_uuid()?).simple()
-        ));
-        let result = (|| {
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .custom_flags(libc::O_NOFOLLOW)
-                .open(&temp)?;
-            file.write_all(bytes)?;
-            file.sync_all()?;
-            // Fresh UUID destinations never replace a previously acknowledged intent.
-            let old =
-                std::ffi::CString::new(temp.as_os_str().as_bytes()).map_err(|_| Error::Invalid)?;
-            let new =
-                std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|_| Error::Invalid)?;
-            if unsafe {
-                libc::renameat2(
-                    libc::AT_FDCWD,
-                    old.as_ptr(),
-                    libc::AT_FDCWD,
-                    new.as_ptr(),
-                    libc::RENAME_NOREPLACE,
-                )
-            } != 0
-            {
-                return Err(std::io::Error::last_os_error().into());
-            }
-            #[cfg(test)]
-            if self
-                .fail_checkpoint_sync
-                .swap(false, std::sync::atomic::Ordering::SeqCst)
-            {
-                return Err(Error::Other(
-                    "injected checkpoint directory sync failure".into(),
-                ));
-            }
-            self.dir.sync_all()?;
-            Ok(())
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(temp);
-        }
-        result
-    }
-    fn load_intent(&self, id: &Id) -> Result<Intent> {
-        let name = format!("{}.pending", uuid::Uuid::from_bytes(*id).simple());
-        let plain = self.open(&name, &self.read(&self.path(id))?)?;
-        let intent: Intent = postcard::from_bytes(&plain).map_err(|e| Error::Other(e.into()))?;
-        intent.validate()?;
-        if intent.intent != *id {
-            return Err(Error::Invalid);
-        }
-        Ok(intent)
-    }
     fn build(volume: &Volume, options: Options) -> Result<Arc<Self>> {
         if options.destination.is_empty()
             || options.destination.len() > 4096
@@ -277,17 +257,17 @@ impl Journal {
                 .mode(0o700)
                 .create(&options.directory)?;
         }
-        let meta = fs::symlink_metadata(&options.directory)?;
-        if !meta.is_dir()
-            || meta.file_type().is_symlink()
-            || meta.uid() != unsafe { libc::geteuid() }
-            || meta.mode() & 0o077 != 0
+        let m = fs::symlink_metadata(&options.directory)?;
+        if !m.is_dir()
+            || m.file_type().is_symlink()
+            || m.uid() != unsafe { libc::geteuid() }
+            || m.mode() & 0o077 != 0
         {
-            return Err(Error::Other("writeback directory must be a real private directory owned by this user (chmod 700)".into()));
+            return Err(Error::Other(
+                "writeback directory must be private and owned by this user (chmod 700)".into(),
+            ));
         }
         let directory = options.directory.canonicalize()?;
-        // Persist the directory itself, including any parents newly created by
-        // the CLI, before acknowledging files inside it.
         for parent in directory.ancestors() {
             File::open(parent)?.sync_all()?;
         }
@@ -300,14 +280,7 @@ impl Journal {
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW)
             .open(directory.join(".lock"))?;
-        let m = lock.metadata()?;
-        if !m.is_file()
-            || m.uid() != unsafe { libc::geteuid() }
-            || m.mode() & 0o077 != 0
-            || m.nlink() != 1
-        {
-            return Err(Error::Invalid);
-        }
+        secure_file(&directory.join(".lock"))?;
         if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
             return Err(Error::Other(
                 "writeback cache is already in use by another process".into(),
@@ -318,15 +291,59 @@ impl Journal {
             postcard::to_allocvec(&(volume.fs_id, &volume.prefix, &options.destination))
                 .map_err(|e| Error::Other(e.into()))?,
         );
-        let key = kdf::derive(&volume.master, &volume.fs_id, kdf::Purpose::LocalWriteback)?;
+        let cipher = Cipher {
+            key: kdf::derive(&volume.master, &volume.fs_id, kdf::Purpose::LocalWriteback)?,
+            aad,
+        };
+        let meta = directory.join("cache.meta");
+        if meta.exists() {
+            if cipher.open("cache.meta", &read_private(&meta)?)?.as_slice()
+                != b"SimultaFS encrypted writeback v1"
+            {
+                return Err(Error::Invalid);
+            }
+        } else {
+            for entry in fs::read_dir(&directory)? {
+                let n = entry?.file_name();
+                let n = n.to_str().ok_or(Error::Invalid)?;
+                if n != ".lock" && !is_temp(n) {
+                    return Err(Error::Other(
+                        "uninitialized writeback directory is not empty".into(),
+                    ));
+                }
+            }
+            atomic_create(
+                &directory,
+                &dir,
+                &meta,
+                &cipher.seal("cache.meta", b"SimultaFS encrypted writeback v1")?,
+            )?;
+        }
+        let path = directory.join("pending.sqlite");
+        if !path.exists() {
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&path)?;
+        }
+        for name in ["pending.sqlite", "pending.sqlite-wal", "pending.sqlite-shm"] {
+            let path = directory.join(name);
+            if path.exists() {
+                secure_file(&path)?;
+            }
+        }
+        let db = Database::open(&path, options.max_bytes)?;
         let journal = Arc::new(Self {
             directory,
             _lock: lock,
-            dir,
-            key,
-            aad,
-            max_bytes: options.max_bytes,
-            state: Mutex::default(),
+            cipher,
+            db,
+            client: std::sync::OnceLock::new(),
+            blocked: Mutex::default(),
+            uploaded: Mutex::default(),
+            failed_namespace: Mutex::default(),
             ready: std::sync::atomic::AtomicBool::new(false),
             recovery: tokio::sync::Mutex::new(()),
             #[cfg(test)]
@@ -334,185 +351,247 @@ impl Journal {
             #[cfg(test)]
             fail_checkpoint_sync: std::sync::atomic::AtomicBool::new(false),
         });
-        journal.state.lock().unwrap().memory = Some(volume.resources.memory(0)?);
-        let _scan_memory = volume.resources.work_memory(4 * MAX_RECORD as u64)?;
-        let meta = journal.directory.join("cache.meta");
-        if meta.exists() {
-            let plain = journal.open("cache.meta", &journal.read(&meta)?)?;
-            if plain.as_slice() != b"SimultaFS encrypted writeback v1" {
+        journal.validate()?;
+        let mut legacy = vec![];
+        let mut temps = vec![];
+        for entry in fs::read_dir(&journal.directory)? {
+            let entry = entry?;
+            let n = entry.file_name();
+            let name = n.to_str().ok_or(Error::Invalid)?;
+            if matches!(
+                name,
+                ".lock"
+                    | "cache.meta"
+                    | "pending.sqlite"
+                    | "pending.sqlite-wal"
+                    | "pending.sqlite-shm"
+            ) {
+                continue;
+            }
+            if is_temp(name) {
+                secure_file(&entry.path())?;
+                temps.push(entry.path());
+                continue;
+            }
+            let key = name
+                .strip_suffix(".pending")
+                .filter(|s| s.len() == 32)
+                .ok_or(Error::Invalid)?;
+            let id = uuid::Uuid::parse_str(key)
+                .map_err(|_| Error::Invalid)?
+                .into_bytes();
+            let bytes = read_private(&entry.path())?;
+            let plain = journal.cipher.open(name, &bytes)?;
+            let intent: Intent =
+                postcard::from_bytes(&plain).map_err(|e| Error::Other(e.into()))?;
+            intent.validate()?;
+            if intent.intent != id {
                 return Err(Error::Invalid);
             }
-        } else {
-            // Never adopt a nonempty directory from another application or lose old intents.
-            for e in fs::read_dir(&journal.directory)? {
-                let e = e?;
-                let name = e.file_name();
-                let n = name.to_str().ok_or(Error::Invalid)?;
-                if n != ".lock" && !is_temp(n) {
-                    return Err(Error::Other(
-                        "uninitialized writeback directory is not empty".into(),
-                    ));
-                }
-            }
-            journal.atomic_create(
-                &meta,
-                &journal.seal("cache.meta", b"SimultaFS encrypted writeback v1")?,
-            )?;
-        }
-        let mut state = journal.state.lock().unwrap();
-        let mut obsolete = vec![];
-        for e in fs::read_dir(&journal.directory)? {
-            let e = e?;
-            let name = e.file_name();
-            let n = name.to_str().ok_or(Error::Invalid)?;
-            if n == ".lock" || n == "cache.meta" {
-                continue;
-            }
-            if is_temp(n) {
-                obsolete.push(e.path());
-                continue;
-            }
-            let id = n
-                .strip_suffix(".pending")
-                .filter(|v| v.len() == 32)
-                .and_then(|v| uuid::Uuid::parse_str(v).ok())
-                .ok_or(Error::Invalid)?
-                .into_bytes();
-            if state.files.len() >= MAX_ENTRIES {
+            legacy.push((entry.path(), intent, bytes));
+            if legacy.len() > MAX_ENTRIES {
                 return Err(Error::TooLarge);
             }
-            account(&mut state, 1024)?;
-            let intent = journal.load_intent(&id)?;
-            let len = fs::metadata(e.path())?.len();
-            state.bytes = state.bytes.checked_add(len).ok_or(Error::TooLarge)?;
-            if state.bytes > journal.max_bytes {
-                return Err(Error::NoSpace);
-            }
-            let receipt = intent.receipt();
-            if let Some(old) = state.latest.get(&receipt.inode)
-                && old.sequence == receipt.sequence
-            {
-                return Err(Error::Other("duplicate writeback sequence".into()));
-            }
-            if state
-                .latest
-                .get(&receipt.inode)
-                .is_none_or(|r| r.sequence < receipt.sequence)
-            {
-                state.latest.insert(receipt.inode, receipt);
-            }
-            let seq = state.sequences.entry(receipt.inode).or_default();
-            *seq = (*seq).max(receipt.sequence);
-            state.files.insert(
-                id,
-                Descriptor {
-                    receipt,
-                    len,
-                    durable: true,
-                },
-            );
         }
-        // All persistent records are authenticated before any cleanup or S3 write.
-        for p in obsolete {
-            secure_file(&p)?;
-            fs::remove_file(p)?;
+        // Authenticate every legacy record before atomically importing any of them.
+        if !legacy.is_empty() {
+            let values = legacy
+                .iter()
+                .map(|(_, i, b)| (i.receipt(), b.clone()))
+                .collect::<Vec<_>>();
+            journal.db.call(move |tx| {
+                for (r, cipher) in values {
+                    let key = id_string(r.intent);
+                    if get(tx, DATA, &key)?.is_none() {
+                        put(tx, DATA, &key, &cipher)?;
+                        tx.execute(
+                            "INSERT INTO intents(id,inode,sequence,owner) VALUES(?,?,?,NULL)",
+                            params![key, r.inode.as_slice(), r.sequence],
+                        )?;
+                    }
+                }
+                Ok(())
+            })?;
         }
-        journal.dir.sync_all()?;
-        journal.ready.store(
-            state.latest.is_empty(),
-            std::sync::atomic::Ordering::Release,
-        );
-        drop(state);
+        let client = journal.with_db(|j, tx| {
+            if let Some(bytes) = get(tx, META, "client")? {
+                let value: Id = j.decode(META, "client", &bytes)?;
+                return Ok(value);
+            }
+            let id = crypto::random_uuid()?;
+            j.put_record(tx, META, "client", &id)?;
+            j.put_record(tx, META, "sequence", &0u64)?;
+            j.put_record(tx, META, "protocol", &2u8)?;
+            Ok(id)
+        })?;
+        journal.client.set(client).map_err(|_| Error::Invalid)?;
+        dir.sync_all()?;
+        for (path, _, _) in legacy {
+            fs::remove_file(path)?;
+        }
+        for path in temps {
+            fs::remove_file(path)?;
+        }
+        dir.sync_all()?;
+        journal
+            .ready
+            .store(journal.pending() == 0, std::sync::atomic::Ordering::Release);
         Ok(journal)
     }
-    pub(super) fn save(&self, mut intent: Intent, owner: Id) -> Result<Receipt> {
+    fn validate(self: &Arc<Self>) -> Result<()> {
+        self.with_db(|j, tx| {
+            let mut statement = tx.prepare("SELECT kind,key,length(cipher),cipher FROM blobs")?;
+            let mut rows = statement.query([])?;
+            let mut count = 0;
+            while let Some(row) = rows.next()? {
+                count += 1;
+                if count > MAX_ENTRIES {
+                    return Err(Error::TooLarge);
+                }
+                let kind: i64 = row.get(0)?;
+                let key: String = row.get(1)?;
+                let len: i64 = row.get(2)?;
+                if len < 0 || len as usize > MAX_ENVELOPE {
+                    return Err(Error::TooLarge);
+                }
+                let bytes: Vec<u8> = row.get(3)?;
+                let plain = j.open_record(kind, &key, &bytes)?;
+                if kind == DATA {
+                    let intent: Intent =
+                        postcard::from_bytes(&plain).map_err(|e| Error::Other(e.into()))?;
+                    intent.validate()?;
+                    if id_string(intent.intent) != key {
+                        return Err(Error::Invalid);
+                    }
+                    let (index_inode, index_seq): (Vec<u8>, u64) = tx.query_row(
+                        "SELECT inode,sequence FROM intents WHERE id=?",
+                        [&key],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )?;
+                    if index_inode != intent.inode || index_seq != intent.sequence {
+                        return Err(Error::Invalid);
+                    }
+                } else if kind == NAMESPACE {
+                    let record: super::local_namespace::Record =
+                        postcard::from_bytes(&plain).map_err(|e| Error::Other(e.into()))?;
+                    if format!("{:020}", record.sequence) != key || record.sequence == 0 {
+                        return Err(Error::Invalid);
+                    }
+                    let failed: bool = tx.query_row(
+                        "SELECT failed FROM namespace_state WHERE sequence=?",
+                        [record.sequence],
+                        |r| r.get(0),
+                    )?;
+                    if failed {
+                        j.failed_namespace.lock().unwrap().insert(record.sequence);
+                    }
+                } else if kind == PACK {
+                    let (owner, _): (Id, Vec<u8>) =
+                        postcard::from_bytes(&plain).map_err(|e| Error::Other(e.into()))?;
+                    let token: Vec<u8> =
+                        tx.query_row("SELECT token FROM pack_members WHERE pack=?", [&key], |r| {
+                            r.get(0)
+                        })?;
+                    if token != owner {
+                        return Err(Error::Invalid);
+                    }
+                } else if kind == CONFLICT {
+                    let id = uuid::Uuid::parse_str(&key)
+                        .map_err(|_| Error::Invalid)?
+                        .into_bytes();
+                    let reason: String =
+                        postcard::from_bytes(&plain).map_err(|e| Error::Other(e.into()))?;
+                    j.blocked.lock().unwrap().insert(id, reason);
+                } else if !(NAMESPACE..=META).contains(&kind) {
+                    return Err(Error::Invalid);
+                }
+            }
+            if let Some(cipher) = get(tx, META, "protocol")? {
+                let version: u8 = j.decode(META, "protocol", &cipher)?;
+                if version != 2 {
+                    return Err(Error::Invalid);
+                }
+            }
+            Ok(())
+        })
+    }
+    pub(super) fn with_db<T: Send + 'static>(
+        self: &Arc<Self>,
+        work: impl FnOnce(&Arc<Self>, &rusqlite::Transaction<'_>) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let journal = self.clone();
+        self.db.call(move |tx| work(&journal, tx))
+    }
+    fn open_record(&self, kind: i64, key: &str, bytes: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+        self.cipher.open(
+            &if kind == DATA {
+                format!("{key}.pending")
+            } else {
+                format!("row/{kind}/{key}")
+            },
+            bytes,
+        )
+    }
+    pub(super) fn decode<T: serde::de::DeserializeOwned>(
+        &self,
+        kind: i64,
+        key: &str,
+        bytes: &[u8],
+    ) -> Result<T> {
+        let plain = self.open_record(kind, key, bytes)?;
+        postcard::from_bytes(&plain).map_err(|e| Error::Other(e.into()))
+    }
+    pub(super) fn put_record<T: Serialize>(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        kind: i64,
+        key: &str,
+        value: &T,
+    ) -> Result<()> {
+        let plain =
+            Zeroizing::new(postcard::to_allocvec(value).map_err(|e| Error::Other(e.into()))?);
+        let cipher = self.cipher.seal(
+            &if kind == DATA {
+                format!("{key}.pending")
+            } else {
+                format!("row/{kind}/{key}")
+            },
+            &plain,
+        )?;
+        put(tx, kind, key, &cipher)
+    }
+    pub(super) fn client_id(&self) -> Id {
+        *self.client.get().expect("initialized journal identity")
+    }
+    pub(super) fn save(self: &Arc<Self>, mut intent: Intent, owner: Id) -> Result<Receipt> {
         if !self.ready.load(std::sync::atomic::Ordering::Acquire) {
             return Err(Error::Other(
                 "recover encrypted pending writes before accepting new mutations".into(),
             ));
         }
-        let mut state = self.state.lock().unwrap();
-        if state
-            .owners
-            .get(&intent.inode)
-            .is_some_and(|previous| *previous != owner)
+        #[cfg(test)]
+        if self
+            .fail_checkpoint_sync
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
         {
-            return Err(std::io::Error::from_raw_os_error(libc::EBUSY).into());
+            return Err(Error::Other(
+                "injected journal synchronization failure".into(),
+            ));
         }
-        intent.intent = crypto::random_uuid()?;
-        intent.sequence = state
-            .sequences
-            .get(&intent.inode)
-            .copied()
-            .unwrap_or(0)
-            .checked_add(1)
-            .ok_or(Error::TooLarge)?;
-        intent.validate()?;
-        let receipt = intent.receipt();
-        let path = self.path(&intent.intent);
-        let name = path.file_name().unwrap().to_str().unwrap();
-        let plain =
-            Zeroizing::new(postcard::to_allocvec(&intent).map_err(|e| Error::Other(e.into()))?);
-        let bytes = self.seal(name, &plain)?;
-        self.clean_obsolete(&mut state, None)?;
-        if state.files.len() >= MAX_ENTRIES || state.bytes + bytes.len() as u64 > self.max_bytes {
-            return Err(Error::NoSpace);
-        }
-        account(&mut state, 1024)?;
-        let result = self.atomic_create(&path, &bytes);
-        // If rename succeeded but directory fsync failed, retain accounting;
-        // the caller receives an error, and restart may recover this newer snapshot.
-        if path.exists() {
-            state.bytes += bytes.len() as u64;
-            state.sequences.insert(receipt.inode, receipt.sequence);
-            state.files.insert(
-                receipt.intent,
-                Descriptor {
-                    receipt,
-                    len: bytes.len() as u64,
-                    durable: result.is_ok(),
-                },
-            );
-            state.latest.insert(receipt.inode, receipt);
-            state.owners.insert(receipt.inode, owner);
-        }
-        result?;
-        // The newer complete checkpoint is durable before older ones are removed.
-        if let Err(e) = self.clean_obsolete(&mut state, None) {
-            log::warn!("old encrypted writeback checkpoint retained: {e}");
-        }
-        Ok(receipt)
+        self.with_db(move|j,tx|{
+            let old:Option<(u64,Option<Vec<u8>>)>=tx.query_row("SELECT sequence,owner FROM intents WHERE inode=? ORDER BY sequence DESC LIMIT 1",[intent.inode.as_slice()],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+            if old.as_ref().and_then(|(_,owner)|owner.as_ref()).is_some_and(|previous|previous.as_slice()!=owner){return Err(std::io::Error::from_raw_os_error(libc::EBUSY).into())}
+            intent.sequence=old.map_or(0,|r|r.0).checked_add(1).ok_or(Error::TooLarge)?;intent.intent=crypto::random_uuid()?;intent.validate()?;
+            let receipt=intent.receipt();
+            let mut stmt=tx.prepare("SELECT id FROM intents WHERE inode=? AND pinned=0")?;
+            let obsolete=stmt.query_map([intent.inode.as_slice()],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            for key in obsolete{delete(tx,DATA,&key)?;tx.execute("DELETE FROM intents WHERE id=?",[key])?;}
+            let key=id_string(intent.intent);j.put_record(tx,DATA,&key,&intent)?;
+            tx.execute("INSERT INTO intents(id,inode,sequence,owner) VALUES(?,?,?,?)",params![key,intent.inode.as_slice(),intent.sequence,owner.as_slice()])?;
+            Ok(receipt)
+        })
     }
-    fn clean_obsolete(&self, state: &mut State, applied: Option<Receipt>) -> Result<()> {
-        let remove = state
-            .files
-            .iter()
-            .filter(|(_, d)| {
-                state.latest.get(&d.receipt.inode).is_some_and(|r| {
-                    r.sequence > d.receipt.sequence
-                        && state
-                            .files
-                            .get(&r.intent)
-                            .is_some_and(|latest| latest.durable)
-                }) || applied
-                    .is_some_and(|r| r.inode == d.receipt.inode && r.sequence >= d.receipt.sequence)
-            })
-            .map(|(id, _)| *id)
-            .collect::<Vec<_>>();
-        for id in remove {
-            fs::remove_file(self.path(&id))?;
-            let d = state.files.remove(&id).unwrap();
-            state.bytes -= d.len;
-        }
-        // Supersession already synced the newer complete record. A crash may
-        // resurrect an older sequence, which recovery ignores. The next save
-        // syncs these unlinks; publication ACKs must sync removal immediately.
-        if applied.is_some() {
-            self.dir.sync_all()?;
-        }
-        Ok(())
-    }
-    pub(super) fn ack(&self, receipt: Receipt) -> Result<()> {
+    pub(super) fn ack(self: &Arc<Self>, receipt: Receipt) -> Result<()> {
         #[cfg(test)]
         if self
             .fail_ack
@@ -522,69 +601,324 @@ impl Journal {
                 "injected local acknowledgement failure".into(),
             ));
         }
-        let mut state = self.state.lock().unwrap();
-        self.clean_obsolete(&mut state, Some(receipt))?;
-        if state.latest.get(&receipt.inode) == Some(&receipt) {
-            state.latest.remove(&receipt.inode);
-            if !state
-                .files
-                .values()
-                .any(|d| d.receipt.inode == receipt.inode)
-            {
-                state.sequences.remove(&receipt.inode);
-                state.owners.remove(&receipt.inode);
+        self.with_db(move |_, tx| {
+            let key = id_string(receipt.intent);
+            delete(tx, DATA, &key)?;
+            tx.execute("DELETE FROM intents WHERE id=?", [key])?;
+            Ok(())
+        })
+    }
+    pub fn pending(self: &Arc<Self>) -> usize {
+        self.db
+            .call(|tx| {
+                Ok(
+                    tx.query_row("SELECT count(DISTINCT inode) FROM intents", [], |r| {
+                        r.get::<_, usize>(0)
+                    })?,
+                )
+            })
+            .unwrap_or(usize::MAX)
+    }
+    pub(super) fn receipts(self: &Arc<Self>) -> Result<Vec<Receipt>> {
+        self.db.call(|tx|{let mut stmt=tx.prepare("SELECT id,inode,sequence FROM intents i WHERE sequence=(SELECT max(sequence) FROM intents WHERE inode=i.inode) ORDER BY inode")?;
+            let values=stmt.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,Vec<u8>>(1)?,r.get::<_,u64>(2)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            values.into_iter().map(|(id,inode,sequence)|Ok(Receipt{inode:inode.try_into().map_err(|_|Error::Invalid)?,intent:uuid::Uuid::parse_str(&id).map_err(|_|Error::Invalid)?.into_bytes(),sequence})).collect()
+        })
+    }
+    pub(super) fn intent(self: &Arc<Self>, receipt: Receipt) -> Result<Intent> {
+        self.with_db(move |j, tx| {
+            let key = id_string(receipt.intent);
+            let bytes = get(tx, DATA, &key)?.ok_or(Error::Missing)?;
+            let intent: Intent = j.decode(DATA, &key, &bytes)?;
+            intent.validate()?;
+            if intent.receipt() != receipt {
+                return Err(Error::Invalid);
             }
+            Ok(intent)
+        })
+    }
+    pub(super) fn conflict(self: &Arc<Self>, id: Id) -> Result<Option<String>> {
+        Ok(self.blocked.lock().unwrap().get(&id).cloned())
+    }
+    pub(super) fn mark_conflicts(self: &Arc<Self>, ids: Vec<Id>, reason: String) -> Result<()> {
+        let durable_ids = ids.clone();
+        let durable_reason = reason.clone();
+        self.with_db(move |j, tx| {
+            for id in durable_ids {
+                j.put_record(tx, CONFLICT, &id_string(id), &durable_reason)?;
+            }
+            Ok(())
+        })?;
+        for id in ids {
+            self.blocked.lock().unwrap().insert(id, reason.clone());
         }
-        account(&mut state, 0)?;
         Ok(())
     }
-    pub fn pending(&self) -> usize {
-        self.state.lock().unwrap().latest.len()
+    pub(super) fn find_receipt(self: &Arc<Self>, id: Id) -> Result<Option<Receipt>> {
+        self.with_db(move |_, tx| {
+            let row: Option<(Vec<u8>, u64)> = tx
+                .query_row(
+                    "SELECT inode,sequence FROM intents WHERE id=?",
+                    [id_string(id)],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            row.map(|(inode, sequence)| {
+                Ok(Receipt {
+                    inode: inode.try_into().map_err(|_| Error::Invalid)?,
+                    intent: id,
+                    sequence,
+                })
+            })
+            .transpose()
+        })
     }
-    pub(super) fn receipts(&self) -> Vec<Receipt> {
-        self.state
-            .lock()
-            .unwrap()
-            .latest
-            .values()
-            .copied()
-            .collect()
+    pub(super) fn namespace_records(
+        self: &Arc<Self>,
+    ) -> Result<(Vec<super::local_namespace::Record>, u64)> {
+        self.with_db(|j,tx|{
+            let value=get(tx,META,"sequence")?.ok_or(Error::Invalid)?;
+            let counter:u64=j.decode(META,"sequence",&value)?;
+            let mut stmt=tx.prepare("SELECT key,cipher FROM blobs b JOIN namespace_state n ON n.sequence=CAST(b.key AS INTEGER) WHERE b.kind=2 AND n.failed=0 ORDER BY n.sequence")?;
+            let mut rows=stmt.query([])?;let mut records=vec![];
+            while let Some(row)=rows.next()?{
+                let key:String=row.get(0)?;let cipher:Vec<u8>=row.get(1)?;
+                let record:super::local_namespace::Record=j.decode(NAMESPACE,&key,&cipher)?;
+                if format!("{:020}",record.sequence)!=key||record.sequence>counter{return Err(Error::Invalid)}
+                records.push(record);
+            }Ok((records,counter))
+        })
     }
-    pub(super) fn intent(&self, r: Receipt) -> Result<Intent> {
-        let i = self.load_intent(&r.intent)?;
-        if i.receipt() != r {
-            return Err(Error::Invalid);
+    pub(super) fn save_namespace(
+        self: &Arc<Self>,
+        record: super::local_namespace::Record,
+    ) -> Result<()> {
+        self.with_db(move |j, tx| {
+            let cipher = get(tx, META, "sequence")?.ok_or(Error::Invalid)?;
+            let counter: u64 = j.decode(META, "sequence", &cipher)?;
+            if counter.checked_add(1) != Some(record.sequence) {
+                return Err(Error::Conflict);
+            }
+            if let Some(owner) = record.owner {
+                // The complete publication plus its encrypted data objects now
+                // own durability. Retire the working delta in the same WAL commit.
+                let key = id_string(owner.intent);
+                delete(tx, DATA, &key)?;
+                tx.execute("DELETE FROM intents WHERE id=?", [&key])?;
+                tx.execute(
+                    "INSERT INTO publication_owners(owner,sequence) VALUES(?,?)",
+                    params![key, record.sequence],
+                )?;
+            }
+            let key = format!("{:020}", record.sequence);
+            j.put_record(tx, NAMESPACE, &key, &record)?;
+            tx.execute(
+                "INSERT INTO namespace_state(sequence,failed) VALUES(?,0)",
+                [record.sequence],
+            )?;
+            j.put_record(tx, META, "sequence", &record.sequence)?;
+            Ok(())
+        })
+    }
+    pub(super) fn namespace_failed(&self, sequence: u64) -> Result<bool> {
+        Ok(self.failed_namespace.lock().unwrap().contains(&sequence))
+    }
+    pub(super) fn fail_namespace(
+        self: &Arc<Self>,
+        sequence: u64,
+        ids: Vec<Id>,
+        reason: String,
+    ) -> Result<()> {
+        let durable_ids = ids.clone();
+        let text = reason.clone();
+        self.with_db(move |j, tx| {
+            for id in durable_ids {
+                j.put_record(tx, CONFLICT, &id_string(id), &text)?;
+            }
+            tx.execute(
+                "UPDATE namespace_state SET failed=1 WHERE sequence=?",
+                [sequence],
+            )?;
+            Ok(())
+        })?;
+        for id in ids {
+            self.blocked.lock().unwrap().insert(id, reason.clone());
         }
-        Ok(i)
+        self.failed_namespace.lock().unwrap().insert(sequence);
+        Ok(())
+    }
+    pub(super) fn ack_namespace(self: &Arc<Self>, sequences: Vec<u64>) -> Result<()> {
+        self.with_db(move |_, tx| {
+            for sequence in sequences {
+                let failed: bool = tx
+                    .query_row(
+                        "SELECT failed FROM namespace_state WHERE sequence=?",
+                        [sequence],
+                        |r| r.get(0),
+                    )
+                    .optional()?
+                    .unwrap_or(false);
+                if failed {
+                    continue;
+                }
+                let mut stmt =
+                    tx.prepare("SELECT owner FROM publication_owners WHERE sequence=?")?;
+                let owners = stmt
+                    .query_map([sequence], |r| r.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                for owner in owners {
+                    release_objects(tx, &owner)?;
+                }
+                tx.execute(
+                    "DELETE FROM publication_owners WHERE sequence=?",
+                    [sequence],
+                )?;
+                delete(tx, NAMESPACE, &format!("{sequence:020}"))?;
+                tx.execute("DELETE FROM namespace_state WHERE sequence=?", [sequence])?;
+            }
+            Ok(())
+        })
+    }
+    pub(super) fn encode_ledger(&self, sequence: u64) -> Result<Vec<u8>> {
+        self.cipher.seal(
+            &format!("ledger/{}", id_string(self.client_id())),
+            &postcard::to_allocvec(&sequence).map_err(|e| Error::Other(e.into()))?,
+        )
+    }
+    pub(super) fn decode_ledger(&self, bytes: &[u8]) -> Result<u64> {
+        let plain = self
+            .cipher
+            .open(&format!("ledger/{}", id_string(self.client_id())), bytes)?;
+        postcard::from_bytes(&plain).map_err(|e| Error::Other(e.into()))
+    }
+    pub(super) fn cache_object(
+        self: &Arc<Self>,
+        id: Id,
+        owner: Receipt,
+        bytes: Vec<u8>,
+    ) -> Result<()> {
+        self.with_db(move |j, tx| {
+            let key = id_string(id);
+            if let Some(old) = get(tx, PACK, &key)? {
+                let (old_owner, old_bytes): (Id, Vec<u8>) = j.decode(PACK, &key, &old)?;
+                if old_owner != owner.intent || old_bytes != bytes {
+                    return Err(Error::Invalid);
+                }
+                return Ok(());
+            }
+            j.put_record(tx, PACK, &key, &(owner.intent, bytes))?;
+            tx.execute(
+                "INSERT INTO pack_members(pack,token) VALUES(?,?)",
+                params![key, owner.intent.as_slice()],
+            )?;
+            Ok(())
+        })
+    }
+    pub(super) fn cached_object(self: &Arc<Self>, id: Id) -> Result<Option<Vec<u8>>> {
+        self.with_db(move |j, tx| {
+            let key = id_string(id);
+            get(tx, PACK, &key)?
+                .map(|cipher| {
+                    j.decode::<(Id, Vec<u8>)>(PACK, &key, &cipher)
+                        .map(|(_, bytes)| bytes)
+                })
+                .transpose()
+        })
+    }
+    pub(super) fn uploaded(&self, id: Id) {
+        self.uploaded.lock().unwrap().insert(id);
+    }
+    pub(super) async fn restore_object(self: &Arc<Self>, volume: &Volume, id: Id) -> Result<()> {
+        if self.uploaded.lock().unwrap().contains(&id) {
+            return Ok(());
+        }
+        let bytes = self.with_db(move |j, tx| {
+            let key = id_string(id);
+            get(tx, PACK, &key)?
+                .map(|cipher| {
+                    j.decode::<(Id, Vec<u8>)>(PACK, &key, &cipher)
+                        .map(|(_, bytes)| bytes)
+                })
+                .transpose()
+        })?;
+        let Some(bytes) = bytes else { return Ok(()) };
+        let key = volume.data_name(&id);
+        match volume.store.put_data(&key, bytes.clone(), None).await? {
+            crate::storage::s3::PutResult::Applied(_) => {}
+            crate::storage::s3::PutResult::Conflict => {
+                let remote = volume
+                    .store
+                    .get_data(&key, bytes.len())
+                    .await?
+                    .ok_or(Error::ChunkMissing)?;
+                if remote.bytes != bytes {
+                    return Err(Error::Invalid);
+                }
+            }
+        }
+        self.uploaded(id);
+        Ok(())
+    }
+    pub(super) fn abandon_objects(self: &Arc<Self>, owner: Receipt) -> Result<()> {
+        self.with_db(move |_, tx| {
+            let key = id_string(owner.intent);
+            let exists: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM publication_owners WHERE owner=?)",
+                [&key],
+                |r| r.get(0),
+            )?;
+            if !exists {
+                release_objects(tx, &key)?;
+            }
+            Ok(())
+        })
     }
 }
-fn account(state: &mut State, extra: u64) -> Result<()> {
-    let entries =
-        state.files.len() + state.latest.len() + state.sequences.len() + state.owners.len();
-    if let Some(memory) = &mut state.memory {
-        memory.resize(entries as u64 * 256 + extra)?;
+fn release_objects(tx: &rusqlite::Transaction<'_>, owner: &str) -> Result<()> {
+    let token = uuid::Uuid::parse_str(owner)
+        .map_err(|_| Error::Invalid)?
+        .into_bytes();
+    let mut stmt = tx.prepare("SELECT pack FROM pack_members WHERE token=?")?;
+    let objects = stmt
+        .query_map([token.as_slice()], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    tx.execute("DELETE FROM pack_members WHERE token=?", [token.as_slice()])?;
+    for key in objects {
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pack_members WHERE pack=?)",
+            [&key],
+            |r| r.get(0),
+        )?;
+        if !exists {
+            delete(tx, PACK, &key)?;
+        }
     }
     Ok(())
 }
 fn is_temp(name: &str) -> bool {
     name.strip_suffix(".tmp")
-        .is_some_and(|v| v.len() == 32 && uuid::Uuid::parse_str(v).is_ok())
+        .is_some_and(|s| s.len() == 32 && uuid::Uuid::parse_str(s).is_ok())
 }
+
 pub(super) fn marker(body: &inode::InodeBody) -> Result<Option<Id>> {
-    let Some(e) = body.extensions.iter().find(|e| e.kind == MARKER) else {
+    let Some(extension) = body.extensions.iter().find(|e| e.kind == MARKER) else {
         return Ok(None);
     };
-    if e.required || e.value.len() != 24 || !e.value.starts_with(MARKER_MAGIC) {
+    if extension.required
+        || extension.value.len() != 24
+        || !extension.value.starts_with(MARKER_MAGIC)
+    {
         return Err(Error::Other(
             "unsupported writeback receipt extension".into(),
         ));
     }
-    Ok(Some(e.value[8..].try_into().unwrap()))
+    Ok(Some(extension.value[8..].try_into().unwrap()))
 }
 pub(super) fn mark(body: &mut inode::InodeBody, intent: Id) -> Result<()> {
     marker(body)?;
-    if let Some(e) = body.extensions.iter_mut().find(|e| e.kind == MARKER) {
-        e.value = MARKER_MAGIC.iter().copied().chain(intent).collect();
+    let value = MARKER_MAGIC.iter().copied().chain(intent).collect();
+    if let Some(extension) = body.extensions.iter_mut().find(|e| e.kind == MARKER) {
+        extension.value = value;
     } else {
         if body.extensions.len() >= crate::format::header::MAX_EXTENSIONS {
             return Err(Error::TooLarge);
@@ -592,7 +926,7 @@ pub(super) fn mark(body: &mut inode::InodeBody, intent: Id) -> Result<()> {
         body.extensions.push(Extension {
             kind: MARKER,
             required: false,
-            value: MARKER_MAGIC.iter().copied().chain(intent).collect(),
+            value,
         });
         body.extensions.sort_by_key(|e| e.kind);
     }
@@ -605,32 +939,52 @@ impl Volume {
     pub(super) fn journal(&self) -> Option<Arc<Journal>> {
         self.journal.lock().unwrap().clone()
     }
-    /// Configure before opening sessions/starting FUSE. Returns pending inode count;
-    /// callers must recover successfully before admitting writes or mounting.
     pub fn enable_persistent_writeback(&self, options: Options) -> Result<usize> {
         let mut slot = self.journal.lock().unwrap();
         if slot.is_some() {
             return Err(Error::Invalid);
         }
         let journal = Journal::build(self, options)?;
-        let n = journal.pending();
+        let pending = journal.pending();
         *slot = Some(journal);
-        Ok(n)
+        Ok(pending)
     }
-
-    /// Authenticate the whole local queue at open, then replay bounded batches
-    /// before serving FUSE. Same-inode remote edits fail closed and stay on disk.
+    pub(super) fn ensure_usable(&self, id: Id) -> Result<()> {
+        if let Some(journal) = self.journal()
+            && let Some(reason) = journal.conflict(id)?
+        {
+            log::warn!(
+                "writeback conflict for inode {}: {reason}",
+                uuid::Uuid::from_bytes(id)
+            );
+            return Err(std::io::Error::from_raw_os_error(libc::EREMOTEIO).into());
+        }
+        Ok(())
+    }
     pub async fn recover_persistent_writeback(self: &Arc<Self>, spool: &Path) -> Result<usize> {
         let journal = self.journal().ok_or(Error::Invalid)?;
         let _recovery = journal.recovery.lock().await;
-        let receipts = journal.receipts();
+        let receipts = journal.receipts()?;
         let mut recovered = 0;
         for group in receipts.chunks(64) {
             let view = self.fresh_read_view().await?;
             let mut sessions = vec![];
             for receipt in group {
+                if journal.conflict(receipt.inode)?.is_some() {
+                    continue;
+                }
                 let intent = journal.intent(*receipt)?;
-                let latest=view.load(intent.inode).await.map_err(|error|Error::Other(format!("cannot recover encrypted writeback inode {}: {error}; local intent preserved",uuid::Uuid::from_bytes(intent.inode)).into()))?;
+                let latest = match view.load(intent.inode).await {
+                    Ok(loaded) => loaded,
+                    Err(Error::Missing) => {
+                        journal.mark_conflicts(
+                            vec![intent.inode],
+                            "remote inode is missing; encrypted pending bytes preserved".into(),
+                        )?;
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                };
                 if marker(&latest.body)? == Some(intent.intent) {
                     journal.ack(*receipt)?;
                     recovered += 1;
@@ -641,17 +995,35 @@ impl Volume {
                     || latest.body.deleted
                     || latest.body.nlink == 0
                 {
-                    return Err(Error::Other(format!("encrypted writeback conflict for inode {}; remote inode changed, local intent preserved",uuid::Uuid::from_bytes(intent.inode)).into()));
+                    journal.mark_conflicts(
+                        vec![intent.inode],
+                        "remote inode changed; encrypted pending bytes preserved".into(),
+                    )?;
+                    log::warn!(
+                        "writeback recovery isolated conflicting inode {}",
+                        uuid::Uuid::from_bytes(intent.inode)
+                    );
+                    continue;
                 }
                 let mut file = self.file(latest, spool)?;
                 file.restore_intent(intent).await?;
                 sessions.push(file);
             }
+            let ids = sessions.iter().map(|f| f.base.body.id).collect::<Vec<_>>();
             let mut refs = sessions.iter_mut().collect::<Vec<_>>();
             let flags = vec![true; refs.len()];
-            for result in super::FileSession::commit_small_batch(&mut refs, &flags).await {
-                result?;
-                recovered += 1;
+            for (id, result) in ids
+                .into_iter()
+                .zip(super::FileSession::commit_small_batch(&mut refs, &flags).await)
+            {
+                match result {
+                    Ok(()) => recovered += 1,
+                    Err(Error::Conflict) => journal.mark_conflicts(
+                        vec![id],
+                        "inode changed during recovery; local bytes preserved".into(),
+                    )?,
+                    Err(error) => return Err(error),
+                }
             }
         }
         journal

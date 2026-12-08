@@ -8,6 +8,7 @@ mod fixture;
 mod fsck;
 mod garbage_collection;
 mod keys;
+mod local_namespace;
 mod metadata_cache;
 mod namespace;
 mod offline_snapshots;

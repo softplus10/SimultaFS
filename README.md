@@ -206,9 +206,10 @@ separate reserved object namespaces, and any breaking version bump requires a
 documented compatibility or migration path.
 
 Optional [encrypted persistent small-file writeback](docs/encrypted-writeback.md)
-adds a client disk queue with restart recovery and shared-pack batching through
-`mount --writeback-cache-dir`. Successful eligible local writes are checkpointed;
-fsync still waits for S3 namespace publication. It uses the existing volume format.
+adds an encrypted WAL with restart recovery and local namespace acknowledgement
+through `mount --writeback-cache-dir`. Conflicting files are isolated while healthy
+changes continue. Data objects remain private to each inode; fsync waits for S3
+namespace publication. It uses the existing volume format.
 
 ## Key management
 

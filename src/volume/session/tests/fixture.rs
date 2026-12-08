@@ -216,6 +216,7 @@ impl Server {
             packs: PackWriter::default().into(),
             commits: Arc::default(),
             journal: Arc::default(),
+            local: None,
         });
         let mut loaded = Loaded {
             body: InodeBody {

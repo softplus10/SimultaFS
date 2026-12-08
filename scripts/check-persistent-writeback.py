@@ -1,15 +1,18 @@
 #!/usr/bin/env python3
-"""Disposable localhost MinIO/FUSE crash recovery and small-file pack comparison.
+"""Disposable localhost MinIO/FUSE crash recovery and small-file writeback comparison.
 
 Requires a pre-created S3_BUCKET and S3_* credentials. Never uses an existing
 volume prefix. The cache lives on the work directory's filesystem (not forced tmpfs).
 """
 import argparse
 import collections
+import concurrent.futures
 import http.client
 import http.server
 import json
 import os
+import sqlite3
+import errno
 import pathlib
 import subprocess
 import threading
@@ -103,7 +106,11 @@ def main():
         return subprocess.run([exe, *command, '--password-file', password, '--prefix', prefix],
                               env=env, check=True, capture_output=True, timeout=120)
 
-    def start(label, prefix, persistent, exe=binary, delay=2000, expect_conflict=False):
+    def pending(journal):
+        with sqlite3.connect(f"file:{journal / 'pending.sqlite'}?mode=ro", uri=True) as db:
+            return db.execute("SELECT count(*) FROM blobs WHERE kind=1").fetchone()[0] + db.execute("SELECT count(*) FROM namespace_state WHERE failed=0").fetchone()[0]
+
+    def start(label, prefix, persistent, exe=binary, delay=2000):
         directory = root / label
         directory.mkdir(exist_ok=True)
         mount = directory / 'mount'
@@ -125,14 +132,8 @@ def main():
         deadline = time.monotonic() + 90
         while time.monotonic() < deadline:
             if os.path.ismount(mount):
-                assert not expect_conflict, 'conflicting recovery mounted unexpectedly'
                 return process, mount, journal
             if process.poll() is not None:
-                if expect_conflict:
-                    assert process.returncode != 0
-                    assert 'encrypted writeback conflict' in (directory / 'client.log').read_text()
-                    processes.remove((process, mount))
-                    return process, mount, journal
                 raise RuntimeError((directory / 'client.log').read_text())
             time.sleep(.02)
         raise RuntimeError('mount deadline expired')
@@ -157,7 +158,7 @@ def main():
         canary = b'encrypted persistent writeback crash canary!'
         payload = (canary * (4096 // len(canary) + 1))[:4096]
         (mount / 'canary').write_bytes(payload)
-        assert list(journal.glob('*.pending'))
+        assert pending(journal) > 0
         for path in journal.iterdir():
             assert canary not in path.read_bytes(), 'plaintext appeared in the persistent queue'
         assert delta(before).get('pack_puts', 0) == 0, 'copy already uploaded before crash injection'
@@ -173,7 +174,9 @@ def main():
         process, mount, journal = start('crash', prefix, True, delay=5000)
         assert (mount / 'canary').read_bytes() == payload
         assert (mount / 'independent').read_bytes() == b'an independent remote commit'
-        assert not list(journal.glob('*.pending'))
+        with (mount / 'canary').open('rb') as f:
+            os.fsync(f.fileno())
+        assert pending(journal) == 0
         results['crash_recovery'] = delta(before)
         results['independent_remote_commit_preserved'] = True
         assert results['crash_recovery'].get('pack_puts', 0) == 1
@@ -184,10 +187,14 @@ def main():
         assert delta(before).get('pack_puts', 0) == 0, 'already committed intent replayed twice'
         stop(process, mount)
 
-        # After a crash, a same-inode writer must win over stale local replay.
+        # A conflict isolates its inode while another durable file recovers.
         process, mount, journal = start('conflict', prefix, True, delay=5000)
+        (mount / 'conflicted').write_bytes(b'committed baseline')
+        with (mount / 'conflicted').open('rb') as f:
+            os.fsync(f.fileno())
         (mount / 'conflicted').write_bytes(payload)
-        assert list(journal.glob('*.pending'))
+        (mount / 'healthy-pending').write_bytes(payload)
+        assert pending(journal) > 0
         stop(process, mount, kill=True)
         other, other_mount, _ = start('conflicting-client', prefix, False)
         remote_bytes = b'a newer same-inode remote version'
@@ -195,14 +202,63 @@ def main():
         with (other_mount / 'conflicted').open('rb') as f:
             os.fsync(f.fileno())
         stop(other, other_mount)
-        before = snapshot()
-        _, _, journal = start('conflict', prefix, True, expect_conflict=True)
-        assert list(journal.glob('*.pending')), 'conflicting intent was discarded'
-        assert delta(before).get('PUT', 0) == 0, 'conflict recovery wrote remote objects'
+        process, mount, journal = start('conflict', prefix, True)
+        try:
+            (mount / 'conflicted').read_bytes()
+            raise AssertionError('isolated conflicting inode remained readable')
+        except OSError as error:
+            assert error.errno in (errno.EIO, errno.EREMOTEIO), error
+        assert (mount / 'healthy-pending').read_bytes() == payload
+        with (mount / 'healthy-pending').open('rb') as f:
+            os.fsync(f.fileno())
+        assert pending(journal) > 0, 'conflicting bytes were discarded'
+        (mount / 'still-usable').write_bytes(b'healthy after conflict')
+        with (mount / 'still-usable').open('rb') as f:
+            os.fsync(f.fileno())
+        stop(process, mount)
         other, other_mount, _ = start('conflicting-client', prefix, False)
         assert (other_mount / 'conflicted').read_bytes() == remote_bytes
+        assert (other_mount / 'healthy-pending').read_bytes() == payload
         stop(other, other_mount)
-        results['same_inode_conflict_preserved'] = True
+        results['same_inode_conflict_isolated'] = True
+
+        # Two persistent clients accept local changes from the same root.
+        prefix = 'pwb-concurrent-' + uuid.uuid4().hex + '/'
+        invoke(binary, prefix, 'format')
+        left, left_mount, _ = start('peer-left', prefix, True)
+        right, right_mount, _ = start('peer-right', prefix, True)
+        before = snapshot()
+        def stage_peer(item):
+            label, directory = item
+            (directory / 'same-name').write_bytes(b'')
+            for i in range(4):
+                (directory / f'{label}-{i}').write_bytes(bytes([i + 30]) * 4096)
+        def flush_peer(item):
+            label, directory = item
+            for i in range(4):
+                with (directory / f'{label}-{i}').open('rb') as file:
+                    os.fsync(file.fileno())
+        peers = [('left', left_mount), ('right', right_mount)]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            list(pool.map(stage_peer, peers))
+            list(pool.map(flush_peer, peers))
+        readable = 0
+        for _, directory in peers:
+            try:
+                assert (directory / 'same-name').read_bytes() == b''
+                readable += 1
+            except OSError as error:
+                assert error.errno in (errno.EIO, errno.EREMOTEIO), error
+        assert readable == 1, 'same-name collision was not isolated to one client'
+        results['simultaneous_persistent_clients'] = delta(before)
+        stop(left, left_mount)
+        stop(right, right_mount)
+        observer, observer_mount, _ = start('peer-observer', prefix, False)
+        for label, _ in peers:
+            for i in range(4):
+                assert (observer_mount / f'{label}-{i}').read_bytes() == bytes([i + 30]) * 4096
+        assert (observer_mount / 'same-name').read_bytes() == b''
+        stop(observer, observer_mount)
 
         # The unconfigured baseline and configured new build copy identical files.
         source = root / 'source'
@@ -220,24 +276,26 @@ def main():
             started = time.monotonic()
             subprocess.run(['cp', '-a', str(source) + '/.', str(mount)], check=True, timeout=300)
             copied = time.monotonic()
+            copy_counts = delta(before)
+            before_fsync = snapshot()
             for path in sorted(mount.iterdir()):
                 with path.open('rb') as f:
                     os.fsync(f.fileno())
             finished = time.monotonic()
             results[label] = delta(before)
-            results[label].update(copy_seconds=copied-started, fsync_seconds=finished-copied,
+            results[label].update(copy_requests=copy_counts, fsync_requests=delta(before_fsync),
+                                  copy_seconds=copied-started, fsync_seconds=finished-copied,
                                   copy_and_fsync_seconds=finished-started)
             if persistent:
-                assert not list(journal.glob('*.pending'))
+                assert pending(journal) == 0
             stop(process, mount)
             process, mount, _ = start(label, prefix, persistent, exe)
             for index in range(args.files):
                 path = mount / f'file-{index:04}'
                 assert path.read_bytes() == bytes([index % 251]) * 4096
             stop(process, mount)
-        assert results['after'].get('pack_puts', 0) < args.files, results
-        if 'before' in results:
-            assert results['after'].get('pack_puts', 0) < results['before'].get('pack_puts', 0), results
+        assert results['after'].get('pack_puts', 0) >= args.files, results
+        # Every file owns its data objects; there is intentionally no multi-file packing.
         output = pathlib.Path(args.output)
         output.parent.mkdir(parents=True, exist_ok=True)
         output.write_text(json.dumps(results, indent=2) + '\n')

@@ -1,9 +1,9 @@
 # Encrypted persistent small-file writeback
 
-An optional client-side queue protects accepted small-file changes across client
-process crashes and batches multiple files into shared immutable S3 packs. This is
-separate from rclone's server cache. Remote header v9, inode v13 and namespace v4
-remain unchanged; no volume conversion is required to enable it.
+The optional client disk queue acknowledges eligible local changes after an
+encrypted, FULL-synchronous SQLite WAL commit. Namespace publication runs in the
+background through the existing root CAS. This is separate from the gateway's
+cache. Remote header v9, inode v13 and namespace v4 are unchanged.
 
 ```sh
 simultafs mount /home/me/mnt/volume \
@@ -14,141 +14,123 @@ simultafs mount /home/me/mnt/volume \
   --writeback-delay-ms 2000 --writeback-batch-files 32
 ```
 
-Use the same persistent queue directory and endpoint/bucket/prefix on every
-restart. It must be outside the mount, separate from the staging directory, owned
-by the mounting user and inaccessible to group/others. A nonblocking exclusive
-file lock prevents two processes from opening the same queue. Separate devices
-use separate queues and still coordinate through the ordinary namespace root CAS.
-The destination identity includes endpoint URL, bucket, signing region, path style,
-prefix and filesystem ID; a wrong destination or key fails authentication.
+Use the same private local queue and endpoint/bucket/prefix on restart. Keep the
+queue outside the mount and separate from staging. A nonblocking exclusive lock
+prevents two processes from sharing it. Each device uses its own queue. Identity
+binds the filesystem ID, prefix and destination (endpoint, bucket, signing region
+and path style), never credentials. Startup requires connectivity and the volume
+password; this is not an offline-mount implementation.
 
-## Acknowledgements and scope
+## Acknowledgements
 
-- With this option, successful writes, truncates and session attribute changes
-  leaving a regular file at **64 KiB or less** persist an encrypted checkpoint
-  before returning. The checkpoint contains dirty patches, final size, the visible
-  baseline boundary, metadata and mutation flags. It does not fetch unchanged
-  file data merely to acknowledge a write. Close queues background publication
-  without taking the inode mutex or waiting for network I/O.
-- Small working spools use bounded, zeroizing RAM while this option is active;
-  their anonymous staging file stays empty. Larger working files continue to use
-  the existing private plaintext staging mechanism. Growing past 64 KiB retains
-  the last small-file checkpoint until publication succeeds; later large-file
-  changes have the existing nonpersistent staging semantics. Shrinking back into
-  the limit makes the current small-file generation eligible again.
-- The worker stages all eligible files in a batch **before** draining a shared
-  pack. Previously, each file's preparation sealed and awaited its own tiny pack.
-  Fresh CREATE/SYMLINK operations no longer force another file's durable pending
-  data to flush immediately. Destructive metadata operations and explicit barriers
-  retain their existing flushing behavior. Indexed/busy files can use the ordinary
-  individual commit path rather than joining a small-file batch.
-  Files at 256 bytes or less retain the existing inode-inline representation and
-  do not need a separate data-pack upload.
-  A sequential application that fsyncs every file before starting the next still
-  requires immediate publication and can produce one pack per file.
-- Every data upload must finish before metadata publication. **fsync, O_SYNC,
-  O_DSYNC, explicit synchronization and normal shutdown still wait for root CAS**;
-  a durable local checkpoint alone never satisfies these barriers. Explicit
-  barriers and resource pressure bypass the background coalescing delay.
-- Queue files are removed and the directory synchronized only after successful
-  publication, or after recovery proves that the exact intent was published.
-  This is a persistent **pending-write queue**, not a retained read cache or backup.
-  `--writeback-cache-mib` is a hard pending-byte bound; accepted pending records
-  are never evicted to make room. Storage/quota errors are returned and latched.
-  Replacing a checkpoint temporarily needs space for both complete versions.
-- The feature covers live file-session writes. Private clone/import construction
-  inside an unpublished namespace transaction does not create recoverable intents.
-  Namespace creation itself continues to wait for its root CAS; it is not an
-  offline namespace cache.
+Regular-file writes, truncation and session attributes ending at **64 KiB or less**
+persist complete dirty patches, sparse/resize boundaries, metadata and mutation
+flags before success. They do not fetch unchanged data just to acknowledge a
+write. Small working spools use bounded zeroizing RAM; their anonymous staging
+files remain empty. Larger files retain the existing plaintext private staging
+semantics. Growing beyond the limit retains the last accepted small generation
+until publication, but subsequent large-file changes are not durably checkpointed.
 
-As with any fsync-backed store, power-loss durability depends on the filesystem
-and device honoring sync operations. Use a persistent local filesystem supporting
-directory fsync and Linux `renameat2(RENAME_NOREPLACE)`, not tmpfs. Working memory,
-OS swap and process dumps are outside this queue's encryption boundary.
+With this option, create/mkdir/symlink, hard links, unlink/rmdir, rename and inode
+attributes also journal their operation before acknowledgement. A private
+namespace workspace provides immediate local visibility. A later remote conflict
+can therefore invalidate an earlier local success; applications requiring remote
+confirmation must synchronize. Independent names are replayed against the latest
+parent directory rather than replacing an old directory wholesale. Inode versions,
+source/destination entries and relevant parent permissions are validated. Multiple
+successful operations publish atomically under one ordinary namespace root CAS.
 
-For rclone writeback, publication still means the S3 gateway acknowledged the root.
-It does not prove that Drive has flushed it, or that a gateway without a power-loss
-fsync barrier will retain it after disk loss. The client removes completed intents
-at the existing S3 publication boundary; this feature does not upgrade the gateway's
-durability contract.
+Each new data object contains records from **one inode**. Different files do not
+share new packs. Existing shared packs and reflinks remain readable. Files up to
+256 bytes retain inode-inline data and need no data object. Batching still
+coalesces metadata publication, not cross-file data objects. Staging uploads all
+required data before publishing references. Explicit fsync, O_SYNC/O_DSYNC,
+synchronization and normal shutdown wait for remote publication. The local WAL
+alone does not satisfy those barriers. A clean barrier needs no root refresh once
+the single worker has completed all earlier publications. Publication failure preserves the queue;
+shutdown reports failure rather than discarding acknowledged changes.
 
-## Local storage and encryption
+Ordinary reads retain the configured metadata TTL (20 seconds by CLI default);
+local changes remain visible immediately. An idle mount refreshes its namespace
+on a read after expiry. A slow background root refresh does not hold the local
+admission lock. Cold metadata still requires network access; this queue cannot
+remove every network wait.
 
-Each immutable `UUID.pending` record contains a versioned `SMTFSWJ1` envelope and
-a fixed XChaCha20-Poly1305 sealed region. A dedicated HKDF label,
-`SimultaFS/v1/local-writeback`, derives its key from the unlocked volume master key
-and filesystem ID. Authenticated data binds the local protocol version,
-destination and exact record filename. `cache.meta` authenticates the directory's
-identity. Neither passwords, data keys nor file paths are written in plaintext.
-Filenames are random intent UUIDs; sizes and timing remain observable locally.
+## WAL, encryption and limits
 
-To checkpoint a generation, the client writes a new mode-0600 temporary record,
-syncs it, renames it without replacing an existing record, then syncs the directory.
-Only after that may an older complete checkpoint be removed. Parent directories
-are synchronized at setup, including when the CLI created a new nested path. An
-interruption leaves either the previous acknowledged checkpoint or a newer complete
-one. A rename followed by a directory-sync error never authorizes retiring the
-previous acknowledged checkpoint, including during a later failed attempt.
-Startup authenticates all records before cleaning orphan temporary files.
-The newest authenticated sequence for each inode wins; pending state is bounded
-by bytes, 65,536 records and 256 KiB per encoded record.
+`pending.sqlite` and its WAL contain encrypted payloads. One connection, owned by
+one worker thread, executes queued jobs in per-job savepoints and groups up to
+64 concurrent jobs into one FULL-synchronous commit. Replies follow commit.
+An individual job rolls back without poisoning other jobs; a commit failure
+requires restart. A 250-microsecond gathering window bounds intentional delay.
+SQLite indexes contain opaque UUIDs, sequences, ownership/status and lengths;
+file names, patches, metadata and data-object ciphertext are authenticated sealed
+payloads. This is application-level payload encryption, not encrypted SQLite pages.
 
-For ambiguous publication outcomes, optional inode-body extension **0xb001** stores
-`SMTFSWB1` plus the exact 16-byte intent UUID in the same root CAS as its data.
-Existing clients preserve unknown optional extensions. Each new checkpoint gets a
-fresh intent UUID, including after a rebase; a later generation cannot accidentally
-reuse a completed generation's receipt. Internal same-process rebase keeps ordinary
-mutation-history conflict detection and durably checkpoints the complete rebased
-intent before attempting another publication.
+Payloads use fixed XChaCha20-Poly1305 envelopes and HKDF purpose
+`SimultaFS/v1/local-writeback`. AAD binds the destination, volume and exact record
+kind/key. `cache.meta` authenticates directory identity. Files are mode 0600,
+directories 0700, owned by the mounting user, and symlinks/hardlinks are rejected.
+Existing v1 `UUID.pending` files are authenticated and imported atomically before
+removal. Old clients must not open the SQLite queue.
 
-## Restart and conflicts
+The configured quota bounds encrypted payloads; pending data is never evicted.
+Publication staging has at most 512 KiB of additional payload headroom to transfer
+an accepted intent into a complete namespace record. SQLite page/index/WAL overhead
+is additional disk usage, so provision more free space than the configured quota.
+Record count and workspace bounds also apply (65,536 records/keys, 64 MiB staged
+metadata). Quota/storage errors are reported. As with any fsync-backed store,
+power-loss durability requires a local filesystem and device honoring sync.
+OS swap and process dumps are outside the queue encryption boundary.
 
-Recovery runs after unlocking the volume and before mounting. In bounded batches:
+A data intent's optional inode marker 0xb001 (`SMTFSWB1` + UUID) proves its exact
+publication. A client-specific encrypted `writeback/<client UUID>` logical key
+stores the last processed namespace sequence in the same root CAS. This is a
+reserved logical namespace, not an independent mutable root. Together these
+receipts prevent duplicate replay after a remote commit followed by a lost local
+acknowledgement. Pending encrypted data objects remain until their namespace
+publication is known; restart can reupload missing prepared objects with the same
+UUID and verify bytes on an existing-object response. Completed entries are
+removed: the queue is not a retained read cache or backup.
 
-1. Authenticate and validate local records.
-2. Read a fresh pinned remote namespace.
-3. If the current inode has this intent's receipt, delete the completed local
-   record without writing remote data again. A later client preserving the receipt
-   may already have changed the file; recovery must not overwrite that newer data.
-4. Otherwise require the exact recorded baseline logical ETag and a live linked
-   regular file. Restore its patches and sparse/resize semantics, batch data uploads,
-   and publish through the existing read-set validation and root CAS.
+For rclone writeback, publication means the S3 gateway acknowledged the root. It
+does not establish that Drive has flushed it or upgrade gateway power-loss
+semantics. Remote object durability remains part of the S3 contract.
 
-A remote edit, link-count change, unlink, missing inode, invalid authentication or
-unsupported record causes recovery to **stop and preserve the queue**. It does not
-resurrect a path or overwrite someone else's inode. A same-inode conflict during
-recovery is not silently rebased as a whole-file overwrite. Independent-inode root
-contention can still rebase through the namespace protocol. Conflict-preserved
-queues require explicit operator resolution; there is no automatic discard policy.
-Keep the original directory intact. To inspect the remote volume separately,
-mount without the queue, without writing the conflicted inode until resolving it.
+## Recovery and conflicts
 
-Recovery requires connectivity and the volume password; this does not implement
-offline mounts. Do not run an older client expecting it to discover the new local
-queue, and do not clear the queue directory while acknowledged writes are pending.
-The tested crash model includes SIGKILL, lost local completion acknowledgements,
-upload failures, directory-sync failures, same-inode remote changes, corrupt
-records and cache quotas.
-It does not simulate physical host power loss or a corrupt storage controller.
+Startup authenticates the queue before remote writes, loads a fresh root and
+reconstructs pending namespace operations. Already processed sequences are retired
+using the remote ledger. Pending data requires its exact recorded inode baseline,
+or an exact published receipt; sparse writes and truncation history are restored.
+Independent-inode commits may rebase through ordinary namespace OCC.
+
+A same-inode or conflicting-name change isolates the affected file locally with
+EREMOTEIO. Its encrypted state remains, healthy entries continue recovery and the
+mount stays usable. Conflict markers survive restart. This deliberately chooses
+conservative per-file failure instead of overwriting a foreign version. Corrupt or
+unauthenticated state and backend failures remain mount-wide failures. Resolution
+is explicit; there is no automatic discard policy. Preserve the original queue.
+A separate mount without this queue can inspect the remote winner.
+
+Private clone/share construction inside an unpublished transaction does not
+create recoverable file-session intents. Administration still follows its normal
+online/offline rules. Online GC is not implemented by this change; see the
+[retained-root design direction](design/online-gc-retention.md).
 
 ## Validation
 
 ```sh
-cargo test --lib volume::session::tests::persistent
 cargo test --all-targets --all-features
-# Existing disposable localhost MinIO bucket and S3_* credentials required:
+# A disposable localhost MinIO bucket and S3_* credentials are required:
 python3 scripts/check-persistent-writeback.py \
   --binary target/debug/simultafs --password-file /private/test-password \
   --work-dir /tmp/pwb-unique-run --output /tmp/pwb-result.json
 ```
 
-The FUSE check uses unique prefixes, verifies encrypted disk bytes, kills the
-client before its first pack upload, remounts and checks exact recovery, then
-remounts again to rule out duplicate replay. A separate mounted client advances
-another inode before recovery; its commit must survive. A same-inode remote edit
-must instead reject recovery without a PUT and preserve the encrypted local intent.
-The check copies small files with ordinary
-`cp`, explicitly fsyncs them, measures actual S3 attempts and uploaded bytes, and
-checks every file after remount. `--baseline-binary` adds a matched previous-build
-control. All persistent queue files are kept on the work directory's filesystem;
-the test does not silently replace them with tmpfs.
+The check uses unique prefixes, verifies no plaintext canary in local files,
+SIGKILLs before the first data upload, recovers with an intervening independent
+client, checks a same-inode conflict alongside healthy pending data, and compares
+ordinary `cp -a` and final remote fsync against an optional baseline executable.
+Every copied file is checked after remount. The crash model is process failure
+and injected I/O errors, not physical host power loss.

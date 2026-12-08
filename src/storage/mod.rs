@@ -11,6 +11,9 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// Provider-neutral conditional object store used by `volume`.
 pub trait ObjectStore: Send + Sync {
+    fn is_local_store(&self) -> bool {
+        false
+    }
     /// True only if a namespace-root CAS conflict cannot hide an earlier applied
     /// attempt (for example, the transport never automatically retries root PUTs).
     /// Unknown backends retain the conservative commit-receipt history guard.

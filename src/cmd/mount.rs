@@ -148,11 +148,14 @@ pub(super) fn run(args: Args) -> Result<(), ConnectionError> {
             },
         )?;
         if pending > 0 {
-            log::info!("recovering {pending} encrypted pending inodes before mounting");
-            let count = runtime.block_on(volume.recover_persistent_writeback(&cache))?;
-            log::info!("recovered {count} encrypted pending inodes");
+            log::info!("found {pending} encrypted pending files");
         }
     }
+    let volume = if volume.persistent_writeback_enabled() {
+        runtime.block_on(volume.with_local_namespace())?
+    } else {
+        volume
+    };
     let shutdown = Arc::new(crate::shutdown::Shutdown::new(
         shutdown_timeout.map(Duration::from_secs),
     ));

@@ -191,6 +191,10 @@ impl S3Filesystem {
                     let id = session.base.body.id;
                     drop(session);
                     self.runtime.block_on(self.writeback.sync(id))?;
+                    if self.volume.local_namespace_enabled() {
+                        self.runtime.block_on(self.commits.barrier())?;
+                        self.volume.check_file_usable(id)?;
+                    }
                 }
                 return Ok(n);
             }

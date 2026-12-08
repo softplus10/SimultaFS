@@ -8,7 +8,7 @@ repository = "https://github.com/softplus10/SimultaFS"
 publish = false
 
 [features]
-sharing = ["dep:axum", "dep:rusqlite", "dep:reqwest", "dep:serde_json", "dep:subtle", "tokio/net"]
+sharing = ["dep:axum", "dep:reqwest", "dep:serde_json", "dep:subtle", "tokio/net"]
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
@@ -25,7 +25,7 @@ signal-hook = "0.4"
 bytes = "1"
 uuid = "1"
 axum = { version = "0.8", optional = true }
-rusqlite = { version = "0.37", features = ["bundled"], optional = true }
+rusqlite = { version = "0.37", features = ["bundled"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"], optional = true }
 serde_json = { version = "1", optional = true }
 subtle = { version = "2", optional = true }

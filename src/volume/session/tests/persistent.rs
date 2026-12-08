@@ -77,7 +77,7 @@ async fn acknowledged_small_writes_are_encrypted_on_disk_and_recovered_after_res
     );
 }
 #[tokio::test]
-async fn thirty_two_durable_files_share_one_pack_and_one_root_commit() {
+async fn thirty_two_durable_files_use_independent_objects_and_one_root_commit() {
     let server = Server::new();
     let (v, first) = configured(&server).await;
     let mut files = vec![first];
@@ -97,12 +97,12 @@ async fn thirty_two_durable_files_share_one_pack_and_one_root_commit() {
     for result in FileSession::commit_small_batch(&mut refs, &[false; 32]).await {
         result.unwrap();
     }
-    assert_eq!(server.state.pack_puts.load(Ordering::SeqCst) - packs, 1);
+    assert_eq!(server.state.pack_puts.load(Ordering::SeqCst) - packs, 32);
     assert_eq!(server.state.root_puts.load(Ordering::SeqCst) - roots, 1);
     assert_eq!(v.journal().unwrap().pending(), 0);
-    let object = pieces(&files[0].base.body)[0].object;
+    let mut objects = BTreeSet::new();
     for (i, f) in files.iter().enumerate() {
-        assert_eq!(pieces(&f.base.body)[0].object, object);
+        assert!(objects.insert(pieces(&f.base.body)[0].object));
         let mut reader = v
             .file(v.load(f.base.body.id).await.unwrap(), &server.cache)
             .unwrap();
@@ -136,7 +136,7 @@ async fn restart_batches_pending_files_and_preserves_sparse_resize_history() {
         v.recover_persistent_writeback(&server.cache).await.unwrap(),
         8
     );
-    assert_eq!(server.state.pack_puts.load(Ordering::SeqCst) - puts, 1);
+    assert_eq!(server.state.pack_puts.load(Ordering::SeqCst) - puts, 8);
     let mut f = v.file(v.load(id).await.unwrap(), &server.cache).unwrap();
     let mut wanted = vec![0; 4096];
     wanted[..100].fill(3);
@@ -159,10 +159,17 @@ async fn recovery_refuses_a_same_inode_remote_edit_and_keeps_the_local_intent() 
     drop(file);
     let v = restart(&v, options(&server));
     let before = server.state.root_puts.load(Ordering::SeqCst);
-    assert!(v.recover_persistent_writeback(&server.cache).await.is_err());
+    assert_eq!(
+        v.recover_persistent_writeback(&server.cache).await.unwrap(),
+        0
+    );
     assert_eq!(server.state.root_puts.load(Ordering::SeqCst), before);
     assert_eq!(v.journal().unwrap().pending(), 1);
-    let mut reader = v.file(v.load(id).await.unwrap(), &server.cache).unwrap();
+    assert!(v.file(v.load(id).await.unwrap(), &server.cache).is_err());
+    let remote = fresh(&v);
+    let mut reader = remote
+        .file(remote.load(id).await.unwrap(), &server.cache)
+        .unwrap();
     assert_eq!(reader.read(0, 100).await.unwrap(), b"remote writer");
 }
 #[tokio::test]
@@ -209,15 +216,23 @@ async fn wrong_destination_corruption_and_second_owner_fail_before_remote_writes
     let mut wrong = options(&server);
     wrong.destination = "different-bucket".into();
     assert!(fresh(&v).enable_persistent_writeback(wrong).is_err());
-    let path = std::fs::read_dir(options(&server).directory)
-        .unwrap()
-        .map(|e| e.unwrap().path())
-        .find(|p| p.extension().is_some_and(|v| v == "pending"))
+    let path = options(&server).directory.join("pending.sqlite");
+    let db = rusqlite::Connection::open(&path).unwrap();
+    let (key, mut bytes): (String, Vec<u8>) = db
+        .query_row(
+            "SELECT key,cipher FROM blobs WHERE kind=1 LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
         .unwrap();
-    let mut bytes = std::fs::read(&path).unwrap();
     let n = bytes.len();
     bytes[n - 1] ^= 1;
-    std::fs::write(&path, &bytes).unwrap();
+    db.execute(
+        "UPDATE blobs SET cipher=? WHERE kind=1 AND key=?",
+        rusqlite::params![bytes, key],
+    )
+    .unwrap();
+    drop(db);
     let before = server.state.root_puts.load(Ordering::SeqCst);
     assert!(
         fresh(&v)
@@ -303,7 +318,7 @@ async fn quota_does_not_evict_accepted_pending_data() {
 }
 
 #[tokio::test]
-async fn full_size_small_files_wait_for_the_shared_pack_barrier() {
+async fn full_size_small_files_use_independent_objects_at_the_commit_barrier() {
     let server = Server::new();
     let (v, first) = server
         .file_with_policy(WriterPolicy {
@@ -333,7 +348,7 @@ async fn full_size_small_files_wait_for_the_shared_pack_barrier() {
     for result in FileSession::commit_small_batch(&mut refs, &[true; 4]).await {
         result.unwrap();
     }
-    assert_eq!(server.state.pack_puts.load(Ordering::SeqCst), 1);
+    assert_eq!(server.state.pack_puts.load(Ordering::SeqCst), 4);
     assert_eq!(v.journal().unwrap().pending(), 0);
 }
 
@@ -346,7 +361,7 @@ async fn another_session_cannot_replace_an_acknowledged_local_intent() {
     first.write(0, b"accepted durable bytes").await.unwrap();
     let receipt = first.persistent.unwrap();
     assert!(other.write(0, b"competing producer").await.is_err());
-    assert_eq!(v.journal().unwrap().receipts(), vec![receipt]);
+    assert_eq!(v.journal().unwrap().receipts().unwrap(), vec![receipt]);
     drop(first);
     drop(other);
     let v = restart(&v, options(&server));
@@ -489,10 +504,6 @@ async fn failed_checkpoint_syncs_never_retire_the_previous_acknowledged_record()
     let (v, mut file) = configured(&server).await;
     file.write(0, b"acknowledged").await.unwrap();
     let receipt = file.persistent.unwrap();
-    let accepted = options(&server).directory.join(format!(
-        "{}.pending",
-        uuid::Uuid::from_bytes(receipt.intent).simple()
-    ));
     for bytes in [
         b"first failed checkpoint".as_slice(),
         b"second failed checkpoint",
@@ -503,13 +514,13 @@ async fn failed_checkpoint_syncs_never_retire_the_previous_acknowledged_record()
             .store(true, Ordering::SeqCst);
         assert!(file.write(0, bytes).await.is_err());
         assert!(
-            accepted.is_file(),
+            v.journal().unwrap().intent(receipt).is_ok(),
             "an unsynced replacement retired acknowledged data"
         );
     }
     file.checkpoint_local().unwrap();
     assert!(
-        !accepted.exists(),
+        v.journal().unwrap().intent(receipt).is_err(),
         "the synced complete replacement may retire its predecessor"
     );
     file.commit().await.unwrap();

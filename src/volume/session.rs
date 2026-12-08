@@ -155,6 +155,7 @@ impl FileSession {
     }
 
     pub async fn read(&mut self, offset: u64, size: usize) -> Result<Vec<u8>> {
+        self.volume.ensure_usable(self.base.body.id)?;
         for _ in 0..CAS_ATTEMPTS {
             match self.read_once(offset, size).await {
                 Err(Error::ChunkMissing) => self.refresh(true).await?,
@@ -219,6 +220,7 @@ impl FileSession {
         bytes: &[u8],
         origin: Option<u64>,
     ) -> Result<usize> {
+        self.volume.ensure_usable(self.base.body.id)?;
         if bytes.is_empty() {
             return Ok(0);
         }
@@ -306,6 +308,7 @@ impl FileSession {
     }
 
     pub fn resize(&mut self, size: u64) -> Result<()> {
+        self.volume.ensure_usable(self.base.body.id)?;
         self.check_size(size)?;
         if size == self.size {
             return Ok(());
@@ -379,6 +382,9 @@ impl FileSession {
                 offset,
                 bytes,
                 memory,
+                journal_receipt: self
+                    .persistent
+                    .filter(|_| self.size <= super::persistent_writeback::SMALL_FILE_LIMIT as u64),
             });
         }
         self.uploads.enqueue(&self.volume, &self.base, snapshots)
@@ -458,6 +464,7 @@ impl FileSession {
     /// Caller serializes this barrier with writes. FUSE holds the per-file
     /// session mutex through publication: later writes enter the next generation.
     pub fn clear_setid(&mut self) -> Result<()> {
+        self.volume.ensure_usable(self.base.body.id)?;
         let mode = self.metadata.mode & !0o6000;
         if mode != self.metadata.mode {
             self.metadata.mode = mode;
@@ -481,6 +488,7 @@ impl FileSession {
     }
 
     pub fn update_metadata(&mut self, update: &MetadataUpdate, actor: (u32, u32)) -> Result<()> {
+        self.volume.ensure_usable(self.base.body.id)?;
         if update.is_empty() {
             return Ok(());
         }
@@ -588,6 +596,14 @@ impl FileSession {
                     candidate.journal_suspended = false;
                     candidate.persistent_dirty = true;
                     candidate.checkpoint_local()?;
+                    if self.volume.local_namespace().is_some()
+                        && let Some(old) = self.persistent
+                    {
+                        self.volume
+                            .journal()
+                            .ok_or(Error::Invalid)?
+                            .abandon_objects(old)?;
+                    }
                     *self = candidate;
                     return Ok(());
                 }
@@ -650,6 +666,7 @@ impl FileSession {
     }
 
     async fn stage_commit(&mut self) -> Result<()> {
+        self.volume.ensure_usable(self.base.body.id)?;
         self.checkpoint_local()?;
         if !self.edits.changed && self.uploads.is_idle() {
             return Ok(());
