@@ -17,6 +17,7 @@ struct Memory {
     objects: Mutex<BTreeMap<String, StoredObject>>,
     serial: AtomicU64,
     gets: AtomicU64,
+    page_read_delay_ms: AtomicU64,
     lists: AtomicU64,
     virtual_objects: AtomicU64,
     virtual_hidden: AtomicBool,
@@ -43,6 +44,12 @@ impl ObjectStore for Memory {
     ) -> BoxFuture<'a, Result<Option<StoredObject>>> {
         Box::pin(async move {
             self.gets.fetch_add(1, Ordering::SeqCst);
+            if key.contains("/namespace/pages/") {
+                let delay = self.page_read_delay_ms.load(Ordering::SeqCst);
+                if delay > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                }
+            }
             let value = self.objects.lock().unwrap().get(key).cloned();
             if value.as_ref().is_some_and(|v| v.bytes.len() > limit) {
                 return Err("read limit".into());
@@ -596,6 +603,7 @@ async fn sweep_rejects_a_shared_page_before_listing_or_deleting_candidates() {
         .unwrap();
     let leaf = wire::Page::Leaf(vec![wire::Entry {
         key,
+        inline: Vec::new(),
         value: wire::Reference {
             id: [9; 16],
             len: 1,
@@ -945,4 +953,89 @@ async fn uncontended_commit_uses_no_preflight_get() {
     assert!(n.commit(&t).await.unwrap());
     assert_eq!(m.gets.load(Ordering::SeqCst), before);
     assert_eq!(bytes(&n, "unit/fast").await, Some(vec![1]));
+}
+
+#[tokio::test]
+async fn bundled_leaf_reads_small_revisions_and_external_spills_without_changing_etags() {
+    use crate::format::namespace as wire;
+    let (m, n) = setup().await;
+    let tx = n.begin().await.unwrap();
+    for i in 0..24 {
+        tx.put(&format!("unit/inode-{i:03}"), vec![i as u8; 256], None)
+            .await
+            .unwrap();
+    }
+    tx.put("unit/large", vec![9; wire::MAX_INLINE + 1], None)
+        .await
+        .unwrap();
+    assert!(n.commit(&tx).await.unwrap());
+    let cold = n.with_empty_caches();
+    let view = cold.read_view().await.unwrap();
+    let before = m.gets.load(Ordering::SeqCst);
+    for i in 0..24 {
+        let key = format!("unit/inode-{i:03}");
+        let object = view.get(&key, 256).await.unwrap().unwrap();
+        assert_eq!(object.bytes, vec![i as u8; 256]);
+        assert_eq!(object.etag, view.head_etag(&key).await.unwrap());
+    }
+    // All 25 keys fit in one leaf: only one page GET for 24 inode reads.
+    assert_eq!(
+        m.gets.load(Ordering::SeqCst) - before,
+        1,
+        "one bundled leaf for all 24 inodes"
+    );
+    let before = m.gets.load(Ordering::SeqCst);
+    assert_eq!(
+        view.get("unit/large", wire::MAX_INLINE + 1)
+            .await
+            .unwrap()
+            .unwrap()
+            .bytes,
+        vec![9; wire::MAX_INLINE + 1]
+    );
+    assert_eq!(
+        m.gets.load(Ordering::SeqCst) - before,
+        1,
+        "large value spills externally"
+    );
+}
+
+#[tokio::test]
+async fn disjoint_updates_in_one_bundled_leaf_rebase_without_losing_a_neighbor() {
+    let (_, n) = setup().await;
+    n.put("unit/a", vec![1], None).await.unwrap();
+    n.put("unit/b", vec![2], None).await.unwrap();
+    let old = n.read_view().await.unwrap();
+    let a = n.begin().await.unwrap();
+    let b = n.begin().await.unwrap();
+    let first = a.get("unit/a", 16).await.unwrap().unwrap();
+    let second = b.get("unit/b", 16).await.unwrap().unwrap();
+    a.put("unit/a", vec![3], Some(&first.etag)).await.unwrap();
+    b.put("unit/b", vec![4], Some(&second.etag)).await.unwrap();
+    assert!(n.commit(&a).await.unwrap());
+    assert!(n.commit(&b).await.unwrap());
+    assert_eq!(bytes(&n, "unit/a").await, Some(vec![3]));
+    assert_eq!(bytes(&n, "unit/b").await, Some(vec![4]));
+    assert_eq!(bytes(old.as_ref(), "unit/a").await, Some(vec![1]));
+    assert_eq!(bytes(old.as_ref(), "unit/b").await, Some(vec![2]));
+    assert!(n.metrics().rebases > 0);
+}
+
+#[tokio::test]
+async fn concurrent_cold_inode_reads_share_one_bundled_page_download() {
+    let (m, n) = setup().await;
+    n.put("unit/inode", vec![7; 256], None).await.unwrap();
+    let cold = n.with_empty_caches();
+    let view = cold.read_view().await.unwrap();
+    m.page_read_delay_ms.store(20, Ordering::SeqCst);
+    let before = m.gets.load(Ordering::SeqCst);
+    let mut jobs = tokio::task::JoinSet::new();
+    for _ in 0..16 {
+        let view = view.clone();
+        jobs.spawn(async move { view.get("unit/inode", 256).await.unwrap().unwrap().bytes });
+    }
+    while let Some(result) = jobs.join_next().await {
+        assert_eq!(result.unwrap(), vec![7; 256]);
+    }
+    assert_eq!(m.gets.load(Ordering::SeqCst) - before, 1);
 }

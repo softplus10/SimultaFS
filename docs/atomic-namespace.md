@@ -1,11 +1,15 @@
 # Atomic namespace (breaking format)
 
-Header v6 and inode v12 replace directory leases and independent inode publication.
+Header v7 and inode v12 replace directory leases and independent inode publication.
 Older volumes and clients are rejected. There is no compatibility mode or in-place
 migration. Export a volume with its old client and import into a separately created
 new volume; keep the original until the copy is verified. Never format over an
 existing prefix. All active clients must use this protocol and one strongly
 conditional S3 endpoint. The existing Drive volume is not converted by this change.
+
+This branch is an experimental radix-inline comparison, not the adopted clustered
+inode-table architecture. See [the clustered inode-table proposal](design/clustered-inode-table.md).
+Do not deploy this format over the existing Drive volume.
 
 ## Commit protocol
 
@@ -64,9 +68,13 @@ Root and radix pages use the volume AEAD and an HKDF-SHA256 key with filesystem-
 salt and purpose `SimultaFS/v1/namespace`. AAD binds the namespace schema,
 filesystem ID, physical object name, algorithm and nonce. Canonical Postcard frames
 are `SMTFSNSE`/`SMTFSNPE` for encrypted envelopes and `SMTFSNSR`/`SMTFSNSP`
-for plaintext payloads, all version 1. Root payload contains a u64 generation,
+for plaintext payloads, all version 2. Root payload contains a u64 generation,
 optional page reference and recent commit UUIDs. A reference has a UUID and u32
-encoded plaintext length. Pages are sorted leaves of logical-key/revision pairs
+encoded plaintext length. Leaves additionally embed an optional copy (at most
+2 KiB) of each small revision; UUID and length remain its logical identity.
+The external revision objects are still uploaded and retained, so this prototype
+changes read amplification without claiming fewer PUTs. Large values spill to
+external revisions. Pages are sorted leaves of logical-key/revision pairs
 or sorted branches of nibble/page-reference pairs. SHA-256 of the logical key
 selects one of 16 children at each depth. Leaf path and ordering are validated.
 
@@ -88,15 +96,14 @@ Spool creation/write failure aborts before namespace deletion; earlier GC phases
 may already have reclaimed other orphans. Retired-object count has no
 fixed 100,000 ceiling. Mark-memory budgets remain separately configurable.
 
-The per-volume immutable page cache retains at most 128 pages;
-it uses LRU eviction and never substitutes a cached mutable root without checking S3.
-A separate immutable ciphertext revision LRU retains at most 128 entries / 8 MiB,
-with a 256 KiB per-entry limit. The S3 backend cache is bypassed for immutable
-namespace metadata, retaining the control-request budget without storing duplicate
-ciphertext copies or evicting the mutable-root validator. Revision identity and declared length are checked;
-negative results and errors are not cached. Old pinned transactions keep their
-revision identity, while new operations always fetch the current root. Offline
-GC/fsck and offline restore start with cold namespace caches. Online capture does not scan.
+The per-volume immutable page cache retains up to 4,096 pages within an 8 MiB
+encoded-page budget. The immutable revision cache allows up to 4,096 entries
+within an 8 MiB ciphertext budget. Keys, decoded structures and temporary clones
+have additional memory overhead. Page cache misses for the same reference/path
+share one in-flight download. Normal metadata reads may retain a validated root
+for the configured TTL (mount default 20 seconds); writes still validate with
+root CAS and fresh read-set checks after contention. Immutable revisions bypass
+the backend conditional-GET cache.
 
 The first commit attempt uses the transaction's pinned root and ETag without
 fetching a preflight root. Successful CAS is the validation of that exact root.

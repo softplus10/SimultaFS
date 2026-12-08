@@ -1,4 +1,4 @@
-//! Atomic namespace v1: encrypted root register and immutable radix-tree pages.
+//! Atomic namespace v2: encrypted root and radix leaves with bundled revisions.
 use super::{
     codec,
     header::{Algorithm, FormatError, SealedRegion},
@@ -6,7 +6,8 @@ use super::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-pub const VERSION: u16 = 1;
+pub const VERSION: u16 = 2;
+pub const MAX_INLINE: usize = 2048;
 pub const MAX_PAGE: usize = 64 * 1024;
 pub const MAX_ROOT: usize = 16 * 1024;
 pub const LEAF_ENTRIES: usize = 32;
@@ -40,6 +41,9 @@ pub struct Root {
 pub struct Entry {
     pub key: String,
     pub value: Reference,
+    /// An authenticated copy of a small immutable revision. Empty means external.
+    #[serde(deserialize_with = "codec::bounded::<_, _, MAX_INLINE>")]
+    pub inline: Vec<u8>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Child {
@@ -155,6 +159,9 @@ impl Page {
                     entry.value.validate(
                         crate::format::inode::MAX_INODE_SIZE.max(super::header::MAX_SIZE),
                     )?;
+                    if !entry.inline.is_empty() && entry.inline.len() != entry.value.len as usize {
+                        return Err(FormatError::Invalid("namespace inline revision length"));
+                    }
                 }
             }
             Self::Branch(children) => {

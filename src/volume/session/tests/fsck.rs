@@ -335,15 +335,20 @@ async fn unreadable_inode_preserves_parent_nlink() {
     let server = Server::new();
     let v = make_volume(&server).await;
     let sub = v.create(v.root, "sub", DIRECTORY).await.unwrap();
-    let key = v.physical_name(&v.inode_name(&sub.body.id).unwrap()).await;
-    server
-        .state
-        .objects
-        .lock()
+    // Corrupt the canonical revision (both bundled and external forms), not
+    // just the healthy bundle's redundant external copy.
+    let key = v.inode_name(&sub.body.id).unwrap();
+    let mut stored = v
+        .store
+        .get(&key, inode::MAX_INODE_SIZE)
+        .await
         .unwrap()
-        .get_mut(&key)
-        .unwrap()
-        .0[0] ^= 1;
+        .unwrap();
+    stored.bytes[0] ^= 1;
+    v.store
+        .put(&key, stored.bytes, Some(&stored.etag))
+        .await
+        .unwrap();
     assert_eq!(v.load(v.root).await.unwrap().body.nlink, 3);
     let report = v
         .fsck(FsckOptions {

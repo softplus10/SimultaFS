@@ -25,9 +25,15 @@ async fn repeated_large_directory_attributes_reuse_immutable_revisions() {
         .set_metadata_cache_ttl(Duration::from_secs(20))
         .unwrap();
     let entries = reader.list(reader.root).await.unwrap();
+    let cold_before = server.state.payload_gets.load(Ordering::SeqCst);
     for entry in &entries {
         reader.load(entry.id).await.unwrap();
     }
+    assert_eq!(
+        server.state.payload_gets.load(Ordering::SeqCst) - cold_before,
+        0,
+        "cold inode attributes must come from bundled radix leaves"
+    );
     let before = server.state.payload_gets.load(Ordering::SeqCst);
     for entry in &entries {
         reader.load(entry.id).await.unwrap();
@@ -113,7 +119,11 @@ async fn inherited_create_reuses_parent_read_and_keeps_setgid_rules() {
     assert_eq!(file.body.metadata.gid, 42);
     assert_eq!(file.body.metadata.uid, 11);
     assert_eq!(file.body.metadata.mode, 0o640);
-    assert_eq!(server.state.payload_gets.load(Ordering::SeqCst) - before, 1);
+    assert_eq!(
+        server.state.payload_gets.load(Ordering::SeqCst) - before,
+        0,
+        "parent revision is bundled with its radix leaf"
+    );
     let directory = v
         .create_inheriting_metadata(
             v.root,
@@ -452,8 +462,14 @@ async fn indexed_missing_pages_and_failed_inode_publication_preserve_the_previou
     let key = v
         .file_page_name(&loaded, &root.versions.as_ref().unwrap().child)
         .unwrap();
-    let key = v.physical_name(&key).await;
-    let page = server.state.objects.lock().unwrap().remove(&key).unwrap();
+    // Remove the canonical logical index page, including its bundled form.
+    let page = v
+        .store
+        .get(&key, inode::MAX_INODE_SIZE)
+        .await
+        .unwrap()
+        .unwrap();
+    v.store.delete(&key).await.unwrap();
     let v = Arc::new(v.cold_view());
     let mut cold = v.file(loaded, &server.cache).unwrap();
     assert_eq!(cold.read(0, 3).await.unwrap(), vec![0; 3]);
@@ -462,7 +478,7 @@ async fn indexed_missing_pages_and_failed_inode_publication_preserve_the_previou
         Err(Error::ChunkMissing)
     ));
     assert_eq!(v.inode_etag(id).await.unwrap(), previous);
-    server.state.objects.lock().unwrap().insert(key, page);
+    v.store.put(&key, page.bytes, None).await.unwrap();
     drop(cold);
     let mut f = v.file(v.load(id).await.unwrap(), &server.cache).unwrap();
     f.prepare().await.unwrap();
@@ -640,5 +656,70 @@ async fn standalone_attribute_update_uses_one_write_transaction() {
     assert_eq!(
         v.load(file.body.id).await.unwrap().body.metadata.mode,
         0o640
+    );
+}
+
+#[tokio::test]
+async fn packed_inode_attributes_follow_hardlinks_across_directories_and_keep_snapshots() {
+    let server = Server::new();
+    let v = Volume::format(
+        Connection::test_client(&server.endpoint),
+        "unit/".into(),
+        b"packed links",
+        WriterPolicy::default(),
+    )
+    .await
+    .unwrap();
+    let left = v
+        .create(v.root, "left", inode::DIRECTORY)
+        .await
+        .unwrap()
+        .body
+        .id;
+    let right = v
+        .create(v.root, "right", inode::DIRECTORY)
+        .await
+        .unwrap()
+        .body
+        .id;
+    let file = v.create(left, "file", inode::FILE).await.unwrap().body.id;
+    v.link(file, right, "alias").await.unwrap();
+    let old = v.fresh_read_view().await.unwrap();
+    v.update_metadata(
+        file,
+        &crate::volume::MetadataUpdate {
+            mode: Some(0o600),
+            ..Default::default()
+        },
+        (0, 0),
+    )
+    .await
+    .unwrap();
+    for dir in [left, right] {
+        let entries = v.directory_after_with_inodes(dir, None, 32).await.unwrap();
+        assert_eq!(entries[0].0.id, file);
+        assert_eq!(entries[0].1.as_ref().unwrap().body.metadata.mode, 0o600);
+        assert_eq!(entries[0].1.as_ref().unwrap().body.nlink, 2);
+    }
+    v.unlink(left, "file").await.unwrap();
+    assert_eq!(
+        v.lookup_with_inode(right, "alias")
+            .await
+            .unwrap()
+            .unwrap()
+            .1
+            .body
+            .nlink,
+        1
+    );
+    assert_eq!(
+        old.lookup_with_inode(left, "file")
+            .await
+            .unwrap()
+            .unwrap()
+            .1
+            .body
+            .nlink,
+        2
     );
 }

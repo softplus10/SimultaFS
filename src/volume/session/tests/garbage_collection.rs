@@ -167,31 +167,31 @@ async fn offline_gc_aborts_before_deletion_on_inventory_limit_missing_references
         .insert(chunk.clone(), (vec![0], original.1.clone()));
     assert!(v.collect_garbage(sweep()).await.is_err());
     server.state.objects.lock().unwrap().insert(chunk, original);
-    let root_key = v.physical_name(&v.inode_name(&v.root).unwrap()).await;
-    let original = server
-        .state
-        .objects
-        .lock()
+    // Publish malformed canonical metadata; corrupting only an external
+    // duplicate no longer makes a healthy inline revision unreadable.
+    let root_key = v.inode_name(&v.root).unwrap();
+    let original = v
+        .store
+        .get(&root_key, inode::MAX_INODE_SIZE)
+        .await
         .unwrap()
-        .get(&root_key)
+        .unwrap();
+    let mut bad = original.bytes.clone();
+    bad[0] ^= 1;
+    let PutResult::Applied(etag) = v
+        .store
+        .put(&root_key, bad, Some(&original.etag))
+        .await
         .unwrap()
-        .clone();
-    server
-        .state
-        .objects
-        .lock()
-        .unwrap()
-        .get_mut(&root_key)
-        .unwrap()
-        .0[0] ^= 1;
+    else {
+        panic!()
+    };
     assert!(v.collect_garbage(sweep()).await.is_err());
-    server
-        .state
-        .objects
-        .lock()
-        .unwrap()
-        .insert(root_key.clone(), original);
-    *server.state.deny_get_once.lock().unwrap() = Some(root_key);
+    v.store
+        .put(&root_key, original.bytes, Some(&etag))
+        .await
+        .unwrap();
+    *server.state.deny_get_once.lock().unwrap() = Some(format!("{}namespace/root", v.prefix));
     assert!(v.collect_garbage(sweep()).await.is_err());
     assert_eq!(server.state.delete_started.load(Ordering::SeqCst), 0);
     assert!(server.state.objects.lock().unwrap().contains_key(&unused));

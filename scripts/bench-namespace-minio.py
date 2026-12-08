@@ -58,6 +58,8 @@ def summarize(events):
     result['by_client'] = {str(client): dict(requests=sum(e['client'] == client for e in events),
         root_conflicts=sum(e['client'] == client and e['method'] == 'PUT' and e['category'] == 'root' and e['status'] == 412 for e in events))
         for client in sorted({e['client'] for e in events})}
+    result['response_bytes'] = sum(e.get('response_bytes', 0) for e in events)
+    result['upload_bytes'] = sum(e.get('upload_bytes', 0) for e in events)
     return result
 
 
@@ -72,13 +74,25 @@ def main():
     parser.add_argument('--latency-ms', type=float, default=0,
                         help='Optional added round-trip delay per HTTP attempt; zero is native MinIO.')
     parser.add_argument('--copy-only', action='store_true', help='Stop after the verified eight-file cp workload.')
+    parser.add_argument('--directory-entries', type=int, default=0, help='Benchmark cold and repeated ls -ln of this many empty files (1..10000).')
+    parser.add_argument('--background-entries', type=int, default=0, help='Other files outside the measured directory (0..10000).')
+    parser.add_argument('--directory-file-bytes', type=int, default=0, help='Bytes per foreground file for directory-only benchmarks (0..65536).')
+    parser.add_argument('--metadata-updates', type=int, default=0, help='Alternate chmod on one file and measure upload/retained bytes (0..10000).')
     parser.add_argument('--metadata-cache-seconds', type=int, default=0, help='Client metadata TTL; 0 retains strict benchmark visibility.')
     args = parser.parse_args()
     if not 1 <= args.rounds <= 20 or not 0 <= args.latency_ms <= 100:
         parser.error('rounds must be 1..20 and added latency 0..100 ms')
     if not 0 <= args.metadata_cache_seconds <= 300:
         parser.error('metadata-cache-seconds must be 0..300')
-    if args.metadata_cache_seconds and not args.copy_only:
+    if not 0 <= args.directory_entries <= 10000 or not 0 <= args.background_entries <= 10000:
+        parser.error('directory/background entries must be 0..10000')
+    if not 0 <= args.metadata_updates <= 10000 or (args.metadata_updates and not args.directory_entries):
+        parser.error('metadata updates require directory entries and must be 0..10000')
+    if not 0 <= args.directory_file_bytes <= 65536:
+        parser.error('directory file bytes must be 0..65536')
+    if args.background_entries and not args.directory_entries:
+        parser.error('background entries require --directory-entries')
+    if args.metadata_cache_seconds and not (args.copy_only or args.directory_entries):
         parser.error('cached metadata requires --copy-only; contention assertions expect immediate visibility')
     os.umask(0o077)
     work = Path(args.work_dir).resolve()
@@ -160,7 +174,7 @@ def main():
                 category = 'pack' if '/packs/' in path else helpers.s3_category(self.path)
                 with event_lock:
                     events.append(dict(start=started, method=self.command, status=status,
-                        seconds=time.time()-started, category=category, client=self.server.client_id))
+                        seconds=time.time()-started, category=category, client=self.server.client_id, response_bytes=len(payload), upload_bytes=len(body or b'') if self.command == 'PUT' else 0))
         do_GET = do_PUT = do_HEAD = do_DELETE = do_POST = forward
 
     proxies, threads, clients = [], [], []
@@ -168,6 +182,9 @@ def main():
     prefix = 'minio-namespace-'+uuid.uuid4().hex+'/'
     common = ['--prefix', prefix, '--password-file', str(password), '--timeout-seconds', '60', '--parallelism', '2']
     verified = False
+    configured_latency = args.latency_ms
+    if args.directory_entries:
+        args.latency_ms = 0  # Seed and mount without adding WAN latency.
 
     def start(client):
         processes[client] = subprocess.Popen([binary, 'mount', str(mounts[client]), *common,
@@ -251,6 +268,49 @@ def main():
         with phase('mount', setup=True):
             start(0)
         m = mounts[0]
+        if args.directory_entries:
+            (m/'target').mkdir()
+            (m/'background').mkdir()
+            paths = [m/'target'/f'file-{i:05}.png' for i in range(args.directory_entries)]
+            paths += [m/'background'/f'other-{i:05}' for i in range(args.background_entries)]
+            payload = bytes([73]) * args.directory_file_bytes
+            def seed(path):
+                if payload and path.parent.name == 'target':
+                    with path.open('xb') as stream:
+                        stream.write(payload)
+                else:
+                    create_empty(path)
+            with phase('seed_directory', setup=True):
+                with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+                    list(pool.map(seed, paths))
+            stop(0)
+            start(0)  # A fresh process also discards the inode/radix caches.
+            target = mounts[0]/'target'
+            args.latency_ms = configured_latency
+            with phase('list_attributes_cold'):
+                subprocess.run(['ls', '-ln', str(target)], stdout=subprocess.DEVNULL,
+                               check=True, timeout=300)
+            time.sleep(1.1)  # Expire kernel READDIRPLUS attributes before repeating.
+            with phase('list_attributes_repeat'):
+                subprocess.run(['ls', '-ln', str(target)], stdout=subprocess.DEVNULL,
+                               check=True, timeout=300)
+            assert len(os.listdir(target)) == args.directory_entries
+            if args.metadata_updates:
+                args.latency_ms = 0
+                def inventory_bytes():
+                    output = subprocess.check_output([binary, 's3', 'usage', '--prefix', prefix,
+                        '--max-objects', '100000'], env=clients[0], text=True)
+                    return {line.split(':',1)[0]: int(line.split(':',1)[1])
+                            for line in output.splitlines() if line.startswith('Current listed')}
+                before_inventory = inventory_bytes()
+                with phase('metadata_updates', updates=args.metadata_updates, added_round_trip_ms=0) as row:
+                    for i in range(args.metadata_updates):
+                        os.chmod(target/'file-00000.png', 0o640 if i % 2 == 0 else 0o600)
+                phases[-1]['inventory_before'] = before_inventory
+                phases[-1]['inventory_after'] = inventory_bytes()
+                args.latency_ms = configured_latency
+            verified = True
+            return 0  # finally still unmounts, records the report and deletes test data.
         with phase('mkdir_root'):
             (m/'a').mkdir()
         with phase('mkdir_nested'):
@@ -414,12 +474,14 @@ def main():
         report = dict(label=args.label, measured_at=datetime.datetime.now(datetime.timezone.utc).isoformat(),
             backend='isolated local MinIO', filesystem=filesystem, minio_version=version, minio_sha256=sha256(minio),
             binary_sha256=sha256(binary), added_round_trip_ms=args.latency_ms,
-            settings=dict(clients=[1,2,4,8],rounds=args.rounds,parallelism=2,s3_requests=8,proxy_connection='close',copy_only=args.copy_only,metadata_cache_seconds=args.metadata_cache_seconds),
+            settings=dict(clients=[1,2,4,8],rounds=args.rounds,parallelism=2,s3_requests=8,proxy_connection='close',copy_only=args.copy_only,metadata_cache_seconds=args.metadata_cache_seconds, directory_entries=args.directory_entries, background_entries=args.background_entries, directory_file_bytes=args.directory_file_bytes, metadata_updates=args.metadata_updates),
             verified=verified and not cleanup_errors, cleanup_errors=cleanup_errors, phases=phases)
         (work/'report.json').write_text(json.dumps(report,indent=2)+'\n')
         if not cleanup_errors:
             shutil.rmtree(data)
         print('Sanitized report: '+str(work/'report.json'), flush=True)
+        if cleanup_errors:
+            raise RuntimeError('Benchmark cleanup failed; inspect report.json')
     return 0 if verified and not cleanup_errors else 1
 
 

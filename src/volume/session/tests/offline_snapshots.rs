@@ -311,8 +311,15 @@ async fn missing_or_corrupt_catalog_and_missing_snapshot_inode_abort_gc_before_d
     let server = Server::new();
     let v = volume(&server, 1).await;
     let info = v.create_snapshot("saved", offline()).await.unwrap();
-    let key = v.physical_name(&v.snapshot_catalog_name()).await;
-    let catalog = server.state.objects.lock().unwrap().remove(&key).unwrap();
+    // Inject faults into canonical metadata, including its bundled copy.
+    let key = v.snapshot_catalog_name();
+    let catalog = v
+        .store
+        .get(&key, crate::format::header::MAX_SIZE)
+        .await
+        .unwrap()
+        .unwrap();
+    v.store.delete(&key).await.unwrap();
     let deletes = server.state.delete_started.load(Ordering::SeqCst);
     assert!(
         v.collect_garbage(GcOptions {
@@ -323,12 +330,9 @@ async fn missing_or_corrupt_catalog_and_missing_snapshot_inode_abort_gc_before_d
         .is_err()
     );
     assert!(v.cold_view().list_snapshots().await.is_err());
-    server
-        .state
-        .objects
-        .lock()
-        .unwrap()
-        .insert(key.clone(), (vec![0; 20], catalog.1.clone()));
+    let PutResult::Applied(bad_etag) = v.store.put(&key, vec![0; 20], None).await.unwrap() else {
+        panic!()
+    };
     assert!(
         v.collect_garbage(GcOptions {
             delete: true,
@@ -337,10 +341,17 @@ async fn missing_or_corrupt_catalog_and_missing_snapshot_inode_abort_gc_before_d
         .await
         .is_err()
     );
-    server.state.objects.lock().unwrap().insert(key, catalog);
-    let view = v.snapshot_volume(&info);
-    let key = v.physical_name(&view.inode_name(&view.root).unwrap()).await;
-    server.state.objects.lock().unwrap().remove(&key);
+    v.store
+        .put(&key, catalog.bytes, Some(&bad_etag))
+        .await
+        .unwrap();
+    // A missing retained radix page must also fail closed before any deletion.
+    let page_key = format!(
+        "{}namespace/pages/{}",
+        v.prefix,
+        uuid::Uuid::from_bytes(info.tree.id).simple()
+    );
+    server.state.objects.lock().unwrap().remove(&page_key);
     assert!(
         v.collect_garbage(GcOptions {
             delete: true,
@@ -368,10 +379,24 @@ async fn catalog_ciphertext_cannot_be_moved_to_another_volume_or_prefix() {
     )
     .await
     .unwrap();
-    let a_key = a.physical_name(&a.snapshot_catalog_name()).await;
-    let b_key = b.physical_name(&b.snapshot_catalog_name()).await;
-    let data = server.state.objects.lock().unwrap()[&a_key].clone();
-    server.state.objects.lock().unwrap().insert(b_key, data);
+    let a_key = a.snapshot_catalog_name();
+    let b_key = b.snapshot_catalog_name();
+    let data = a
+        .store
+        .get(&a_key, crate::format::header::MAX_SIZE)
+        .await
+        .unwrap()
+        .unwrap();
+    let target = b
+        .store
+        .get(&b_key, crate::format::header::MAX_SIZE)
+        .await
+        .unwrap()
+        .unwrap();
+    b.store
+        .put(&b_key, data.bytes, Some(&target.etag))
+        .await
+        .unwrap();
     assert!(b.cold_view().list_snapshots().await.is_err());
 }
 

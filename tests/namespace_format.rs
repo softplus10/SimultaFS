@@ -67,6 +67,7 @@ fn radix_pages_validate_order_depth_reference_and_hash_path() {
     let leaf = Page::Leaf(vec![Entry {
         key: "a".into(),
         value: reference(),
+        inline: Vec::new(),
     }]);
     let bytes = leaf.encode().unwrap();
     assert!(Page::decode(&bytes, &[slot(&hash("a"), 0)]).is_ok());
@@ -77,10 +78,12 @@ fn radix_pages_validate_order_depth_reference_and_hash_path() {
         Entry {
             key: "a".into(),
             value: reference(),
+            inline: Vec::new(),
         },
         Entry {
             key: "a".into(),
             value: reference(),
+            inline: Vec::new(),
         },
     ]);
     assert!(Page::decode(&duplicate.encode().unwrap(), &[]).is_err());
@@ -94,4 +97,41 @@ fn radix_pages_validate_order_depth_reference_and_hash_path() {
         page: reference(),
     }]);
     assert!(Page::decode(&branch.encode().unwrap(), &[0; 64]).is_err());
+}
+
+use simultafs::format::{header::FormatError, namespace};
+
+fn entry() -> Entry {
+    Entry {
+        key: "inode-key".into(),
+        value: Reference {
+            id: [1; 16],
+            len: 3,
+        },
+        inline: vec![1, 2, 3],
+    }
+}
+
+#[test]
+fn bundled_leaves_validate_bytes_lengths_paths_and_versions() {
+    let bytes = Page::Leaf(vec![entry()]).encode().unwrap();
+    let Page::Leaf(entries) = Page::decode(&bytes, &[]).unwrap() else {
+        panic!()
+    };
+    assert_eq!(entries[0].inline, vec![1, 2, 3]);
+    let mut bad = entry();
+    bad.inline.pop();
+    assert!(Page::decode(&Page::Leaf(vec![bad]).encode().unwrap(), &[]).is_err());
+    let mut bad = entry();
+    bad.inline = vec![1; namespace::MAX_INLINE + 1];
+    bad.value.len = bad.inline.len() as u32;
+    assert!(Page::decode(&Page::Leaf(vec![bad]).encode().unwrap(), &[]).is_err());
+    let wrong = (namespace::slot(&namespace::hash("inode-key"), 0) + 1) % 16;
+    assert!(Page::decode(&bytes, &[wrong]).is_err());
+    let mut old = bytes;
+    old[8..10].copy_from_slice(&1u16.to_le_bytes());
+    assert!(matches!(
+        Page::decode(&old, &[]),
+        Err(FormatError::UnsupportedVersion(1))
+    ));
 }

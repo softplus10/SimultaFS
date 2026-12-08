@@ -16,7 +16,7 @@ use sha2::Digest;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, Weak,
         atomic::{AtomicU64, Ordering},
     },
 };
@@ -59,7 +59,7 @@ impl PageCache {
     }
 }
 type Prepared = BTreeMap<([u8; 16], u32, Vec<u8>, [u8; 32]), Option<Reference>>;
-type Changes = BTreeMap<String, Option<Reference>>;
+type Changes = BTreeMap<String, Option<Entry>>;
 type PageUploads = tokio::task::JoinSet<Result<()>>;
 /// Identifies a failed immutable revision before any root publication. Batched
 /// independent files may fail this member without retrying it or losing others.
@@ -100,6 +100,7 @@ struct Inner {
     suite: Algorithm,
     metrics: Counters,
     pages: Mutex<PageCache>,
+    page_loads: Mutex<BTreeMap<PageCacheKey, Weak<tokio::sync::Mutex<()>>>>,
     values: Mutex<MetadataCache>,
     known_root: Mutex<Option<(Snapshot, std::time::Instant)>>,
     read_cache_ms: AtomicU64,
@@ -201,6 +202,7 @@ impl NamespaceStore {
                 suite,
                 metrics: Counters::default(),
                 pages: Mutex::default(),
+                page_loads: Mutex::default(),
                 values: Mutex::new(MetadataCache::with_entries(4096)),
                 known_root: Mutex::default(),
                 read_cache_ms: AtomicU64::new(0),
@@ -405,13 +407,45 @@ impl NamespaceStore {
             snapshot: self.snapshot("read_view").await?,
         }))
     }
+    fn cache_inline(&self, page: &Page) {
+        if let Page::Leaf(entries) = page {
+            let mut cache = self.inner.values.lock().unwrap();
+            for entry in entries {
+                if !entry.inline.is_empty() {
+                    let key = self.value_key(&entry.key, &entry.value);
+                    if cache.get(&key, entry.inline.len()).is_none() {
+                        cache.insert(&key, &entry.inline, &entry.value.etag());
+                    }
+                }
+            }
+        }
+    }
     async fn page(&self, r: &Reference, path: &[u8]) -> Result<Page> {
         let cache_key = (r.id, r.len, path.to_vec());
-        {
-            let mut cache = self.inner.pages.lock().unwrap();
-            if let Some(page) = cache.get(&cache_key) {
-                return Ok(page);
+        let cached = self.inner.pages.lock().unwrap().get(&cache_key);
+        if let Some(page) = cached {
+            self.cache_inline(&page);
+            return Ok(page);
+        }
+        let load = {
+            let mut loads = self.inner.page_loads.lock().unwrap();
+            if loads.len() >= 4096 {
+                loads.retain(|_, value| value.strong_count() > 0);
             }
+            match loads.get(&cache_key).and_then(Weak::upgrade) {
+                Some(load) => load,
+                None => {
+                    let load = Arc::new(tokio::sync::Mutex::new(()));
+                    loads.insert(cache_key.clone(), Arc::downgrade(&load));
+                    load
+                }
+            }
+        };
+        let _load = load.lock().await;
+        let cached = self.inner.pages.lock().unwrap().get(&cache_key);
+        if let Some(page) = cached {
+            self.cache_inline(&page);
+            return Ok(page);
         }
         let key = self.page_key(r);
         let object = self
@@ -425,6 +459,7 @@ impl NamespaceStore {
             return Err("namespace page length mismatch".into());
         }
         let page = Page::decode(&bytes, path)?;
+        self.cache_inline(&page);
         let mut cache = self.inner.pages.lock().unwrap();
         cache.insert(cache_key, page.clone());
         Ok(page)
@@ -508,8 +543,9 @@ impl NamespaceStore {
                 match value {
                     Some(r) => {
                         digest.update([1]);
-                        digest.update(r.id);
-                        digest.update(r.len.to_le_bytes());
+                        digest.update(r.value.id);
+                        digest.update(r.value.len.to_le_bytes());
+                        digest.update(&r.inline);
                     }
                     None => digest.update([0]),
                 }
@@ -545,7 +581,7 @@ impl NamespaceStore {
             let children = match page {
                 Page::Leaf(entries) => {
                     let mut entries: BTreeMap<_, _> =
-                        entries.into_iter().map(|e| (e.key, e.value)).collect();
+                        entries.into_iter().map(|e| (e.key.clone(), e)).collect();
                     for (key, value) in changes {
                         match value {
                             Some(value) => {
@@ -559,20 +595,9 @@ impl NamespaceStore {
                     if entries.is_empty() {
                         return Ok(None);
                     }
-                    if entries.len() <= wire::LEAF_ENTRIES {
-                        return Ok(Some(
-                            self.save_page(
-                                Page::Leaf(
-                                    entries
-                                        .into_iter()
-                                        .map(|(key, value)| Entry { key, value })
-                                        .collect(),
-                                ),
-                                &path,
-                                uploads,
-                            )
-                            .await?,
-                        ));
+                    let leaf = Page::Leaf(entries.values().cloned().collect());
+                    if entries.len() <= wire::LEAF_ENTRIES && leaf.encode().is_ok() {
+                        return Ok(Some(self.save_page(leaf, &path, uploads).await?));
                     }
                     if path.len() >= wire::MAX_DEPTH {
                         return Err("namespace hash depth exhausted".into());
@@ -862,6 +887,11 @@ impl NamespaceStore {
                                 (
                                     v.reference.clone(),
                                     (!v.uploaded).then(|| v.object.bytes.clone()),
+                                    if v.object.bytes.len() <= wire::MAX_INLINE {
+                                        v.object.bytes.clone()
+                                    } else {
+                                        Vec::new()
+                                    },
                                 )
                             }),
                         )
@@ -893,11 +923,18 @@ impl NamespaceStore {
         let mut uploads = tokio::task::JoinSet::new();
         for (key, value) in writes {
             match value {
-                Some((reference, None)) => {
+                Some((reference, None, inline)) => {
                     // Uploaded before the transaction staged it; link only.
-                    changes.insert(key, Some(reference));
+                    changes.insert(
+                        key.clone(),
+                        Some(Entry {
+                            key,
+                            value: reference,
+                            inline,
+                        }),
+                    );
                 }
-                Some((reference, Some(bytes))) => {
+                Some((reference, Some(bytes), inline)) => {
                     let name = self.value_key(&key, &reference);
                     let owner = self.clone();
                     let etag = reference.etag();
@@ -931,7 +968,14 @@ impl NamespaceStore {
                                 as ConnectionError),
                         }
                     });
-                    changes.insert(key, Some(reference));
+                    changes.insert(
+                        key.clone(),
+                        Some(Entry {
+                            key,
+                            value: reference,
+                            inline,
+                        }),
+                    );
                     if uploads.len() >= 4 {
                         uploads.join_next().await.unwrap()??;
                     }
