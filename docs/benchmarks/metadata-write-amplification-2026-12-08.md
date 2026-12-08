@@ -4,6 +4,9 @@ This compares the initial clustered B+Tree against canonical embedded revisions,
 selective/deferred COW planning with the original 16 KiB page target. The production Drive
 volume and rclone gateway were not accessed. All volumes were disposable.
 
+The later [single-gateway Drive-cache comparison](drive-gateway-cache-2026-12-08.md)
+measures foreground copy/list latency without waiting for remote uploads.
+
 ## Versions and method
 
 - Before: the same retained v8/namespace-v3 executable used by the initial

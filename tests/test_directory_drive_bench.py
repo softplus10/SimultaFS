@@ -12,6 +12,22 @@ spec.loader.exec_module(bench)
 
 
 class DriveLogTests(unittest.TestCase):
+    def test_large_directory_payload_wraps_byte_without_changing_size(self):
+        self.assertEqual(bench.file_bytes(299, 4096), bytes([43])*4096)
+
+    def test_s3_accounting_keeps_wire_bytes_and_conflicts_separate(self):
+        events = [dict(method='PUT', category='page', status=200, seconds=.2,
+                       upload_bytes=3072, response_bytes=0),
+                  dict(method='PUT', category='root', status=412, seconds=.1,
+                       upload_bytes=400, response_bytes=80),
+                  dict(method='GET', category='page', status=200, seconds=.3,
+                       upload_bytes=0, response_bytes=3072)]
+        summary = bench.s3_aggregate(events)
+        self.assertEqual(summary['requests'], 3)
+        self.assertEqual(summary['upload_bytes'], 3472)
+        self.assertEqual(summary['response_bytes'], 3152)
+        self.assertEqual(summary['detail']['PUT root 412'], 1)
+
     def test_pairs_interleaved_responses_without_publishing_headers_or_object_ids(self):
         messages = [
             ('00', 'HTTP REQUEST (req 0x1)'),

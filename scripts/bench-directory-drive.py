@@ -5,9 +5,12 @@ S3_* credentials are read from the environment. A separate loopback gateway only
 accesses a UUID test volume; the production gateway and user volumes are untouched.
 Raw rclone header logs and its copied OAuth configuration stay in the private
 work directory. Only aggregate counts, timings and status codes enter report.json.
-Optional --writeback-seconds changes acknowledgement durability to the gateway's
+Optional --writeback-seconds changes acknowledgement scope to the gateway's
 local disk cache. This test unmounts clients, drains uploads, and verifies bytes
 through a new cache-disabled gateway before purging its own UUID volume.
+With --cache-only, verification uses the same live gateway's pending objects and
+deliberately skips remote persistence. Neither mode tests sudden power loss;
+the current VFS close path does not imply an fsync barrier on the server cache.
 """
 import argparse
 import importlib.util
@@ -15,6 +18,7 @@ import hashlib
 import urllib.request
 import urllib.error
 import collections
+import concurrent.futures
 import contextlib
 import datetime
 import http.client
@@ -100,15 +104,33 @@ def aggregate(events):
                                    max=round(max(v)*1000, 3)) for k, v in sorted(durations.items())})
 
 
+def file_bytes(index, size):
+    return bytes([index % 256])*size
+
+
+def s3_aggregate(events):
+    result = aggregate(events)
+    result['detail'] = dict(sorted(collections.Counter(
+        f"{event['method']} {event['category']} {event['status']}" for event in events).items()))
+    result['upload_bytes'] = sum(event.get('upload_bytes', 0) for event in events)
+    result['response_bytes'] = sum(event.get('response_bytes', 0) for event in events)
+    return result
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--binary', required=True)
     parser.add_argument('--label', required=True)
     parser.add_argument('--work-dir', required=True)
     parser.add_argument('--entries', type=int, default=4)
+    parser.add_argument('--copy-directory', action='store_true', help='Copy entries with GNU cp, fsync all and benchmark their directory; skip legacy smoke workloads.')
+    parser.add_argument('--cache-only', action='store_true', help='Verify disposable data through the one live gateway cache; skip remote flush/readback and label durability accordingly.')
     parser.add_argument('--latency-ms', type=float, default=0, help='Added round-trip delay per S3 request (0..100 ms).')
     parser.add_argument('--small-bytes', type=int, default=512, help='Seed-file size (8..1048576 bytes).')
     parser.add_argument('--writeback-seconds', type=int, help='Opt into full disk caching and delayed Drive durability (0..3600 seconds); flush and independently verify before cleanup.')
+    parser.add_argument('--flush-transfers', type=int, help='Explicit validation-drain concurrency only (1..32); copy uses rclone defaults.')
+    parser.add_argument('--flush-timeout-seconds', type=int, default=1800)
+    parser.add_argument('--gateway-dir-cache-time', default='1m')
     parser.add_argument('--bucket', default=os.environ.get('S3_BUCKET', 'simultafs-bucket-1'))
     parser.add_argument('--rclone', default=str(Path.home()/'.local/bin/rclone'))
     parser.add_argument('--drive-config', default=str(Path.home()/'.config/rclone/rclone.conf'))
@@ -119,10 +141,16 @@ def main():
         parser.error('latency must be 0..100 ms and small-bytes 8..1048576')
     if args.writeback_seconds is not None and not 0 <= args.writeback_seconds <= 3600:
         parser.error('writeback-seconds must be 0..3600')
+    if args.flush_transfers is not None and (not 1 <= args.flush_transfers <= 32 or args.writeback_seconds is None):
+        parser.error('flush-transfers must be 1..32 and requires writeback-seconds')
+    if args.flush_timeout_seconds < 1:
+        parser.error('flush-timeout-seconds must be positive')
+    if args.cache_only and (not args.copy_directory or args.writeback_seconds is None):
+        parser.error('cache-only requires copy-directory and writeback-seconds')
     if args.writeback_seconds is not None and args.entries < 1:
         parser.error('writeback verification requires at least one entry')
-    if not 1 <= args.entries <= 64:
-        parser.error('--entries must be 1..64')
+    if not 1 <= args.entries <= (10000 if args.copy_directory else 64):
+        parser.error('--entries must be 1..64, or 1..10000 with --copy-directory')
     binary = str(Path(args.binary).resolve())
     with Path(binary).open('rb') as executable:
         binary_sha256 = hashlib.file_digest(executable,'sha256').hexdigest()
@@ -163,7 +191,7 @@ def main():
         '--config', str(config), '--addr', f'127.0.0.1:{gateway_port}',
         *gateway_cache_args,
         *(['--disable=!PartialUploads'] if args.writeback_seconds is None else []), '--etag-hash=MD5',
-        '--force-path-style', '--poll-interval=0', '--dir-cache-time=1m',
+        '--force-path-style', '--poll-interval=0', '--dir-cache-time='+args.gateway_dir_cache_time,
         '--dump=headers', '--use-json-log', '--log-file', str(raw_log), '-vv', '--stats=0'],
         env=env, stdout=console, stderr=console)
     events, windows = [], []
@@ -202,7 +230,7 @@ def main():
                 body = b''.join(chunks)
             time.sleep(args.latency_ms/1000)
             upstream = http.client.HTTPConnection('127.0.0.1', gateway_port, timeout=300)
-            status = 0
+            status, data = 0, b''
             try:
                 upstream.request(self.command, self.path, body=body, headers=dict(self.headers))
                 result = upstream.getresponse()
@@ -227,7 +255,9 @@ def main():
                         'revision' if '/namespace/objects/' in path else
                         'pack' if '/packs/' in path else 'other')
                     events.append(dict(start=started, method=self.command, status=status,
-                                       seconds=time.time()-started, category=category))
+                                       seconds=time.time()-started, category=category,
+                                       upload_bytes=len(body or b'') if self.command == 'PUT' else 0,
+                                       response_bytes=len(data) if self.command != 'HEAD' else 0))
         do_GET = do_HEAD = do_PUT = do_DELETE = do_POST = do_request
 
     proxy = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Proxy)
@@ -282,13 +312,15 @@ def main():
     flush_stats = {}
     def flush_drive(cycle):
         # All clients are unmounted. Hold the mutable root while dependencies drain.
+        if args.flush_transfers is not None:
+            rc('options/set', {'main': {'Transfers': args.flush_transfers}})
         initial=rc('vfs/stats')['diskCache']
         flush_stats[cycle]={}
         flush_stats[cycle]['before']={k:initial[k] for k in ('bytesUsed','files','uploadsQueued','uploadsInProgress','erroredFiles','outOfSpace')}
         queue=rc('vfs/queue').get('queue',[])
         roots=[item['id'] for item in queue if item['name'].endswith('/namespace/root')]
         for item_id in roots:rc('vfs/queue-set-expiry',{'id':item_id,'expiry':3600})
-        deadline=time.monotonic()+600
+        deadline=time.monotonic()+args.flush_timeout_seconds
         while time.monotonic()<deadline:
             queue=rc('vfs/queue').get('queue',[])
             pending=[item for item in queue if not item['name'].endswith('/namespace/root')]
@@ -334,43 +366,62 @@ def main():
             (mount/'parent').mkdir()
         with phase('mkdir_nested'):
             (mount/'parent/entries').mkdir()
-        with phase('seed'):
+        if args.copy_directory:
+            source = work/'cp-source'
+            source.mkdir()
+            sources = []
             for i in range(args.entries):
-                with (mount/f'parent/entries/file-{i:03}').open('wb') as f:
-                    f.write(bytes([i])*args.small_bytes)
-                    f.flush()
-                    os.fsync(f.fileno())
-        source = work/'copy-source'
-        copied = bytes(range(256))*256
-        source.write_bytes(copied)
-        source.chmod(0o640)
-        os.utime(source, (1700000000, 1700000000))
-        with phase('copy2_64k_fsync'):
-            shutil.copy2(source, mount/'copied-small')
-            with (mount/'copied-small').open('r+b') as file:
-                os.fsync(file.fileno())
-        assert (mount/'copied-small').read_bytes() == copied
-        cp_source = work/'cp-source'
-        cp_source.mkdir()
-        cp_files = []
-        for i in range(8):
-            local = cp_source/f'cp-{i:02}'
-            local.write_bytes(bytes([i])*4096)
-            local.chmod(0o640)
-            os.utime(local, (1700000000+i, 1700000000+i))
-            cp_files.append(local)
-        with phase('prepare_cp_batch'):
-            (mount/'cp-batch').mkdir()
-        with phase('cp_batch_8_files_fsync'):
-            subprocess.run(['cp', '--preserve=mode,timestamps', '--', *map(str, cp_files), str(mount/'cp-batch')], check=True)
-            for local in cp_files:
-                with (mount/'cp-batch'/local.name).open('r+b') as file:
+                local = source/f'file-{i:03}'
+                local.write_bytes(file_bytes(i, args.small_bytes))
+                local.chmod(0o640)
+                os.utime(local, (1700000000+i, 1700000000+i))
+                sources.append(local)
+            with phase('copy_and_fsync'):
+                with phase('copy_files'):
+                    subprocess.run(['cp', '--preserve=mode,timestamps', '--',
+                                    *map(str, sources), str(mount/'parent/entries')], check=True)
+                with phase('fsync_files'):
+                    for local in sources:
+                        with (mount/'parent/entries'/local.name).open('r+b') as file:
+                            os.fsync(file.fileno())
+        else:
+            with phase('seed'):
+                for i in range(args.entries):
+                    with (mount/f'parent/entries/file-{i:03}').open('wb') as f:
+                        f.write(bytes([i])*args.small_bytes)
+                        f.flush()
+                        os.fsync(f.fileno())
+            source = work/'copy-source'
+            copied = bytes(range(256))*256
+            source.write_bytes(copied)
+            source.chmod(0o640)
+            os.utime(source, (1700000000, 1700000000))
+            with phase('copy2_64k_fsync'):
+                shutil.copy2(source, mount/'copied-small')
+                with (mount/'copied-small').open('r+b') as file:
                     os.fsync(file.fileno())
-        for i, local in enumerate(cp_files):
-            target = mount/'cp-batch'/local.name
-            assert target.read_bytes() == bytes([i])*4096
-            assert target.stat().st_mode & 0o777 == 0o640
-            assert int(target.stat().st_mtime) == 1700000000+i
+            assert (mount/'copied-small').read_bytes() == copied
+            cp_source = work/'cp-source'
+            cp_source.mkdir()
+            cp_files = []
+            for i in range(8):
+                local = cp_source/f'cp-{i:02}'
+                local.write_bytes(bytes([i])*4096)
+                local.chmod(0o640)
+                os.utime(local, (1700000000+i, 1700000000+i))
+                cp_files.append(local)
+            with phase('prepare_cp_batch'):
+                (mount/'cp-batch').mkdir()
+            with phase('cp_batch_8_files_fsync'):
+                subprocess.run(['cp', '--preserve=mode,timestamps', '--', *map(str, cp_files), str(mount/'cp-batch')], check=True)
+                for local in cp_files:
+                    with (mount/'cp-batch'/local.name).open('r+b') as file:
+                        os.fsync(file.fileno())
+            for i, local in enumerate(cp_files):
+                target = mount/'cp-batch'/local.name
+                assert target.read_bytes() == bytes([i])*4096
+                assert target.stat().st_mode & 0o777 == 0o640
+                assert int(target.stat().st_mtime) == 1700000000+i
         stop()
         with phase('mount_cold'):
             start()
@@ -381,46 +432,77 @@ def main():
                     sizes = {entry.name: entry.stat().st_size for entry in entries}
                 assert sizes == {f'file-{i:03}': args.small_bytes for i in range(args.entries)}
         stop()
-        if args.writeback_seconds is not None:
+        if args.cache_only:
+            with phase('mount_for_cache_readback'):
+                start()
+            def verify_cached_file(i):
+                target = mount/f'parent/entries/file-{i:03}'
+                assert target.read_bytes() == file_bytes(i, args.small_bytes)
+                stat = target.stat()
+                assert stat.st_mode & 0o777 == 0o640
+                assert int(stat.st_mtime) == 1700000000+i
+            with phase('verify_all_cached_files'):
+                with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+                    list(pool.map(verify_cached_file, range(args.entries)))
+            stop()
+        elif args.writeback_seconds is not None:
             with phase('flush_to_drive'):
                 flush_drive('initial')
-            # Exercise the normal steady state, with existing objects already
-            # present on Drive, rather than only a never-uploaded new volume.
-            with phase('mount_after_flush'):
-                start()
-            with phase('mkdir_after_flush'):
-                (mount/'after-flush').mkdir()
-            with phase('overwrite_fsync_after_flush'):
-                with (mount/'parent/entries/file-000').open('r+b') as file:
-                    file.write(b'updated!');file.flush();os.fsync(file.fileno())
-            stop()
-            with phase('flush_after_updates'):
-                flush_drive('after_updates')
+            if not args.copy_directory:
+                # Exercise the normal steady state, with existing objects already
+                # present on Drive, rather than only a never-uploaded new volume.
+                with phase('mount_after_flush'):
+                    start()
+                with phase('mkdir_after_flush'):
+                    (mount/'after-flush').mkdir()
+                with phase('overwrite_fsync_after_flush'):
+                    with (mount/'parent/entries/file-000').open('r+b') as file:
+                        file.write(b'updated!');file.flush();os.fsync(file.fileno())
+                stop()
+                with phase('flush_after_updates'):
+                    flush_drive('after_updates')
             gateway.terminate();gateway.wait(timeout=120)
             # A separate cache-disabled server proves the Drive copy is readable.
             gateway=subprocess.Popen([args.rclone,'serve','s3',args.drive_remote,
                 '--config',str(config),'--addr',f'127.0.0.1:{gateway_port}',
                 '--vfs-cache-mode=off','--disable=!PartialUploads','--etag-hash=MD5',
-                '--force-path-style','--poll-interval=0','--dir-cache-time=1m',
+                '--force-path-style','--poll-interval=0','--dir-cache-time='+args.gateway_dir_cache_time,
                 '--dump=headers','--use-json-log','--log-file',str(raw_log),'-vv','--stats=0'],
                 env=env,stdout=console,stderr=console)
             wait_gateway()
             with phase('mount_without_gateway_cache'):
                 start()
-            with phase('verify_drive_data_without_cache'):
-                for i in range(args.entries):
-                    expected=(b'updated!'+bytes(args.small_bytes-8)) if i==0 else bytes([i])*args.small_bytes
-                    assert (mount/f'parent/entries/file-{i:03}').read_bytes()==expected
-                assert (mount/'copied-small').read_bytes() == copied
-                copied_stat=(mount/'copied-small').stat()
-                assert copied_stat.st_mode & 0o777 == 0o640 and int(copied_stat.st_mtime)==1700000000
-                for i, local in enumerate(cp_files):
-                    target = mount/'cp-batch'/local.name
-                    assert target.read_bytes() == bytes([i])*4096
-                    assert target.stat().st_mode & 0o777 == 0o640
-                    assert int(target.stat().st_mtime) == 1700000000+i
-                assert (mount/'after-flush').is_dir()
-                assert (mount/'parent/entries').stat().st_nlink==2
+            if args.copy_directory:
+                for name in ('list_stat_drive_cold', 'list_stat_drive_repeat'):
+                    time.sleep(1.1)
+                    with phase(name):
+                        with os.scandir(mount/'parent/entries') as entries:
+                            sizes = {entry.name: entry.stat().st_size for entry in entries}
+                        assert sizes == {f'file-{i:03}': args.small_bytes for i in range(args.entries)}
+                def verify_file(i):
+                    target = mount/f'parent/entries/file-{i:03}'
+                    assert target.read_bytes() == file_bytes(i, args.small_bytes)
+                    stat = target.stat()
+                    assert stat.st_mode & 0o777 == 0o640
+                    assert int(stat.st_mtime) == 1700000000+i
+                with phase('verify_all_drive_files_without_cache'):
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+                        list(pool.map(verify_file, range(args.entries)))
+            else:
+                with phase('verify_drive_data_without_cache'):
+                    for i in range(args.entries):
+                        expected=(b'updated!'+bytes(args.small_bytes-8)) if i==0 else bytes([i])*args.small_bytes
+                        assert (mount/f'parent/entries/file-{i:03}').read_bytes()==expected
+                    assert (mount/'copied-small').read_bytes() == copied
+                    copied_stat=(mount/'copied-small').stat()
+                    assert copied_stat.st_mode & 0o777 == 0o640 and int(copied_stat.st_mtime)==1700000000
+                    for i, local in enumerate(cp_files):
+                        target = mount/'cp-batch'/local.name
+                        assert target.read_bytes() == bytes([i])*4096
+                        assert target.stat().st_mode & 0o777 == 0o640
+                        assert int(target.stat().st_mtime) == 1700000000+i
+                    assert (mount/'after-flush').is_dir()
+                    assert (mount/'parent/entries').stat().st_nlink==2
             stop()
         success = True
     finally:
@@ -440,17 +522,21 @@ def main():
         drive = drive_events(raw_log)
         traces = request_trace.read([work/'mount.log'])
         report = dict(metadata_cache_seconds=args.metadata_cache_seconds, label=args.label, entries=args.entries, verified=success, added_round_trip_ms=args.latency_ms, small_bytes=args.small_bytes,
-                      binary_sha256=binary_sha256,
+                      binary_sha256=binary_sha256, copy_directory=args.copy_directory,
+                      verification_scope='single gateway cache' if args.cache_only else 'Drive after flush' if args.writeback_seconds is not None else 'write-through gateway',
+                      source_bytes=args.entries*args.small_bytes, gateway_dir_cache_time=args.gateway_dir_cache_time,
+                      s3_total=s3_aggregate(events),
+                      drive_total=aggregate([r for r in drive if r['category'] != 'other']),
                       drive_latency_scope='HTTP request to response headers; summed overlapping requests are not wall time',
                       phases=[])
         if args.writeback_seconds is not None:
             report.update(gateway_cache=dict(mode='full',write_back_seconds=args.writeback_seconds,
-                max_age_hours=168,max_size='1GiB',ack_scope='local disk cache'),
-                flush=flush_stats,drive_readback_without_cache=success)
+                max_age_hours=168,max_size='1GiB',ack_scope='local disk cache',verification_flush_transfers=args.flush_transfers),
+                flush=flush_stats,drive_readback_without_cache=success and not args.cache_only)
         for window in windows:
             selected = lambda rows: [r for r in rows if window['start'] <= r['start'] < window['end']]
             report['phases'].append(dict(name=window['name'], wall_seconds=round(window['wall_seconds'], 6),
-                s3=aggregate(selected(events)),
+                s3=s3_aggregate(selected(events)),
                 drive=aggregate([r for r in selected(drive) if r['category'] != 'other'])))
             if traces:
                 report['phases'][-1]['request_trace'] = request_trace.summarize(traces, window['start'], window['end'])
