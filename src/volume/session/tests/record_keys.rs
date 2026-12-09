@@ -237,13 +237,33 @@ async fn multi_chunk_share_copy_batches_inode_publications_and_preserves_bytes()
     source.commit().await.unwrap();
     let etag = source.base.etag.clone();
     let before = server.state.root_puts.load(Ordering::SeqCst);
+    let generation = v
+        .store
+        .namespace_store()
+        .unwrap()
+        .gc_root()
+        .await
+        .unwrap()
+        .0
+        .generation;
     let copy = v
         .clone_file_for_share(id, v.root, "share", &server.cache)
         .await
         .unwrap();
     // Intermediate generations are staged locally; one root CAS publishes
     // final child/parent headers without individual revision PUTs.
-    assert_eq!(server.state.root_puts.load(Ordering::SeqCst) - before, 1);
+    assert_eq!(server.state.root_puts.load(Ordering::SeqCst) - before, 2); // reader fence + content CAS
+    assert_eq!(
+        v.store
+            .namespace_store()
+            .unwrap()
+            .gc_root()
+            .await
+            .unwrap()
+            .0
+            .generation,
+        generation + 1
+    );
     assert_eq!(copy.body.generation, 0);
     assert!(copy.body.mutations.is_empty());
     assert_eq!(v.load(id).await.unwrap().etag, etag);

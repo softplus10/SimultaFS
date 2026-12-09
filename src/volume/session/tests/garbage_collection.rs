@@ -121,7 +121,11 @@ async fn offline_gc_marks_indexed_pages_hardlinks_sparse_files_and_preserves_for
     let deletes = server.state.delete_started.load(Ordering::SeqCst);
     let report = v.collect_garbage(GcOptions::default()).await.unwrap();
     assert_eq!(server.state.delete_started.load(Ordering::SeqCst), deletes);
-    assert_eq!(*server.state.objects.lock().unwrap(), before);
+    assert!(
+        fixture::without_root_register(server.state.objects.lock().unwrap().clone())
+            == fixture::without_root_register(before),
+        "GC reporting must leave every content object unchanged"
+    );
     assert_eq!(report.live_inodes, 4);
     assert_eq!(report.logical_file_bytes, 1_000_010);
     assert_eq!(report.ignored_objects, 1);
@@ -289,6 +293,8 @@ async fn gc_preserves_partial_objects_through_index_promotion_and_deletes_last_r
     let loaded = v.load(id).await.unwrap();
     let mut reader = v.file(loaded, &server.cache).unwrap();
     assert_eq!(reader.read(0, expected.len()).await.unwrap(), expected);
+    drop(reader);
+    drop(file); // all handles are closed during exclusive offline maintenance
     assert_eq!(
         v.collect_garbage(sweep())
             .await
@@ -297,9 +303,11 @@ async fn gc_preserves_partial_objects_through_index_promotion_and_deletes_last_r
         0
     );
     assert!(server.state.objects.lock().unwrap().contains_key(&original));
+    let mut file = v.file(v.load(id).await.unwrap(), &server.cache).unwrap();
     file.write(0, &vec![9; 128 * 1024]).await.unwrap();
     file.commit().await.unwrap();
     assert!(server.state.objects.lock().unwrap().contains_key(&original));
+    drop(file);
     // A collapsing COW tree can leave unpublished intermediate pages. Offline
     // GC may sweep those, but must keep every currently referenced object.
     v.collect_garbage(sweep()).await.unwrap();
@@ -342,9 +350,11 @@ async fn volume_gc_keeps_shared_packs_until_the_last_inode_reference_is_removed(
     // but GC must continue preserving legacy multi-record shared objects.
     let id = crypto::random_uuid().unwrap();
     let name = v.data_name(&id);
+    let lifetime = pieces(&a.base.body)[0].lifetime.clone();
     let mut encoded = Vec::new();
     for (file, value) in [(&mut a, 1u8), (&mut b, 2u8)] {
         let mut piece = pieces(&file.base.body)[0].clone();
+        piece.lifetime = lifetime.clone();
         piece.object = id;
         piece.record_offset = encoded.len() as u32;
         let context = crate::format::data_chunk::RecordContext {
@@ -377,14 +387,18 @@ async fn volume_gc_keeps_shared_packs_until_the_last_inode_reference_is_removed(
     ));
     a.resize(0).unwrap();
     a.commit().await.unwrap();
+    let bid = b.base.body.id;
+    drop(a);
+    drop(b);
     v.collect_garbage(sweep()).await.unwrap();
     assert!(server.state.objects.lock().unwrap().contains_key(&name));
-    let mut reader = v
-        .file(v.load(b.base.body.id).await.unwrap(), &server.cache)
-        .unwrap();
+    let mut reader = v.file(v.load(bid).await.unwrap(), &server.cache).unwrap();
     assert_eq!(reader.read(0, 96 * 1024).await.unwrap(), vec![2; 96 * 1024]);
+    drop(reader);
+    let mut b = v.file(v.load(bid).await.unwrap(), &server.cache).unwrap();
     b.resize(0).unwrap();
     b.commit().await.unwrap();
+    drop(b);
     v.collect_garbage(sweep()).await.unwrap();
     assert!(!server.state.objects.lock().unwrap().contains_key(&name));
 }

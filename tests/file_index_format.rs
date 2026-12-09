@@ -14,6 +14,7 @@ fn file_index_pages_validate_bounds_order_types_and_canonical_frames() {
         start: 0,
         end: 10,
         value: Value::Extent {
+            lifetime: Default::default(),
             object: [2; 16],
             record_offset: 0,
             chunk_offset: 0,
@@ -102,6 +103,7 @@ fn slice_index_records_validate_source_bounds_and_reject_old_pages() {
             start: 100,
             end: 105,
             value: Value::Extent {
+                lifetime: Default::default(),
                 object: [7; 16],
                 record_offset: 3,
                 chunk_offset,

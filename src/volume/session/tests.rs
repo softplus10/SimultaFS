@@ -12,6 +12,7 @@ mod local_namespace;
 mod metadata_cache;
 mod namespace;
 mod offline_snapshots;
+mod online_gc;
 mod packs;
 mod persistent;
 mod record_keys;

@@ -178,6 +178,8 @@ impl Volume {
             etag: String::new(),
             index: None,
             _memory: memory,
+            _pin: self.store.reader_pin(),
+            _reader: None,
         };
         // No source index state is carried across: its pages remain private and
         // may be retired by source writers immediately after this call.

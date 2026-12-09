@@ -26,6 +26,7 @@ impl Default for GcOptions {
 }
 #[derive(Debug, Default)]
 pub struct GcReport {
+    pub(super) snapshot_only_packs: BTreeSet<[u8; 16]>,
     pub listed_objects: usize,
     pub listed_bytes: u64,
     pub live_inodes: usize,
@@ -41,10 +42,13 @@ pub struct GcReport {
     pub deleted_objects: usize,
     /// Retired physical namespace pages/revisions reclaimed only by offline sweep.
     pub namespace_versions_deleted: usize,
+    pub(super) current_packs:
+        BTreeMap<[u8; 16], (crate::format::gc::PackStamp, BTreeSet<[u8; 16]>)>,
     pub deleted_bytes: u64,
 }
 pub(super) type Inventory = BTreeMap<String, ListedObject>;
 pub(super) struct Reachable {
+    pub packs: BTreeMap<[u8; 16], (crate::format::gc::PackStamp, BTreeSet<[u8; 16]>)>,
     pub objects: BTreeSet<String>,
     pub inodes: BTreeMap<[u8; 16], u8>,
     pub etags: BTreeMap<String, String>,
@@ -66,6 +70,9 @@ fn mark(live: &mut BTreeSet<String>, inventory: &Inventory, key: String) -> Resu
 }
 fn owned_key(prefix: &str, key: &str) -> bool {
     key.strip_prefix(prefix).is_some_and(|name| {
+        if name.starts_with("shared-packs/") || name.starts_with("gc/releases/") {
+            return true;
+        }
         if crate::crypto::naming::route_hmac(name).is_some() {
             return true;
         }
@@ -130,6 +137,8 @@ impl Volume {
     pub(super) async fn reachable(&self, inventory: &Inventory) -> Result<Reachable> {
         let mut live = BTreeSet::new();
         let mut seen = BTreeMap::from([(self.root, inode::DIRECTORY)]);
+        let mut packs: BTreeMap<[u8; 16], (crate::format::gc::PackStamp, BTreeSet<[u8; 16]>)> =
+            BTreeMap::new();
         let mut todo = vec![(self.root, inode::DIRECTORY)];
         let mut etags = BTreeMap::new();
         let mut logical_bytes = 0;
@@ -174,8 +183,17 @@ impl Volume {
                     add(&mut logical_bytes, loaded.body.size()?)?;
                     if let InodeContent::Chunks(_) = &loaded.body.content {
                         for piece in pieces(&loaded.body) {
+                            packs
+                                .entry(piece.object)
+                                .or_insert_with(|| (piece.lifetime.clone(), BTreeSet::new()))
+                                .1
+                                .insert(loaded.body.id);
                             let name = self.data_name(&piece.object);
                             mark(&mut live, inventory, name.clone())?;
+                            let shared = self.shared_pack_name(&piece.object);
+                            if inventory.contains_key(&shared) {
+                                mark(&mut live, inventory, shared)?;
+                            }
                             let end = u64::from(piece.record_offset)
                                 + u64::from(piece.chunk_len)
                                 + encryption::nonce_size(&loaded.suite)? as u64
@@ -193,6 +211,7 @@ impl Volume {
             }
         }
         Ok(Reachable {
+            packs,
             objects: live,
             inodes: seen,
             etags,
@@ -228,11 +247,13 @@ impl Volume {
             return Err(Error::Conflict);
         }
         let tree = self.reachable(&inventory).await?;
+        let current_objects = tree.objects.clone();
         let mut live = tree.objects;
         mark(&mut live, &inventory, header_key)?;
         let mut report = GcReport {
             listed_objects: inventory.len(),
             live_inodes: tree.inodes.len(),
+            current_packs: tree.packs,
             logical_file_bytes: tree.logical_bytes,
             ..Default::default()
         };
@@ -250,6 +271,23 @@ impl Volume {
                 .snapshot_inventory(info, &inventory, options.max_objects)
                 .await?;
             let tree = view.reachable(&saved_inventory).await?;
+            for key in &tree.objects {
+                if !current_objects.contains(key)
+                    && let Some(id) = key.strip_prefix(&format!("{}packs/", self.data_prefix))
+                {
+                    report.snapshot_only_packs.insert(
+                        *uuid::Uuid::parse_str(id)
+                            .map_err(|_| Error::Invalid)?
+                            .as_bytes(),
+                    );
+                }
+            }
+            for id in &report.snapshot_only_packs {
+                let key = self.shared_pack_name(id);
+                if inventory.contains_key(&key) {
+                    live.insert(key);
+                }
+            }
             report.snapshots += 1;
             report.snapshot_inodes += tree.inodes.len();
             live.extend(
@@ -303,12 +341,56 @@ impl Volume {
 
 impl Volume {
     pub async fn collect_garbage(&self, options: GcOptions) -> Result<GcReport> {
+        if options.delete {
+            let preflight = self
+                .transaction_once(|v| async move {
+                    v.collect_garbage_inner(GcOptions {
+                        delete: false,
+                        ..options
+                    })
+                    .await
+                })
+                .await?;
+            self.store
+                .namespace_store()
+                .ok_or(Error::Invalid)?
+                .discard_history_offline()
+                .await?;
+            for group in preflight
+                .current_packs
+                .iter()
+                .collect::<Vec<_>>()
+                .chunks(128)
+            {
+                self.transaction(|view| async move {
+                    for (id, (stamp, refs)) in group {
+                        let old = view.read_shared_pack(id).await?;
+                        if old.is_none() && refs.len() == 1 && refs.contains(&stamp.owner) {
+                            continue;
+                        }
+                        let pack = crate::format::gc::SharedPack {
+                            birth: stamp.birth,
+                            sealed: false,
+                            retirement: None,
+                            inodes: refs.iter().copied().collect(),
+                        };
+                        view.write_shared_pack(id, &pack, old.as_ref().map(|(_, e)| e.as_str()))
+                            .await?;
+                    }
+                    Ok(())
+                })
+                .await?;
+            }
+            self.retain_snapshot_pack_deaths(&preflight.snapshot_only_packs)
+                .await?;
+        }
         let mut report = self
             .transaction_once(|v| async move { v.collect_garbage_inner(options).await })
             .await?;
         if options.delete
             && let Some(namespace) = self.store.namespace_store()
         {
+            namespace.discard_history_offline().await?;
             let namespace = namespace.with_empty_caches();
             let transaction = namespace.begin().await?;
             let view = self.view(transaction.clone());
@@ -323,6 +405,14 @@ impl Volume {
             let guard = view.store.root_etag().ok_or(Error::Invalid)?;
             report.namespace_versions_deleted = namespace
                 .sweep_versions(&roots, Some(&guard), options.max_objects)
+                .await?;
+            drop(view);
+            drop(transaction);
+            namespace.release_idle_reader_fence().await?;
+            self.store
+                .namespace_store()
+                .ok_or(Error::Invalid)?
+                .release_idle_reader_fence()
                 .await?;
         }
         Ok(report)

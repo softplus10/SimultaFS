@@ -29,6 +29,7 @@ struct Record {
 struct Pack {
     id: [u8; 16],
     inode: [u8; 16],
+    lifetime: crate::format::gc::PackStamp,
     owner: Option<super::persistent_writeback::Receipt>,
     plaintext_bytes: usize,
     encoded_bytes: u32,
@@ -85,6 +86,15 @@ impl PackWriter {
             })
             .collect::<Result<Vec<_>>>()?;
         let fresh_id = crypto::random_uuid()?;
+        let lifetime = crate::format::gc::PackStamp {
+            owner: base.body.id,
+            birth: volume
+                .store
+                .namespace_store()
+                .ok_or(Error::Invalid)?
+                .generation_lower_bound()
+                .saturating_add(1),
+        };
         let mut pending = self.pending.lock().unwrap();
         let previous = if pending.as_ref().is_some_and(|p| {
             p.inode != base.body.id
@@ -98,6 +108,7 @@ impl PackWriter {
         let pack = pending.get_or_insert_with(|| Pack {
             id: fresh_id,
             inode: base.body.id,
+            lifetime,
             owner,
             plaintext_bytes: 0,
             encoded_bytes: 0,
@@ -107,7 +118,8 @@ impl PackWriter {
         let mut pieces = Vec::with_capacity(snapshots.len());
         for (snapshot, data) in snapshots.into_iter().zip(contexts) {
             let len = snapshot.bytes.len() as u32;
-            let piece = Piece::whole(snapshot.offset, len, pack.id, pack.encoded_bytes, data);
+            let mut piece = Piece::whole(snapshot.offset, len, pack.id, pack.encoded_bytes, data);
+            piece.lifetime = pack.lifetime.clone();
             pack.encoded_bytes += len + nonce_size as u32 + crypto::encryption::TAG_SIZE as u32;
             pack.plaintext_bytes += len as usize;
             pieces.push(piece.clone());

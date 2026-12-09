@@ -31,6 +31,7 @@ pub struct FileSession {
     persistent_owner: Option<Arc<super::persistent_writeback::Producer>>,
     journal_suspended: bool,
     pub(super) recovering: bool,
+    open_pin: Option<Arc<crate::storage::namespace::ReaderPin>>,
 }
 
 impl FileSession {
@@ -74,6 +75,7 @@ impl FileSession {
         let metadata = base.body.metadata.clone();
         let edits = PendingEdits::new(&base);
         let working_memory = volume.resources.memory(0)?;
+        let open_pin = base._pin.clone();
         Ok(Self {
             volume,
             base,
@@ -89,6 +91,7 @@ impl FileSession {
             persistent_owner: None,
             journal_suspended: false,
             recovering: false,
+            open_pin,
         })
     }
 
@@ -112,6 +115,9 @@ impl FileSession {
     }
 
     pub async fn prepare(&mut self) -> Result<()> {
+        if let Some(pin) = &self.open_pin {
+            pin.check()?;
+        }
         if !matches!(self.base.body.content, InodeContent::Indexed(_)) {
             return self.account_metadata(0);
         }
@@ -155,11 +161,19 @@ impl FileSession {
     }
 
     pub async fn read(&mut self, offset: u64, size: usize) -> Result<Vec<u8>> {
+        if let Some(pin) = &self.open_pin {
+            pin.check()?;
+        }
         self.volume.ensure_usable(self.base.body.id)?;
         for _ in 0..CAS_ATTEMPTS {
             match self.read_once(offset, size).await {
                 Err(Error::ChunkMissing) => self.refresh(true).await?,
-                result => return result,
+                result => {
+                    if let Some(pin) = &self.open_pin {
+                        pin.check()?;
+                    }
+                    return result;
+                }
             }
         }
         Err(Error::Conflict)
@@ -181,6 +195,9 @@ impl FileSession {
     /// Buffer first, then snapshot complete append chunks for background upload.
     /// Waiting for a queue slot is bounded-memory backpressure, not publication.
     pub async fn write(&mut self, offset: u64, bytes: &[u8]) -> Result<usize> {
+        if let Some(pin) = &self.open_pin {
+            pin.check()?;
+        }
         self.write_from(offset, bytes, None).await
     }
 
@@ -571,6 +588,7 @@ impl FileSession {
                     .ok_or(Error::Invalid)?
                     .blocking(move |j| j.ack(receipt))
                     .await?;
+                candidate.open_pin = self.open_pin.clone();
                 *self = candidate;
                 return Ok(());
             }
@@ -609,6 +627,7 @@ impl FileSession {
                             .blocking(move |j| j.abandon_objects(old))
                             .await?;
                     }
+                    candidate.open_pin = self.open_pin.clone();
                     *self = candidate;
                     return Ok(());
                 }

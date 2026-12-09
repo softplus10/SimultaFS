@@ -69,6 +69,12 @@ pub(super) struct Server {
     worker: Option<thread::JoinHandle<()>>,
     pub(super) cache: PathBuf,
 }
+pub(super) fn without_root_register(
+    mut objects: HashMap<String, (Vec<u8>, String)>,
+) -> HashMap<String, (Vec<u8>, String)> {
+    objects.retain(|key, _| !key.ends_with("/namespace/root"));
+    objects
+}
 impl Server {
     pub(super) fn new() -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -250,6 +256,8 @@ impl Server {
             etag: String::new(),
             index: None,
             _memory: Arc::new(volume.resources.memory(4096).unwrap()),
+            _pin: None,
+            _reader: None,
         };
         *self.state.inode.lock().unwrap() = volume.inode_name(&loaded.body.id).unwrap();
         loaded.etag = volume.publish(&loaded, &loaded.body, None).await.unwrap();

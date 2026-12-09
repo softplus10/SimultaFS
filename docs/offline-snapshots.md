@@ -5,6 +5,10 @@ are online catalog edits, published through the same root CAS as mkdir and fsync
 They do not scan or copy inodes, file indexes or directory pages. Capturing a
 large volume therefore does not consume one staged write per metadata object.
 
+Reclamation now supports [online GC](online-gc.md); subtree restore and orphan
+sweeping retain their exclusive offline contract. Snapshot records also store
+the captured content generation for pack-lifetime checks.
+
 ## Commands
 
 Use the normal S3 environment; connection/prefix/password options precede the
@@ -45,42 +49,43 @@ There is one publication CAS, plus catalog revision and COW path writes. Work is
 independent of volume inode count, but depends on bounded catalog size/tree depth
 and contention; this is not a claim of one HTTP request or constant latency.
 
-Deleting an entry is also online. An already open view retains its saved reference
-until a later exclusive GC; readers do not hold distributed pins. Stop snapshot
-readers as well as writers before physical collection. There is no age-based or
-root-ETag substitute for stopping unpublished uploads.
+Deleting an entry is also online. An already open view retains a distributed
+generation pin, so online GC preserves its tree and packs until the view closes
+or its lease expires. Exclusive offline orphan collection still requires stopping
+snapshot readers, writers and upload workers.
 
 ## Format and retention
 
-Header v6 requires snapshot catalog v3; earlier headers/catalogs are rejected.
+Header v10 requires snapshot catalog v4; earlier headers/catalogs are rejected.
 There is no in-place migration. Export using the old client and import to a fresh
 volume. Never point old and new clients at the same volume.
 
 The encrypted logical `snapshots/catalog` lives in the namespace map. `format`
 creates it even when empty. Missing/malformed/unauthenticated catalogs fail closed.
-Its `SMTFSSCT` plaintext and `SMTFSSCO` envelope use schema 3. Catalog entries are
+Its `SMTFSSCT` plaintext and `SMTFSSCO` envelope use schema 4. Catalog entries are
 name-sorted, with unique nonzero IDs, valid timestamps and authenticated references:
 
 ```text
 SnapshotInfo {
   id: [u8;16], name: String, created: Timestamp, root: [u8;16],
   tree: Reference { id: [u8;16], len: u32 },
+  generation: u64,
   extensions: Vec<Extension>,
 }
 ```
 
 The catalog has at most 1,024 entries and the metadata ciphertext size bound.
 Unknown optional extensions on catalog/envelope/entries survive edits; unknown
-required extensions are rejected. AEAD binds schema 3, filesystem ID, actual
+required extensions are rejected. AEAD binds schema 4, filesystem ID, actual
 logical catalog key, algorithm, nonce and extensions. The HKDF key domain remains
 `SimultaFS/v1/snapshot-catalog`; the separate namespace revision envelope also
 binds the physical revision key.
 
-Snapshots share the original immutable radix pages, logical metadata revisions,
+Snapshots share the original immutable B+Tree pages, logical metadata revisions,
 inode keys, index pages and data packs. Live writes use COW paths and revisions;
 logical retirement does not delete physical objects. GC marks metadata from the
 live tree and every **currently registered** snapshot tree. A shared page is reused
-only with identical authenticated reference length and radix path. The caller mark budget is checked before namespace deletion. Physical namespace
+only with identical authenticated reference length and key range. The caller mark budget is checked before namespace deletion. In offline mode, physical namespace
 LIST results are spooled to anonymous private disk before deletion, so an arbitrarily
 large retired history does not exhaust candidate memory or invalidate offset tokens.
 GC inventory prunes the physical namespace subtree using S3 delimiters; foreign keys
@@ -92,11 +97,15 @@ phases may already have reclaimed other orphans. The spool uses `TMPDIR` (defaul
 Data GC traverses each saved root using its own logical inventory and marks all
 referenced packs. The physical pack listing is reused across roots; additional
 snapshots do not each trigger a full backing-store LIST. It never checks a saved inode against the live inode's ETag.
-Only the current catalog registers retained snapshots. Historical catalog bytes
+For offline collection, only the current catalog registers retained snapshots. Historical catalog bytes
 inside saved trees are ordinary immutable values, not recursive retention roots:
 a newer snapshot cannot accidentally pin a snapshot already deleted from the
 current registry. Whole packs survive while any retained file references a record;
 dead records in a live pack are not compacted.
+
+Online collection additionally protects catalogs visible to pinned retained roots,
+including deleted-but-open snapshots; it uses committed history without physical
+LIST requests. See [online GC](online-gc.md) for retention and lease rules.
 
 ## Restore and durability boundary
 

@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
 pub const MAX_SNAPSHOTS: usize = 1024;
-pub const VERSION: u16 = 3;
+pub const VERSION: u16 = 4;
 type Result<T> = std::result::Result<T, FormatError>;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -19,6 +19,7 @@ pub struct SnapshotInfo {
     pub created: Timestamp,
     pub root: [u8; 16],
     pub tree: super::namespace::Reference,
+    pub generation: u64,
     #[serde(deserialize_with = "bounded::<_, _, MAX_EXTENSIONS>")]
     pub extensions: Vec<Extension>,
 }

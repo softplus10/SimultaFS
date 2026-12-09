@@ -332,10 +332,10 @@ mod tests {
     }
 
     #[test]
-    fn gc_deletion_still_requires_explicit_offline_mode() {
+    fn gc_deletion_requires_an_explicit_collection_mode() {
         let error = Cli::try_parse_from(["simultafs", "gc", "--bucket", "test-bucket", "--delete"])
             .err()
-            .expect("GC deletion requires --offline");
+            .expect("GC deletion requires --online or --offline");
         assert_eq!(error.kind(), ErrorKind::MissingRequiredArgument);
         assert!(error.to_string().contains("--offline"));
 
@@ -349,6 +349,31 @@ mod tests {
         ])
         .unwrap();
         assert!(matches!(cli.command, Command::Gc(_)));
+        assert!(
+            Cli::try_parse_from([
+                "simultafs",
+                "gc",
+                "--bucket",
+                "test-bucket",
+                "--delete",
+                "--online",
+                "--retention-seconds",
+                "60"
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "simultafs",
+                "gc",
+                "--bucket",
+                "test-bucket",
+                "--delete",
+                "--online",
+                "--offline"
+            ])
+            .is_err()
+        );
     }
 
     #[test]

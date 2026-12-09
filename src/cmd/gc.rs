@@ -10,6 +10,7 @@ use super::{
 };
 
 #[derive(ClapArgs)]
+#[command(group(clap::ArgGroup::new("gc_mode").args(["online", "offline"])))]
 pub(super) struct Args {
     #[command(flatten)]
     s3: S3Args,
@@ -21,11 +22,17 @@ pub(super) struct Args {
     #[arg(long, env = "SIMULTAFS_PASSWORD_FILE")]
     password_file: Option<PathBuf>,
     /// Delete unreachable objects instead of reporting only.
-    #[arg(long, requires = "offline")]
+    #[arg(long, requires = "gc_mode")]
     delete: bool,
     /// Assert all clients, mappings and upload workers are stopped until completion.
     #[arg(long)]
     offline: bool,
+    /// Collect committed retirements while mounts and writers remain online.
+    #[arg(long, conflicts_with = "offline")]
+    online: bool,
+    /// Keep retired roots/data for at least this many seconds (online mode).
+    #[arg(long, default_value_t = 86400, requires = "online")]
+    retention_seconds: u64,
     /// Bound the inventory; fail before deletion if exceeded.
     #[arg(long, default_value_t = 100_000, value_parser = clap::value_parser!(u64).range(1..))]
     max_objects: u64,
@@ -38,11 +45,55 @@ pub(super) fn run(args: Args) -> Result<(), ConnectionError> {
         slot,
         password_file,
         delete,
-        offline: _offline,
+        offline,
+        online,
+        retention_seconds,
         max_objects,
     } = args;
+    if delete && !offline && !online {
+        return Err("--delete requires --online or --offline".into());
+    }
     let password = password_input::read(password_file.as_deref(), "Volume password: ", false)?;
     let max_objects = usize::try_from(max_objects)?;
+    if online {
+        let report = tokio::runtime::Runtime::new()?.block_on(async {
+            let volume = simultafs::volume::Volume::open(
+                connection(s3)?,
+                prefix,
+                &password,
+                slot.map(|id| *id.as_bytes()),
+                WriterPolicy::default(),
+            )
+            .await?;
+            volume
+                .collect_garbage_online(simultafs::volume::OnlineGcOptions {
+                    delete,
+                    retention: std::time::Duration::from_secs(retention_seconds),
+                    max_objects,
+                })
+                .await
+                .map_err(ConnectionError::from)
+        })?;
+        println!(
+            "Mode: online {} (retention {} seconds)",
+            if delete { "collection" } else { "report only" },
+            retention_seconds
+        );
+        println!(
+            "History: {} records, {} retained roots, {} expired roots",
+            report.history_records, report.retained_roots, report.expired_roots
+        );
+        println!(
+            "Candidates: {} metadata objects, {} packs; {} snapshot-protected packs",
+            report.candidate_metadata, report.candidate_packs, report.snapshot_protected_packs
+        );
+        println!("Pruned unlinked inodes: {}", report.unlinked_inodes_pruned);
+        println!(
+            "Deleted: {} objects; resumed: {}",
+            report.deleted_objects, report.resumed_deletions
+        );
+        return Ok(());
+    }
     let report = tokio::runtime::Runtime::new()?.block_on(async {
         let volume = simultafs::volume::Volume::open(
             connection(s3)?,

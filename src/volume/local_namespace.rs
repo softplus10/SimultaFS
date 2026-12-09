@@ -48,6 +48,9 @@ pub(super) enum Kind {
     },
     Publish {
         id: Id,
+        before: BTreeMap<Id, crate::format::gc::PackStamp>,
+        after: BTreeMap<Id, crate::format::gc::PackStamp>,
+        release: Option<crate::format::namespace::Reference>,
     },
 }
 #[derive(Clone, Serialize, Deserialize)]
@@ -310,6 +313,9 @@ impl LocalNamespace {
                 affected.push(p.loaded.body.id);
                 Kind::Publish {
                     id: p.loaded.body.id,
+                    before: p.before.clone(),
+                    after: p.after.clone(),
+                    release: p.release.clone(),
                 }
             }
             _ => return Err(Error::Invalid),
@@ -506,11 +512,23 @@ impl LocalNamespace {
                     .await?;
                 Reply::Loaded(Box::new(volume.load(*id).await?))
             }
-            Publish { id } => {
+            Publish {
+                id,
+                before,
+                after: packs,
+                release,
+            } => {
                 if !tx.stage_journaled(&record.writes).await? {
                     return Err(Error::Conflict);
                 }
-                Reply::Loaded(Box::new(volume.load(*id).await?))
+                let after = volume.load(*id).await?;
+                volume
+                    .reconcile_pack_maps(*id, before, packs, release.as_ref())
+                    .await?;
+                if after.body.nlink == 0 {
+                    volume.store.retire_inode(*id, after.etag.clone())?;
+                }
+                Reply::Loaded(Box::new(after))
             }
             other => {
                 let mutation = match other {
@@ -564,6 +582,15 @@ impl LocalNamespace {
             return Err(Error::Conflict);
         }
         let reply = self.replay(volume, tx, record).await?;
+        // Journal replay preserves revision IDs after semantic edits. Retire
+        // exactly the installed revision, rather than the temporary replay ID.
+        for id in &record.affected {
+            if let Ok(loaded) = volume.load(*id).await
+                && loaded.body.nlink == 0
+            {
+                volume.store.retire_inode(*id, loaded.etag)?;
+            }
+        }
         for object in &record.objects {
             self.journal.restore_object(volume, *object).await?;
         }
@@ -772,6 +799,9 @@ impl LocalStore {
     }
 }
 impl ObjectStore for LocalStore {
+    fn reader_pin(&self) -> Option<Arc<crate::storage::namespace::ReaderPin>> {
+        self.local.state.lock().unwrap().view.reader_pin()
+    }
     fn is_local_store(&self) -> bool {
         true
     }

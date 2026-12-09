@@ -101,6 +101,8 @@ async fn local_namespace_ack_precedes_remote_cas_and_barrier_publishes_all_opera
             .unwrap()
             .is_none()
     );
+    // Opening the observer registers a reader fence, not a content commit.
+    let puts = server.state.root_puts.load(Ordering::SeqCst);
     let worker = tokio::spawn(q.clone().run());
     q.barrier().await.unwrap();
     assert!(

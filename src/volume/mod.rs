@@ -132,10 +132,14 @@ pub use keys::{HeaderSession, RestoreOptions};
 mod file_index;
 mod fsck;
 mod gc;
+mod online_gc;
+pub use online_gc::{OnlineGcOptions, OnlineGcReport};
 pub mod resources;
 pub use fsck::{FsckOptions, FsckReport};
 pub use gc::{GcOptions, GcReport};
+mod background_gc;
 pub mod commit_queue;
+pub use background_gc::{BackgroundGc, BackgroundGcOptions};
 mod cow;
 
 mod metadata;
@@ -181,6 +185,9 @@ pub struct Loaded {
     pub etag: String,
     index: Option<Arc<file_index::IndexState>>,
     _memory: Arc<resources::Memory>,
+    _pin: Option<Arc<crate::storage::namespace::ReaderPin>>,
+    /// Resolve private index-page keys in the same generation as this inode.
+    _reader: Option<Arc<dyn ObjectStore>>,
 }
 type Piece = crate::format::inode::ChunkSlice;
 
@@ -282,12 +289,19 @@ impl Volume {
             .with_empty_caches();
         let transaction = namespace.begin().await?;
         transaction.require_unchanged_root();
-        let result = operation(Arc::new(self.view(transaction.clone()))).await?;
-        if namespace.commit(&transaction).await? {
-            Ok(result)
-        } else {
-            Err(Error::Conflict)
+        let outcome = match operation(Arc::new(self.view(transaction.clone()))).await {
+            Ok(result) => match namespace.commit(&transaction).await {
+                Ok(true) => Ok(result),
+                Ok(false) => Err(Error::Conflict),
+                Err(e) => Err(e.into()),
+            },
+            Err(e) => Err(e),
+        };
+        drop(transaction);
+        if let Err(e) = namespace.release_idle_reader_fence().await {
+            log::debug!("administrative reader cleanup deferred: {e}");
         }
+        outcome
     }
     #[cfg(test)]
     fn cold_view(&self) -> Self {
@@ -457,10 +471,18 @@ impl Volume {
             local: None,
         });
         volume
-            .create_inode(root, inode::DIRECTORY, metadata)
-            .await?;
-        volume
-            .publish_snapshot_catalog(&crate::format::snapshot::Catalog::default(), &[], None)
+            .transaction(|v| {
+                let metadata = metadata.clone();
+                async move {
+                    v.create_inode(root, inode::DIRECTORY, metadata).await?;
+                    v.publish_snapshot_catalog(
+                        &crate::format::snapshot::Catalog::default(),
+                        &[],
+                        None,
+                    )
+                    .await
+                }
+            })
             .await?;
         match volume
             .store
@@ -576,6 +598,12 @@ impl Volume {
         Ok(self.store.head_etag(&self.inode_name(&id)?).await?)
     }
     pub async fn load(&self, id: [u8; 16]) -> Result<Loaded> {
+        if !self.store.is_transaction_view() {
+            return Box::pin(async { self.metadata_read_view().await?.load(id).await }).await;
+        }
+        if let Some(pin) = self.store.reader_pin() {
+            pin.check()?;
+        }
         let name = self.inode_name(&id)?;
         let stored = self
             .store
@@ -594,7 +622,7 @@ impl Volume {
             &id,
             &object,
         )?;
-        Ok(Loaded {
+        let mut loaded = Loaded {
             body,
             object_extensions: object.extensions,
             key: Arc::new(key),
@@ -602,7 +630,22 @@ impl Volume {
             etag: stored.etag,
             index: None,
             _memory: memory,
-        })
+            _pin: self.store.reader_pin(),
+            _reader: None,
+        };
+        if let InodeContent::Indexed(root) = &loaded.body.content {
+            let roots = [&root.extents, &root.versions]
+                .into_iter()
+                .flatten()
+                .map(|r| self.file_page_name(&loaded, &r.child))
+                .collect::<Result<Vec<_>>>()?;
+            loaded._reader = Some(
+                self.store
+                    .index_reader(&roots)
+                    .unwrap_or_else(|| self.store.clone()),
+            );
+        }
+        Ok(loaded)
     }
     async fn publish(
         &self,
@@ -629,7 +672,12 @@ impl Volume {
             loaded.object_extensions.clone(),
         )?;
         match self.store.put(&name, object.encode()?, expected).await? {
-            PutResult::Applied(etag) => Ok(etag),
+            PutResult::Applied(etag) => {
+                if body.nlink == 0 && self.store.capture_generation().is_some() {
+                    self.store.retire_inode(body.id, etag.clone())?;
+                }
+                Ok(etag)
+            }
             PutResult::Conflict => Err(Error::Conflict),
         }
     }
@@ -673,6 +721,8 @@ impl Volume {
             etag: String::new(),
             index: None,
             _memory: Arc::new(self.resources.memory(content_memory)?),
+            _pin: self.store.reader_pin(),
+            _reader: None,
         };
         loaded.etag = self.publish(&loaded, &loaded.body, None).await?;
         Ok(loaded)
@@ -798,6 +848,9 @@ impl Volume {
     }
     /// Synchronous variant; async callers should use open_file.
     pub fn file(self: &Arc<Self>, loaded: Loaded, cache_dir: &Path) -> Result<FileSession> {
+        if loaded.body.nlink == 0 {
+            return Err(Error::Missing);
+        }
         let mut session = self.file_unrestored(loaded, cache_dir)?;
         session.adopt_pending()?;
         Ok(session)

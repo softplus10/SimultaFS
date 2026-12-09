@@ -88,7 +88,11 @@ async fn interrupted_rmdir_blocks_gc_until_fsck_repair_removes_deleted_dir_entry
     assert_eq!(check.deleted_dir_entries, 1);
     assert_eq!(check.nlink_mismatches, 1); // root nlink was 3, expected 2 after removing doomed
     assert_eq!(check.repaired_directories, 0);
-    assert_eq!(*server.state.objects.lock().unwrap(), before);
+    assert!(
+        fixture::without_root_register(server.state.objects.lock().unwrap().clone())
+            == fixture::without_root_register(before),
+        "read-only fsck must leave every content object unchanged"
+    );
 
     // Offline repair removes the stale entry and fixes root's nlink.
     let repaired = v
@@ -394,7 +398,11 @@ async fn kind_mismatches_preserve_files_and_subtrees_through_gc() {
         let before = server.state.objects.lock().unwrap().clone();
         let check = v.fsck(FsckOptions::default()).await.unwrap();
         assert_eq!(check.kind_mismatch_entries, 1);
-        assert_eq!(*server.state.objects.lock().unwrap(), before);
+        assert!(
+            fixture::without_root_register(server.state.objects.lock().unwrap().clone())
+                == fixture::without_root_register(before),
+            "read-only fsck must leave every content object unchanged"
+        );
         let report = v
             .fsck(FsckOptions {
                 offline: true,

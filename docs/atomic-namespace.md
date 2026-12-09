@@ -1,6 +1,6 @@
 # Atomic namespace (breaking format)
 
-Header v9 and inode v13 replace directory leases and independent inode publication.
+Header v10 and inode v14 replace directory leases and independent inode publication.
 Older volumes and clients are rejected. There is no compatibility mode or in-place
 migration. Export a volume with its old client and import into a separately created
 new volume; keep the original until the copy is verified. Never format over an
@@ -68,15 +68,15 @@ Root and B+Tree pages use the volume AEAD and an HKDF-SHA256 key with filesystem
 salt and purpose `SimultaFS/v1/namespace`. AAD binds the namespace schema,
 filesystem ID, physical object name, algorithm and nonce. Canonical Postcard frames
 are `SMTFSNSE`/`SMTFSNPE` for encrypted envelopes and `SMTFSNSR`/`SMTFSNSP`
-for plaintext payloads, all version 4. Root payload contains a u64 generation,
-optional page reference and recent commit UUIDs. A reference has a UUID and u32
+for plaintext payloads, all version 5. Root payload contains a u64 generation,
+optional page reference, recent commit UUIDs and encrypted GC state (active/sealed history, scan checkpoint, deletion manifest, collector ownership, control revision, reader registrations and minimum accepted generation). A reference has a UUID and u32
 encoded plaintext length. Leaves contain the canonical ciphertext for nonempty revisions up to 2 KiB;
 UUID and length remain their logical identity, even without an external object.
 Larger values and zero-length generic records use external revisions. Cache misses
 resolve embedded bytes from the exact pinned tree; they never assume a duplicate
 object exists. Preupload records compact values locally and uploads only spills.
 GC marks external objects only for external entries, while retaining all referenced
-pages from live/snapshot roots. Header v9/namespace v4 reject copy-based readers.
+pages from live/snapshot roots. Header v10/namespace v5 reject copy-based readers.
 Pages are sorted leaves of logical-key/revision pairs
 or sorted branches of first/last key bounds, child height and page references.
 Inode routes sort by stable birth-group/ID rather than hashed keys. Child ranges,
@@ -150,14 +150,13 @@ If an outcome cannot be resolved, an error is returned and the operation is not
 blindly replayed. A process crash can still leave its caller uncertain whether its
 last syscall committed; inspect the current namespace before retrying.
 
-Retired physical metadata remains immutable until exclusive offline GC. Existing
-logical reachability GC removes unreachable logical revisions, then a namespace
-sweep marks the current B+Tree pages and revision objects and reclaims old physical
-versions and failed preparations. Snapshots' logical metadata remains in that same
-map and is included in the mark. ALL clients and administrators must be stopped
-throughout sweep; ETag checks do not make it an online collector. Data-pack deletion
-is deferred until the metadata root commit. GC reports physical namespace deletion
-separately from logical-object and data-pack counts.
+Retired physical metadata and pack deaths enter encrypted retained-root history in
+the same root CAS as their metadata changes. [Online GC](online-gc.md) compares
+expired trees with retained/current/snapshot trees, checks pack lifetimes and reader
+registrations, and installs a resumable deletion manifest by CAS before deletion.
+Unpublished preparations require exclusive offline reachability/orphan collection.
+The offline sweep releases history/registrations and re-seeds conservative deaths
+for packs retained only by snapshots, preserving later online collection.
 
 As in previous formats, rollback protection against replay of valid older metadata
 or roots is not provided. This is an immutable metadata B+Tree, not a content-addressed
@@ -179,8 +178,8 @@ reference observed at transaction begin (T0) in the encrypted catalog. Unrelated
 root commits can rebase the catalog edit without recapturing T0; catalog changes
 still invalidate the read set and restart the operation. One root CAS publishes
 the catalog revision; capture never
-copies inodes or computes whole-volume summaries. Catalog v3 is required by header
-v9. Snapshot readers use immutable, read-only namespace views without transaction
+copies inodes or computes whole-volume summaries. Catalog v4 is required by header
+v10. Snapshot readers use immutable, read-only namespace views without transaction
 read-set growth, and cannot mutate logical metadata or physical packs.
 
 Offline GC marks all currently cataloged trees and data packs. Shared authenticated
@@ -192,10 +191,12 @@ its historical catalog entry.
 
 File fsync publishes inode, new index pages and logical retirement in one root CAS.
 Header/keyslot administration remains a separate mutable header path. Physical
-reclamation still has no distributed maintenance fence: root ETags cannot protect
-unpublished writer pages/revisions/packs. Stop every client, reader, uploader and
-administrator for GC. A fixed age grace period alone cannot fence a suspended
-writer that later resumes.
+reclamation uses root-CAS reader fences and retained histories for committed
+retirements. Offline orphan collection still requires every client, reader,
+uploader and administrator to stop. A fixed age grace period alone cannot fence
+a suspended writer. Content generations and trees, rather than heartbeat-only
+control changes, guard long scans. See [online GC](online-gc.md) for lease timing,
+clock assumptions and crash recovery.
 
 Subtree restore retains its exclusive, single-attempt O(N) copy and staging/read
 limits. Bounded batch publication is a separate design. Whole-volume rollback is

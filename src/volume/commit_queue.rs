@@ -61,6 +61,9 @@ pub(crate) enum Mutation {
 pub(crate) struct PreparedPublish {
     pub(super) loaded: Loaded,
     pub(super) writes: Vec<crate::storage::namespace::PreparedWrite>,
+    pub(super) before: std::collections::BTreeMap<[u8; 16], crate::format::gc::PackStamp>,
+    pub(super) after: std::collections::BTreeMap<[u8; 16], crate::format::gc::PackStamp>,
+    pub(super) release: Option<crate::format::namespace::Reference>,
 }
 pub(crate) enum Reply {
     Loaded(Box<Loaded>),
@@ -672,6 +675,17 @@ async fn apply(
         Publish(prepared) => {
             if !transaction.stage_prepared(&prepared.writes).await? {
                 return Err(Error::Conflict);
+            }
+            view.reconcile_pack_maps(
+                prepared.loaded.body.id,
+                &prepared.before,
+                &prepared.after,
+                prepared.release.as_ref(),
+            )
+            .await?;
+            if prepared.loaded.body.nlink == 0 {
+                view.store
+                    .retire_inode(prepared.loaded.body.id, prepared.loaded.etag.clone())?;
             }
             Reply::inode(prepared.loaded.clone())
         }

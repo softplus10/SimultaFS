@@ -1,5 +1,8 @@
 # UUID data packs (inode v12)
 
+Current pack reference tracking and reclamation are specified in [online GC](online-gc.md).
+That protocol supersedes the older offline-only reclamation discussion below.
+
 File data lives in immutable `packs/<uuid>` objects. The UUID is generated with a
 cryptographic RNG (UUID v4); it is stored in the encrypted inode's extent records.
 Inode and metadata-page object naming continues to use its existing keyed naming.

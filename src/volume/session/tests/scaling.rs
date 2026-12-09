@@ -471,7 +471,9 @@ async fn indexed_missing_pages_and_failed_inode_publication_preserve_the_previou
         .unwrap();
     v.store.delete(&key).await.unwrap();
     let v = Arc::new(v.cold_view());
-    let mut cold = v.file(loaded, &server.cache).unwrap();
+    // A handle opened before the logical deletion can still use its pinned
+    // tree. A new handle must diagnose the now-incomplete committed index.
+    let mut cold = v.file(v.load(id).await.unwrap(), &server.cache).unwrap();
     assert_eq!(cold.read(0, 3).await.unwrap(), vec![0; 3]);
     assert!(matches!(
         cold.write(0, b"x").await,

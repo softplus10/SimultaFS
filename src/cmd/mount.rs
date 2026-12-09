@@ -57,6 +57,15 @@ pub(super) struct Args {
     /// Maximum small-file publications in one namespace commit.
     #[arg(long, default_value_t = 32, value_parser = clap::value_parser!(u32).range(1..=64))]
     writeback_batch_files: u32,
+    /// Run elected online GC every N seconds; 0 disables automatic collection.
+    #[arg(long, default_value_t = 300)]
+    gc_interval_seconds: u64,
+    /// Retain committed retired roots and packs for at least N seconds.
+    #[arg(long, default_value_t = 86400)]
+    gc_retention_seconds: u64,
+    /// Bound GC history, metadata marks and each deletion plan.
+    #[arg(long, default_value_t = 100_000, value_parser = clap::value_parser!(u64).range(1..))]
+    gc_max_objects: u64,
 }
 
 pub(super) fn run(args: Args) -> Result<(), ConnectionError> {
@@ -79,7 +88,11 @@ pub(super) fn run(args: Args) -> Result<(), ConnectionError> {
         max_cached_inodes,
         writeback_delay_ms,
         writeback_batch_files,
+        gc_interval_seconds,
+        gc_retention_seconds,
+        gc_max_objects,
     } = args;
+    let gc_max_objects = usize::try_from(gc_max_objects)?;
     let writer = args.writer_policy();
     writer.validate_sizes()?;
     if threads == 0 || threads > 64 {
@@ -159,6 +172,17 @@ pub(super) fn run(args: Args) -> Result<(), ConnectionError> {
     let shutdown = Arc::new(crate::shutdown::Shutdown::new(
         shutdown_timeout.map(Duration::from_secs),
     ));
+    let _gc = if gc_interval_seconds == 0 {
+        None
+    } else {
+        Some(runtime.block_on(async {
+            volume.start_background_gc(simultafs::volume::BackgroundGcOptions {
+                interval: Duration::from_secs(gc_interval_seconds),
+                retention: Duration::from_secs(gc_retention_seconds),
+                max_objects: gc_max_objects,
+            })
+        })?)
+    };
     let mut filesystem = handlers::S3Filesystem::new(
         volume,
         runtime,
