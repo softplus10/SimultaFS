@@ -165,12 +165,11 @@ to a gateway which acknowledges its local durable cache before remote upload.
 Reader heartbeats update `namespace/root` every 30 seconds. An idle-only
 60-second writeback timer can therefore keep the mutable root dirty indefinitely,
 even after user writes stop. A gateway used for remote backup must flush this
-object by a maximum dirty age while it is still being updated. This PR does not
-deploy or reconfigure the running gateway. A pinned candidate build and patches
-are included in [gateway maximum dirty age](rclone-online-gc.md). The candidate
-preserves first-dirty time across cached replacements and metadata recovery, caps
-queued deadlines and flushes an overdue destination before replacing it again.
-All clients must still share one strongly conditional, crash-durable endpoint.
+object by a maximum dirty age while it is still being updated. Gateway patches,
+builds and their regression checks are maintained in the independent
+[rclone-s3-gateway repository](https://github.com/softplus10/rclone-s3-gateway).
+This filesystem PR does not deploy or reconfigure a gateway. All clients must
+still share one strongly conditional, crash-durable endpoint.
 
 ## Validation
 

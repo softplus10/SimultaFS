@@ -16,9 +16,6 @@ gateway, existing volume or local-only migration tool was changed.
 | CI three mounted clients, scaling, mmap and offline GC | Passed |
 | Mounted gated writeback / shutdown checks | Passed |
 | Mounted encrypted persistent writeback recovery | Passed |
-| rclone VFS cache/common packages | All four packages passed |
-| Focused rclone maximum-dirty-age race detector | Passed |
-| Gateway conditional publication / recovery probe | Passed |
 
 Both workflows passed at code commit `7277852`:
 [Rust](https://github.com/softplus10/SimultaFS/actions/runs/48138920811)
@@ -71,15 +68,9 @@ The final full run is isolated from local compilation and mounted workloads.
   encrypted queue, preserve an independent remote commit and isolate a same-inode
   conflict. This is process-crash recovery, not host power-loss testing.
 
-## Gateway candidate
+## External gateway
 
-The isolated candidate uses both pinned repository patches; it was not installed
-into the running service. The local-backend probe produced one winner among eight
-conditional writers and verified replacement growth/shrink, ETags, process-crash
-recovery and exact final backend bytes.
-
-With a 10-second idle delay, a two-second maximum dirty age and replacements every
-150 ms, the backend advanced twice during 37 writes. The first flush occurred at
-2.037 seconds. The probe restarted while dirty and verified final backend bytes
-and clean cleanup. This validates the maximum-age mechanism, not Drive availability
-or safety across independently cached gateways.
+Gateway implementation and validation now live in the independent
+[rclone-s3-gateway repository](https://github.com/softplus10/rclone-s3-gateway).
+The filesystem's delayed-writeback requirements remain in
+[online GC](../online-gc.md#gateways-with-delayed-writeback).

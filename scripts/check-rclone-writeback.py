@@ -3,8 +3,7 @@
 
 Creates its own test credentials and private backend/cache directories. It never
 reads an rclone configuration or accesses Drive. Kills only its own server, checks
-8-way CAS and process-crash recovery, then verifies backend flush. Also grows and shrinks an existing remote
-object across directory expiry, pending-write crashes and recovery flushes. Successful
+8-way CAS and process-crash recovery, then verifies backend flush. Successful
 runs remove the owned backend/cache; report and private diagnostic log remain.
 """
 import argparse
@@ -45,9 +44,9 @@ def main():
     proc = None
     log = (work / 'gateway.log').open('wb')
 
-    def start(delay, max_age="5m"):
+    def start(delay):
         nonlocal proc
-        proc = subprocess.Popen([args.rclone, 'serve', 's3', str(backend), '--config', '/dev/null', '--addr', f'127.0.0.1:{port}', '--cache-dir', str(cache), '--vfs-cache-mode', 'full', '--vfs-write-back', delay, '--vfs-write-back-max-age', max_age, '--vfs-cache-max-age', '1h', '--etag-hash', 'MD5', '--force-path-style', '--disable=!PartialUploads', '--stats', '0', '--dir-cache-time', '1s'], env=env, stdout=log, stderr=log)
+        proc = subprocess.Popen([args.rclone, 'serve', 's3', str(backend), '--config', '/dev/null', '--addr', f'127.0.0.1:{port}', '--cache-dir', str(cache), '--vfs-cache-mode', 'full', '--vfs-write-back', delay, '--vfs-cache-max-age', '1h', '--etag-hash', 'MD5', '--force-path-style', '--disable=!PartialUploads', '--stats', '0'], env=env, stdout=log, stderr=log)
         for _ in range(200):
             try:
                 with socket.create_connection(('127.0.0.1', port), timeout=0.1):
@@ -146,67 +145,6 @@ def main():
             raise RuntimeError('cached upload did not drain after recovery')
         assert request('GET', 'root')[:3] == (200, md5(expected), expected)
         report['backend_flush_verified'] = True
-        # Existing remote versions must survive cache expiry and recovery.
-        stop()
-        start('10m')
-        growth_sizes = [130, 355, 387, 8192, 130, 4096]
-        previous = expected
-        for i, size in enumerate(growth_sizes):
-            expected = bytes([65+i]) * size
-            r = request('PUT', 'root', expected, {'if-match': md5(previous)})
-            assert r[0] == 200 and r[1] == md5(expected), r[:2]
-            assert request('GET', 'root')[:3] == (200, md5(expected), expected)
-            time.sleep(1.2)
-            assert request('GET', 'root')[:3] == (200, md5(expected), expected)
-            previous = expected
-        stop(kill=True)
-        start('10m')
-        assert request('GET', 'root')[:3] == (200, md5(expected), expected)
-        time.sleep(1.2)
-        assert request('GET', 'root')[:3] == (200, md5(expected), expected)
-        stop(kill=True)
-        start('0s')
-        assert request('GET', 'root')[:3] == (200, md5(expected), expected)
-        assert (backend / 'probe/root').read_bytes() == expected
-        report['existing_object_growth'] = growth_sizes
-        report['directory_expiry_preserves_data_and_etag'] = True
-        report['pending_replacement_crash_and_flush_verified'] = True
-        # Keep replacing faster than the idle timer, and restart while dirty.
-        # Direct backend readback must advance before updates ever become idle.
-        stop()
-        start('10s', '2s')
-        started = time.monotonic()
-        versions = set()
-        restarted = False
-        first_flush = None
-        writes = 0
-        while time.monotonic() - started < 6:
-            value = ('maximum-age-%08d' % writes).encode()
-            r = request('PUT', 'root', value, {'if-match': md5(expected)})
-            assert r[0] == 200, r[0]
-            expected = value
-            assert request('GET', 'root')[:3] == (200, md5(expected), expected)
-            direct = (backend / 'probe/root').read_bytes()
-            if direct.startswith(b'maximum-age-'):
-                versions.add(direct)
-                if first_flush is None:
-                    first_flush = time.monotonic() - started
-            writes += 1
-            if not restarted and time.monotonic() - started > 0.8:
-                stop(kill=True)
-                start('10s', '2s')
-                restarted = True
-            time.sleep(0.15)
-        assert len(versions) >= 2, ('continuous replacements never flushed', len(versions))
-        assert first_flush is not None and first_flush < 4, first_flush
-        report['maximum_dirty_age'] = {'writes': writes, 'backend_versions_while_writing': len(versions), 'first_flush_seconds': first_flush, 'restart_while_dirty': restarted}
-        stop()
-        start('0s', '2s')
-        deadline = time.monotonic() + 30
-        while (backend / 'probe/root').read_bytes() != expected:
-            assert time.monotonic() < deadline, 'final maximum-age replacement did not drain'
-            time.sleep(0.1)
-        assert request('GET', 'root')[:3] == (200, md5(expected), expected)
         report['verified'] = True
         success = True
     finally:
