@@ -98,3 +98,9 @@ The [20 KiB follow-up](benchmarks/btree-namespace-16k-2026-12-10.md#namespace-ta
 adds the intermediate target as a column while preserving the preceding
 measurements. After comparing the targets, the namespace target returns to
 24 KiB; the embedded limit and directory/file-index policies remain unchanged.
+
+Atomic library imports now collect a batch's directory edits for one engine
+application and one parent-inode publication, keeping one namespace commit per
+batch and the same final parent generation. The
+[batch comparison](benchmarks/batched-directory-edits-2026-12-10.md) measures
+this separately from ordinary single-entry FUSE operations.

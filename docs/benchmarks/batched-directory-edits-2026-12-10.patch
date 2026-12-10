@@ -1,0 +1,188 @@
+diff --git a/src/volume/bulk_create.rs b/src/volume/bulk_create.rs
+index 709920e..8e92753 100644
+--- a/src/volume/bulk_create.rs
++++ b/src/volume/bulk_create.rs
+@@ -1,7 +1,11 @@
+ //! Bounded atomic import used by directory benchmarks and library importers.
+ use super::{Error, Result, Volume};
+-use crate::format::inode;
+-use std::{path::Path, sync::Arc};
++use crate::format::{
++    directory::Entry,
++    inode,
++    metadata::{Metadata, Timestamp},
++};
++use std::{collections::BTreeMap, path::Path, sync::Arc};
+ impl Volume {
+     /// Create at most 128 regular files atomically. Any existing name aborts the
+     /// entire batch. Data packs may be orphaned on failure, as with normal writes.
+@@ -17,14 +21,47 @@ impl Volume {
+             return Err(Error::Invalid);
+         }
+         self.transaction(|view| async move {
++            super::namespace::validate_name(&names[0])?;
++            let directory = view.load_writable(parent).await?;
++            let mut edits = BTreeMap::new();
+             for name in names {
+-                let loaded = view.create(parent, name, inode::FILE).await?;
++                super::namespace::validate_name(name)?;
++                if edits.contains_key(name) || view.lookup_loaded(&directory, name).await?.is_some()
++                {
++                    return Err(Error::Exists);
++                }
++                let loaded = view
++                    .create_child_inode(parent, inode::FILE, Metadata::new(0, 0, 0o644), None)
++                    .await?;
++                edits.insert(
++                    name.clone(),
++                    (
++                        None,
++                        Some(Entry {
++                            name: name.clone(),
++                            id: loaded.body.id,
++                            kind: inode::FILE,
++                        }),
++                    ),
++                );
+                 if !payload.is_empty() {
+                     let mut file = view.file(loaded, cache)?;
+                     file.write(0, payload).await?;
+                     file.commit().await?;
+                 }
+             }
++            let (content, retired) = view.prepare_directory_edits(&directory, edits).await?;
++            let mut body = directory.body.clone();
++            body.content = content;
++            body.generation = body
++                .generation
++                .checked_add(names.len() as u64)
++                .ok_or(Error::TooLarge)?;
++            body.metadata.mtime = Timestamp::now();
++            body.metadata.ctime = body.metadata.mtime;
++            view.publish(&directory, &body, Some(&directory.etag))
++                .await?;
++            view.delete_objects(retired).await;
+             Ok(())
+         })
+         .await
+diff --git a/src/volume/directory_index.rs b/src/volume/directory_index.rs
+index 621c999..1d6ed5c 100644
+--- a/src/volume/directory_index.rs
++++ b/src/volume/directory_index.rs
+@@ -15,6 +15,8 @@ use std::{
+     sync::Arc,
+ };
+ 
++pub(super) type DirectoryEdits = BTreeMap<String, (Option<Entry>, Option<Entry>)>;
++
+ #[derive(Clone)]
+ struct DirectoryTree;
+ impl Spec for DirectoryTree {
+@@ -326,15 +328,34 @@ impl Volume {
+         name: &str,
+         expected: &Option<Entry>,
+         next: Option<Entry>,
++    ) -> Result<(InodeContent, Vec<String>)> {
++        self.prepare_directory_edits(
++            loaded,
++            BTreeMap::from([(name.to_owned(), (expected.clone(), next))]),
++        )
++        .await
++    }
++    pub(super) async fn prepare_directory_edits(
++        &self,
++        loaded: &Loaded,
++        edits: DirectoryEdits,
+     ) -> Result<(InodeContent, Vec<String>)> {
+         let bytes = payload(loaded)?;
+         if !Root::is_tree(bytes) {
+             let mut directory = Directory::decode(bytes)?;
+-            edit(&mut directory.entries, name, expected, next)?;
++            for (name, (expected, next)) in edits {
++                edit(&mut directory.entries, &name, &expected, next)?;
++            }
+             return Ok((self.build_directory(loaded, &directory).await?, vec![]));
+         }
+         let root = Root::decode(bytes)?;
+-        let count = root.entries - u64::from(expected.is_some()) + u64::from(next.is_some());
++        let removed = edits.values().filter(|(e, _)| e.is_some()).count() as u64;
++        let added = edits.values().filter(|(_, n)| n.is_some()).count() as u64;
++        let count = root
++            .entries
++            .checked_sub(removed)
++            .and_then(|n| n.checked_add(added))
++            .ok_or(Error::TooLarge)?;
+         if count > MAX_ENTRIES {
+             return Err(Error::TooLarge);
+         }
+@@ -343,7 +364,10 @@ impl Volume {
+             loaded,
+         };
+         let engine = Engine::<DirectoryTree, _>::new(&store);
+-        let changes = BTreeMap::from([(name.to_owned(), Change::exact(expected.clone(), next))]);
++        let changes = edits
++            .into_iter()
++            .map(|(name, (expected, next))| (name, Change::exact(expected, next)))
++            .collect();
+         let edit = engine
+             .apply(
+                 Some(Input::child(root.child, root.height)),
+diff --git a/src/volume/namespace.rs b/src/volume/namespace.rs
+index 2a7a19f..6411ae1 100644
+--- a/src/volume/namespace.rs
++++ b/src/volume/namespace.rs
+@@ -165,32 +165,39 @@ impl Volume {
+         if existing.is_some() {
+             return Err(Error::Exists);
+         }
+-        let mut allocated = None;
++        let loaded = self
++            .create_child_inode(parent, kind, metadata, content.as_deref())
++            .await?;
++        let e = Entry {
++            name: name.into(),
++            id: loaded.body.id,
++            kind,
++        };
++        self.edit_entry(parent, name, None, Some(e)).await?;
++        Ok(loaded)
++    }
++    pub(super) async fn create_child_inode(
++        &self,
++        parent: [u8; 16],
++        kind: u8,
++        metadata: Metadata,
++        content: Option<&[u8]>,
++    ) -> Result<Loaded> {
+         for _ in 0..8 {
+             let id = self.allocate_inode(&parent)?;
+-            let result = if let Some(content) = &content {
+-                self.create_inode_content(id, kind, metadata.clone(), content.clone())
++            let result = if let Some(content) = content {
++                self.create_inode_content(id, kind, metadata.clone(), content.to_vec())
+                     .await
+             } else {
+                 self.create_inode(id, kind, metadata.clone()).await
+             };
+             match result {
+-                Ok(loaded) => {
+-                    allocated = Some(loaded);
+-                    break;
+-                }
++                Ok(loaded) => return Ok(loaded),
+                 Err(Error::Conflict) => continue, // create-only ID collision, never overwrite
+                 Err(error) => return Err(error),
+             }
+         }
+-        let loaded = allocated.ok_or(Error::Conflict)?;
+-        let e = Entry {
+-            name: name.into(),
+-            id: loaded.body.id,
+-            kind,
+-        };
+-        self.edit_entry(parent, name, None, Some(e)).await?;
+-        Ok(loaded)
++        Err(Error::Conflict)
+     }
+     pub(super) async fn symlink_inner(
+         &self,
