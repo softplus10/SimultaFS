@@ -109,14 +109,19 @@ LIST requests. See [online GC](online-gc.md) for retention and lease rules.
 
 ## Restore and durability boundary
 
-Subtree restore remains an exclusive, single-attempt metadata copy beneath a new
-directory, preserving hard links, sparse files, symlinks and POSIX metadata with
-fresh inode IDs/keys. It uses the saved tree as source and shares data-record
-capabilities. It remains O(N), subject to 1,024 staged writes, 32 MiB staged ciphertext and
-the inventory budget. Offline restore/GC guard the pinned root ETag instead of
-accumulating individual read keys, so they have no 4,096-key read-set ceiling.
-Concurrent metadata changes abort publication.
-Large batched restores and whole-volume rollback are not implemented.
+Subtree restore remains exclusive and preserves hard links, sparse files,
+symlinks and POSIX metadata with fresh inode IDs and keys. It shares immutable
+data records with the saved tree. A small restore publishes in one transaction.
+A larger restore prepares detached inodes and their pack references in bounded
+batches, then publishes the destination directory entry once. Each batch is
+limited to 1,024 staged writes and 32 MiB of staged ciphertext. Each new inode,
+including its private index and pack-reference changes, must fit a transaction.
+The inventory budget applies to the complete scan.
+
+An unrelated metadata commit aborts the restore, including between batches.
+A failed or interrupted restore can leave detached metadata for exclusive
+offline GC. The destination appears only when the final attachment commits.
+Whole-volume rollback remains unimplemented.
 
 Whole-volume rollback must preserve current catalog semantics, monotonic generation
 and commit receipts, and fence stale writers before resurrecting old revision IDs.

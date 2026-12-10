@@ -12,7 +12,11 @@ use crate::{
         metadata::Timestamp,
         snapshot::{Catalog, CatalogObject, MAX_SNAPSHOTS, SnapshotInfo, validate_name},
     },
-    storage::s3::PutResult,
+    storage::{
+        ObjectStore,
+        namespace::{NamespaceStore, TransactionLimit},
+        s3::PutResult,
+    },
 };
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 use zeroize::Zeroizing;
@@ -107,6 +111,17 @@ pub(super) struct LoadedCatalog {
     pub catalog: Catalog,
     pub extensions: Vec<Extension>,
     pub etag: String,
+}
+
+struct RestorePlan {
+    snapshot: SnapshotView,
+    tree: Reachable,
+    ids: BTreeMap<[u8; 16], [u8; 16]>,
+}
+
+fn restore_batch_limit(error: &Error) -> bool {
+    matches!(error, Error::NoMemory)
+        || matches!(error, Error::Other(e) if e.downcast_ref::<TransactionLimit>().is_some())
 }
 
 impl Volume {
@@ -260,70 +275,70 @@ impl Volume {
         Ok(())
     }
 
-    async fn copy_snapshot_tree(
+    async fn copy_snapshot_inode(
         &self,
         target: &Volume,
         tree: &Reachable,
         ids: &BTreeMap<[u8; 16], [u8; 16]>,
+        id: [u8; 16],
+        kind: u8,
     ) -> Result<()> {
-        for (&id, &kind) in &tree.inodes {
-            let mut source = self.load(id).await?;
-            if source.etag != tree.etags[&self.inode_name(&id)?] {
-                return Err(Error::Conflict);
-            }
-            self.hydrate_file(&mut source).await?;
-            let mut directory = if kind == inode::DIRECTORY {
-                Some(self.directory(&source).await?)
-            } else {
-                None
-            };
-            let bytes = match &source.body.content {
-                InodeContent::Inline(b) => b.len() as u64,
-                InodeContent::Chunks(c) => c.extents.len() as u64 * 512,
-                _ => return Err(Error::Invalid),
-            } + source
-                .body
-                .mutations
-                .iter()
-                .map(|m| m.ranges.len() as u64 * 32 + 64)
-                .sum::<u64>();
-            let memory = Arc::new(
-                target.resources.memory(
-                    bytes
-                        + directory
-                            .as_ref()
-                            .map_or(0, |d| d.entries.len() as u64 * 512)
-                        + 4096,
-                )?,
-            );
-            let mut body = source.body;
-            body.id = ids[&id];
-            let mut loaded = Loaded {
-                body,
-                object_extensions: source.object_extensions,
-                key: Arc::new(SecretKey::generate()?),
-                suite: source.suite,
-                etag: String::new(),
-                index: None,
-                _memory: memory,
-                _pin: self.store.reader_pin(),
-                _reader: None,
-            };
-            if let Some(directory) = &mut directory {
-                for entry in &mut directory.entries {
-                    entry.id = *ids.get(&entry.id).ok_or(Error::Conflict)?;
-                }
-                loaded.body.content = target.build_directory(&loaded, directory).await?;
-                target.publish(&loaded, &loaded.body, None).await?;
-            } else if kind == inode::FILE {
-                target
-                    .publish_file_expected(&loaded, loaded.body.clone(), None)
-                    .await?;
-            } else {
-                target.publish(&loaded, &loaded.body, None).await?;
-            }
+        let mut source = self.load(id).await?;
+        if source.etag != tree.etags[&self.inode_name(&id)?] {
+            return Err(Error::Conflict);
         }
-        self.check_tree_etags(tree).await
+        self.hydrate_file(&mut source).await?;
+        let mut directory = if kind == inode::DIRECTORY {
+            Some(self.directory(&source).await?)
+        } else {
+            None
+        };
+        let bytes = match &source.body.content {
+            InodeContent::Inline(b) => b.len() as u64,
+            InodeContent::Chunks(c) => c.extents.len() as u64 * 512,
+            _ => return Err(Error::Invalid),
+        } + source
+            .body
+            .mutations
+            .iter()
+            .map(|m| m.ranges.len() as u64 * 32 + 64)
+            .sum::<u64>();
+        let memory = Arc::new(
+            target.resources.memory(
+                bytes
+                    + directory
+                        .as_ref()
+                        .map_or(0, |d| d.entries.len() as u64 * 512)
+                    + 4096,
+            )?,
+        );
+        let mut body = source.body;
+        body.id = ids[&id];
+        let mut loaded = Loaded {
+            body,
+            object_extensions: source.object_extensions,
+            key: Arc::new(SecretKey::generate()?),
+            suite: source.suite,
+            etag: String::new(),
+            index: None,
+            _memory: memory,
+            _pin: self.store.reader_pin(),
+            _reader: None,
+        };
+        if let Some(directory) = &mut directory {
+            for entry in &mut directory.entries {
+                entry.id = *ids.get(&entry.id).ok_or(Error::Conflict)?;
+            }
+            loaded.body.content = target.build_directory(&loaded, directory).await?;
+            target.publish(&loaded, &loaded.body, None).await?;
+        } else if kind == inode::FILE {
+            target
+                .publish_file_expected(&loaded, loaded.body.clone(), None)
+                .await?;
+        } else {
+            target.publish(&loaded, &loaded.body, None).await?;
+        }
+        Ok(())
     }
 
     async fn create_snapshot_inner(
@@ -380,16 +395,13 @@ impl Volume {
             .await
     }
 
-    /// Restore the complete saved tree under one new directory, with fresh inode
-    /// IDs/keys and private index pages. Preserve saved metadata and hard links.
-    async fn restore_snapshot_inner(
+    async fn plan_restore(
         &self,
         id: [u8; 16],
         parent: [u8; 16],
         name: &str,
         options: SnapshotOptions,
-    ) -> Result<Loaded> {
-        options.check()?;
+    ) -> Result<RestorePlan> {
         // Offline restore must fail after any concurrent namespace commit.
         self.store.require_unchanged_root();
         super::namespace::validate_name(name)?;
@@ -419,14 +431,23 @@ impl Volume {
         if ids.len() != tree.inodes.len() {
             return Err(Error::Invalid);
         }
-        snapshot
-            .volume
-            .copy_snapshot_tree(self, &tree, &ids)
-            .await?;
-        if !self.list_snapshots().await?.contains(&snapshot.info) {
+        Ok(RestorePlan {
+            snapshot,
+            tree,
+            ids,
+        })
+    }
+
+    async fn attach_restored(
+        &self,
+        plan: &RestorePlan,
+        parent: [u8; 16],
+        name: &str,
+    ) -> Result<Loaded> {
+        if !self.list_snapshots().await?.contains(&plan.snapshot.info) {
             return Err(Error::Conflict);
         }
-        let root = ids[&snapshot.info.root];
+        let root = plan.ids[&plan.snapshot.info.root];
         let loaded = self.load(root).await?;
         self.edit_entry(
             parent,
@@ -440,6 +461,71 @@ impl Volume {
         )
         .await?;
         Ok(loaded)
+    }
+
+    async fn restore_snapshot_batches(
+        &self,
+        namespace: &NamespaceStore,
+        id: [u8; 16],
+        parent: [u8; 16],
+        name: &str,
+        options: SnapshotOptions,
+    ) -> Result<Loaded> {
+        let mut transaction = namespace.begin().await?;
+        let plan = self
+            .view(transaction.clone())
+            .plan_restore(id, parent, name, options)
+            .await?;
+        let source = &plan.snapshot.volume;
+        let mut remaining = plan.tree.inodes.iter().peekable();
+        loop {
+            let target = self.view(transaction.clone());
+            let mut progress = false;
+            while let Some(&(&inode, &kind)) = remaining.peek() {
+                let point = transaction.savepoint();
+                let copied = source
+                    .copy_snapshot_inode(&target, &plan.tree, &plan.ids, inode, kind)
+                    .await;
+                match copied {
+                    Ok(()) => {
+                        remaining.next();
+                        progress = true;
+                    }
+                    Err(e) if progress && restore_batch_limit(&e) => {
+                        transaction.restore(point);
+                        break;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            let mut attached = None;
+            if remaining.peek().is_none() {
+                source.check_tree_etags(&plan.tree).await?;
+                let point = transaction.savepoint();
+                match target.attach_restored(&plan, parent, name).await {
+                    Ok(loaded) => attached = Some(loaded),
+                    Err(e) if progress && restore_batch_limit(&e) => transaction.restore(point),
+                    Err(e) => return Err(e),
+                }
+            }
+            // The only path to the detached subtree is the final directory
+            // edit. All earlier commits create inode/index/share records only.
+            let next_generation = transaction
+                .generation()
+                .checked_add(1)
+                .ok_or(Error::TooLarge)?;
+            if !namespace.commit(&transaction).await? {
+                return Err(Error::Conflict);
+            }
+            if let Some(loaded) = attached {
+                return Ok(loaded);
+            }
+            transaction = namespace.begin().await?;
+            if transaction.generation() != next_generation {
+                return Err(Error::Conflict);
+            }
+            transaction.require_unchanged_root();
+        }
     }
 }
 
@@ -462,6 +548,8 @@ impl Volume {
 }
 
 impl Volume {
+    /// Restore the saved tree under a new directory. Large restores stage
+    /// complete inodes in bounded transactions before linking the final tree.
     pub async fn restore_snapshot(
         &self,
         id: [u8; 16],
@@ -469,9 +557,29 @@ impl Volume {
         name: &str,
         options: SnapshotOptions,
     ) -> Result<Loaded> {
-        self.transaction_once(|v| async move {
-            v.restore_snapshot_inner(id, parent, name, options).await
-        })
-        .await
+        options.check()?;
+        if self.store.is_transaction_view() {
+            let plan = self.plan_restore(id, parent, name, options).await?;
+            let source = &plan.snapshot.volume;
+            for (&inode, &kind) in &plan.tree.inodes {
+                source
+                    .copy_snapshot_inode(self, &plan.tree, &plan.ids, inode, kind)
+                    .await?;
+            }
+            source.check_tree_etags(&plan.tree).await?;
+            return self.attach_restored(&plan, parent, name).await;
+        }
+        let namespace = self
+            .store
+            .namespace_store()
+            .ok_or(Error::Invalid)?
+            .with_empty_caches();
+        let result = self
+            .restore_snapshot_batches(&namespace, id, parent, name, options)
+            .await;
+        if let Err(e) = namespace.release_idle_reader_fence().await {
+            log::debug!("administrative reader cleanup deferred: {e}");
+        }
+        result
     }
 }

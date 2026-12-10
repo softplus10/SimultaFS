@@ -142,10 +142,13 @@ async fn restore_preserves_metadata_hardlinks_symlinks_and_sparse_files_with_fre
     let info = v.create_snapshot("saved", offline()).await.unwrap();
     let puts = server.state.pack_puts.load(Ordering::SeqCst);
     let gets = server.state.pack_get_bytes.load(Ordering::SeqCst);
+    let namespace = v.store.namespace_store().unwrap();
+    let before = namespace.gc_root().await.unwrap().0.generation;
     let restored = v
         .restore_snapshot(info.id, v.root, "restored", offline())
         .await
         .unwrap();
+    assert_eq!(namespace.gc_root().await.unwrap().0.generation, before + 1);
     assert_ne!(restored.body.id, v.root);
     assert_eq!(server.state.pack_puts.load(Ordering::SeqCst), puts);
     assert_eq!(server.state.pack_get_bytes.load(Ordering::SeqCst), gets);
@@ -693,6 +696,55 @@ async fn capture_exceeds_the_former_copy_limit_without_scanning_or_copying_inode
             .len(),
         1100
     );
+    let namespace = v.store.namespace_store().unwrap();
+    let before = namespace.gc_root().await.unwrap().0.generation;
+    let restored = v
+        .restore_snapshot(info.id, v.root, "restored-large", offline())
+        .await
+        .unwrap();
+    assert!(namespace.gc_root().await.unwrap().0.generation >= before + 2);
+    assert_eq!(v.list(restored.body.id).await.unwrap().len(), 1100);
+    let copied = v
+        .lookup(restored.body.id, "file-1099")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(copied.id, last.id);
+    assert_eq!(v.load(copied.id).await.unwrap().body.kind, FILE);
+}
+
+#[tokio::test]
+async fn interrupted_batched_restore_leaves_no_destination_and_offline_gc_can_clean_up() {
+    let server = Server::new();
+    let v = volume(&server, 1).await;
+    for batch in 0..11 {
+        v.transaction(|view| async move {
+            for index in 0..100 {
+                view.create(view.root, &format!("file-{}", batch * 100 + index), FILE)
+                    .await?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+    let info = v.create_snapshot("saved", offline()).await.unwrap();
+    let namespace = v.store.namespace_store().unwrap();
+    let before = namespace.gc_root().await.unwrap().0.generation;
+    // The restore registers its reader, commits detached inodes, then
+    // encounters the denied root update when publishing the next batch.
+    *server.state.deny_put_once.lock().unwrap() = Some(("unit/namespace/root".into(), 3));
+    assert!(
+        v.restore_snapshot(info.id, v.root, "failed", offline())
+            .await
+            .is_err()
+    );
+    assert_eq!(namespace.gc_root().await.unwrap().0.generation, before + 1);
+    assert!(v.lookup(v.root, "failed").await.unwrap().is_none());
+    assert_eq!(v.list_snapshots().await.unwrap(), [info]);
+    let report = sweep(&v).await;
+    assert!(report.unreferenced_objects >= 1024);
+    assert_eq!(v.list(v.root).await.unwrap().len(), 1100);
 }
 
 #[tokio::test]
