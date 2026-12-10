@@ -7,8 +7,11 @@ POSIX implementation or a production NAS.
 
 The separate [`clone SOURCE DESTINATION`](copy-on-write.md) command creates
 whole-file COW copies of committed data in the same volume. It uses private
-inode keys and index pages with shared immutable data records. FUSE reflink and
-range-copy operations are not implemented by this first clone command.
+inode keys and index pages with shared immutable data records. On a mount,
+`copy_file_range` copies through the open file sessions in bounded increments.
+It preserves source holes when extending the destination and writes zeroes over
+existing destination bytes. Callers must handle short copies and retry the
+remaining range. FUSE reflink is unavailable.
 
 ## Local MinIO setup
 
