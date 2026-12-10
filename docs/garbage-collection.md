@@ -59,7 +59,8 @@ readable names, are reported as ignored and kept.
 The collector does not decrypt unreachable inode objects before removing them.
 
 A pack remains live while any reachable inode references any of its records.
-Dead records inside a live pack are retained; compaction is not implemented.
+Dead records inside a live pack are retained by GC. Use [offline pack
+compaction](pack-compaction.md) to rewrite eligible partially occupied packs.
 Runtime inode commits do not delete data packs.
 
 The required encrypted [snapshot catalog](offline-snapshots.md) adds every saved

@@ -103,8 +103,8 @@ Clones retain no runtime dependency on the source inode.
 Runtime commits retain data packs. Exclusive offline GC marks pack references
 from all reachable files, including clones, and only deletes a pack after its
 last reachable reference disappears. Deleting or overwriting the source cannot
-reclaim records still referenced by a clone. Dead records inside live packs
-remain until a future compactor is implemented.
+reclaim records still referenced by a clone. [Offline pack compaction](pack-compaction.md)
+can rewrite partially occupied packs that are exclusive to their original inode.
 
 Inode envelopes/bodies are v12 and file-index pages are v4. Record AAD retains
 schema 2. Header v6 introduces atomic namespace storage; directory payloads and metadata chunk v2 keep their encodings.
