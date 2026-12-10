@@ -18,6 +18,7 @@ mod packs;
 mod persistent;
 mod record_keys;
 mod scaling;
+mod scrub;
 #[cfg(feature = "sharing")]
 mod sharing;
 mod slices;

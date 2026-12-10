@@ -1,5 +1,5 @@
 //! Offline reachability scan and sweep. Never repairs namespace state.
-use super::{Error, Result, Volume, pieces};
+use super::{Error, Loaded, Piece, Result, Volume, snapshots::LoadedCatalog};
 use crate::{
     crypto::{encryption, kdf},
     format::{
@@ -135,10 +135,28 @@ impl Volume {
         }
     }
     pub(super) async fn reachable(&self, inventory: &Inventory) -> Result<Reachable> {
-        let mut live = BTreeSet::new();
-        let mut seen = BTreeMap::from([(self.root, inode::DIRECTORY)]);
         let mut packs: BTreeMap<[u8; 16], (crate::format::gc::PackStamp, BTreeSet<[u8; 16]>)> =
             BTreeMap::new();
+        let mut tree = self
+            .reachable_with_records(inventory, &mut |inode, piece| {
+                packs
+                    .entry(piece.object)
+                    .or_insert_with(|| (piece.lifetime.clone(), BTreeSet::new()))
+                    .1
+                    .insert(inode.body.id);
+                Ok(())
+            })
+            .await?;
+        tree.packs = packs;
+        Ok(tree)
+    }
+    pub(super) async fn reachable_with_records(
+        &self,
+        inventory: &Inventory,
+        inspect: &mut impl FnMut(&Loaded, &Piece) -> Result<()>,
+    ) -> Result<Reachable> {
+        let mut live = BTreeSet::new();
+        let mut seen = BTreeMap::from([(self.root, inode::DIRECTORY)]);
         let mut todo = vec![(self.root, inode::DIRECTORY)];
         let mut etags = BTreeMap::new();
         let mut logical_bytes = 0;
@@ -181,13 +199,8 @@ impl Volume {
                 }
                 inode::FILE => {
                     add(&mut logical_bytes, loaded.body.size()?)?;
-                    if let InodeContent::Chunks(_) = &loaded.body.content {
-                        for piece in pieces(&loaded.body) {
-                            packs
-                                .entry(piece.object)
-                                .or_insert_with(|| (piece.lifetime.clone(), BTreeSet::new()))
-                                .1
-                                .insert(loaded.body.id);
+                    if let InodeContent::Chunks(content) = &loaded.body.content {
+                        for piece in &content.extents {
                             let name = self.data_name(&piece.object);
                             mark(&mut live, inventory, name.clone())?;
                             let shared = self.shared_pack_name(&piece.object);
@@ -203,6 +216,7 @@ impl Volume {
                             {
                                 return Err(Error::Invalid);
                             }
+                            inspect(&loaded, piece)?;
                         }
                     }
                 }
@@ -211,17 +225,17 @@ impl Volume {
             }
         }
         Ok(Reachable {
-            packs,
+            packs: BTreeMap::new(),
             objects: live,
             inodes: seen,
             etags,
             logical_bytes,
         })
     }
-    /// All clients, including unlinked open files/mappings and upload workers,
-    /// MUST be stopped for the entire scan/sweep. ETags detect some violations,
-    /// but cannot turn this protocol into an online collector.
-    async fn collect_garbage_inner(&self, options: GcOptions) -> Result<GcReport> {
+    pub(super) async fn read_inventory_catalog(
+        &self,
+        inventory: &Inventory,
+    ) -> Result<LoadedCatalog> {
         let header_key = format!("{}header", self.prefix);
         let stored = self
             .store
@@ -239,17 +253,31 @@ impl Volume {
         if config.root_inode != self.root || config.naming != self.names {
             return Err(Error::Conflict);
         }
-        let inventory = self.gc_inventory(options.max_objects).await?;
         if inventory
             .get(&header_key)
             .is_none_or(|o| o.etag != stored.etag)
         {
             return Err(Error::Conflict);
         }
+        let catalog = self.read_snapshot_catalog().await?;
+        if inventory
+            .get(&self.snapshot_catalog_name())
+            .is_none_or(|o| o.etag != catalog.etag)
+        {
+            return Err(Error::Conflict);
+        }
+        Ok(catalog)
+    }
+    /// All clients, including unlinked open files/mappings and upload workers,
+    /// MUST be stopped for the entire scan/sweep. ETags detect some violations,
+    /// but cannot turn this protocol into an online collector.
+    async fn collect_garbage_inner(&self, options: GcOptions) -> Result<GcReport> {
+        let inventory = self.gc_inventory(options.max_objects).await?;
+        let catalog = self.read_inventory_catalog(&inventory).await?.catalog;
         let tree = self.reachable(&inventory).await?;
         let current_objects = tree.objects.clone();
         let mut live = tree.objects;
-        mark(&mut live, &inventory, header_key)?;
+        mark(&mut live, &inventory, format!("{}header", self.prefix))?;
         let mut report = GcReport {
             listed_objects: inventory.len(),
             live_inodes: tree.inodes.len(),
@@ -257,14 +285,7 @@ impl Volume {
             logical_file_bytes: tree.logical_bytes,
             ..Default::default()
         };
-        let loaded_catalog = self.read_snapshot_catalog().await?;
-        let catalog = loaded_catalog.catalog;
-        let catalog_etag = loaded_catalog.etag;
-        let key = self.snapshot_catalog_name();
-        mark(&mut live, &inventory, key.clone())?;
-        if inventory[&key].etag != catalog_etag {
-            return Err(Error::Conflict);
-        }
+        mark(&mut live, &inventory, self.snapshot_catalog_name())?;
         for info in &catalog.snapshots {
             let view = self.snapshot_volume(info);
             let saved_inventory = self

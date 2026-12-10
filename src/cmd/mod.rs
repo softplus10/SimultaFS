@@ -15,6 +15,7 @@ mod mount_test;
 mod password_input;
 mod remove_key;
 mod s3;
+mod scrub;
 #[cfg(feature = "sharing")]
 mod share;
 mod snapshot;
@@ -63,6 +64,8 @@ enum Command {
     HeaderRestore(header_restore::Args),
     /// Check namespace consistency; repairs require all clients to be stopped.
     Fsck(fsck::Args),
+    /// Authenticate data in the live tree and saved snapshots.
+    Scrub(scrub::Args),
     /// Inspect unreachable objects; deletion requires all clients to be stopped.
     Gc(gc::Args),
     /// Mount an encrypted S3 volume with experimental writable FUSE support.
@@ -91,6 +94,7 @@ pub(crate) fn run() -> Result<(), ConnectionError> {
         Command::HeaderBackup(args) => header_backup::run(args),
         Command::HeaderRestore(args) => header_restore::run(args),
         Command::Fsck(args) => fsck::run(args),
+        Command::Scrub(args) => scrub::run(args),
         Command::Gc(args) => gc::run(args),
         Command::Mount(args) => mount::run(args),
         Command::S3 { command } => s3::run(command),
