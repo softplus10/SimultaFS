@@ -119,12 +119,25 @@ struct RestorePlan {
     ids: BTreeMap<[u8; 16], [u8; 16]>,
 }
 
+#[derive(Clone, Copy)]
+enum RestoreDestination<'a> {
+    Subtree { parent: [u8; 16], name: &'a str },
+    LiveRoot,
+}
+
 fn restore_batch_limit(error: &Error) -> bool {
     matches!(error, Error::NoMemory)
         || matches!(error, Error::Other(e) if e.downcast_ref::<TransactionLimit>().is_some())
 }
 
 impl Volume {
+    pub(super) async fn check_rollback_epoch(&self) -> Result<()> {
+        if self.load(self.root).await?.body.rollback_epoch()? != self.rollback_epoch {
+            return Err(std::io::Error::from_raw_os_error(libc::ESTALE).into());
+        }
+        Ok(())
+    }
+
     pub(super) fn snapshot_catalog_name(&self) -> String {
         format!("{}snapshots/catalog", self.prefix)
     }
@@ -314,6 +327,10 @@ impl Volume {
         );
         let mut body = source.body;
         body.id = ids[&id];
+        // The snapshot root's epoch identifies a live volume, not a directory
+        // copied beneath a new parent.
+        body.extensions
+            .retain(|e| e.kind != inode::ROLLBACK_EPOCH || !e.required);
         let mut loaded = Loaded {
             body,
             object_extensions: source.object_extensions,
@@ -398,23 +415,31 @@ impl Volume {
     async fn plan_restore(
         &self,
         id: [u8; 16],
-        parent: [u8; 16],
-        name: &str,
+        destination: RestoreDestination<'_>,
         options: SnapshotOptions,
     ) -> Result<RestorePlan> {
         // Offline restore must fail after any concurrent namespace commit.
         self.store.require_unchanged_root();
-        super::namespace::validate_name(name)?;
-        if self.lookup(parent, name).await?.is_some() {
-            return Err(Error::Exists);
-        }
+        let new_root = match destination {
+            RestoreDestination::Subtree { parent, name } => {
+                super::namespace::validate_name(name)?;
+                if self.lookup(parent, name).await?.is_some() {
+                    return Err(Error::Exists);
+                }
+                self.allocate_inode(&parent)?
+            }
+            RestoreDestination::LiveRoot => {
+                self.check_rollback_epoch().await?;
+                self.root
+            }
+        };
         let snapshot = self.open_snapshot(id).await?;
         let physical = self.gc_inventory(options.max_objects).await?;
         let inventory = self
             .snapshot_inventory(&snapshot.info, &physical, options.max_objects)
             .await?;
         let tree = snapshot.volume.reachable(&inventory).await?;
-        let mut ids = BTreeMap::from([(snapshot.info.root, self.allocate_inode(&parent)?)]);
+        let mut ids = BTreeMap::from([(snapshot.info.root, new_root)]);
         let mut queue = std::collections::VecDeque::from([snapshot.info.root]);
         while let Some(old_parent) = queue.pop_front() {
             let loaded = snapshot.volume.load(old_parent).await?;
@@ -438,16 +463,19 @@ impl Volume {
         })
     }
 
-    async fn attach_restored(
+    async fn publish_restored(
         &self,
         plan: &RestorePlan,
-        parent: [u8; 16],
-        name: &str,
+        destination: RestoreDestination<'_>,
     ) -> Result<Loaded> {
         if !self.list_snapshots().await?.contains(&plan.snapshot.info) {
             return Err(Error::Conflict);
         }
         let root = plan.ids[&plan.snapshot.info.root];
+        let (parent, name) = match destination {
+            RestoreDestination::Subtree { parent, name } => (parent, name),
+            RestoreDestination::LiveRoot => return self.replace_live_root(plan).await,
+        };
         let loaded = self.load(root).await?;
         self.edit_entry(
             parent,
@@ -463,25 +491,59 @@ impl Volume {
         Ok(loaded)
     }
 
+    async fn replace_live_root(&self, plan: &RestorePlan) -> Result<Loaded> {
+        let saved = plan.snapshot.load(plan.snapshot.info.root).await?;
+        let live = self.load_writable(self.root).await?;
+        let mut directory = plan.snapshot.volume.directory(&saved).await?;
+        for entry in &mut directory.entries {
+            entry.id = *plan.ids.get(&entry.id).ok_or(Error::Conflict)?;
+        }
+        let mut body = saved.body;
+        body.id = self.root;
+        body.generation = live.body.generation.checked_add(1).ok_or(Error::TooLarge)?;
+        body.content = self.build_directory(&live, &directory).await?;
+        body.extensions.retain(|e| e.kind != inode::ROLLBACK_EPOCH);
+        body.extensions.push(Extension {
+            kind: inode::ROLLBACK_EPOCH,
+            required: true,
+            value: crypto::random_uuid()?.to_vec(),
+        });
+        body.extensions.sort_by_key(|e| e.kind);
+        let target = Loaded {
+            object_extensions: saved.object_extensions,
+            ..live
+        };
+        let etag = self.publish(&target, &body, Some(&target.etag)).await?;
+        Ok(Loaded {
+            body,
+            etag,
+            ..target
+        })
+    }
+
     async fn restore_snapshot_batches(
         &self,
         namespace: &NamespaceStore,
         id: [u8; 16],
-        parent: [u8; 16],
-        name: &str,
+        destination: RestoreDestination<'_>,
         options: SnapshotOptions,
     ) -> Result<Loaded> {
         let mut transaction = namespace.begin().await?;
         let plan = self
             .view(transaction.clone())
-            .plan_restore(id, parent, name, options)
+            .plan_restore(id, destination, options)
             .await?;
         let source = &plan.snapshot.volume;
+        let rollback = matches!(destination, RestoreDestination::LiveRoot);
         let mut remaining = plan.tree.inodes.iter().peekable();
         loop {
             let target = self.view(transaction.clone());
             let mut progress = false;
             while let Some(&(&inode, &kind)) = remaining.peek() {
+                if rollback && inode == plan.snapshot.info.root {
+                    remaining.next();
+                    continue;
+                }
                 let point = transaction.savepoint();
                 let copied = source
                     .copy_snapshot_inode(&target, &plan.tree, &plan.ids, inode, kind)
@@ -502,14 +564,16 @@ impl Volume {
             if remaining.peek().is_none() {
                 source.check_tree_etags(&plan.tree).await?;
                 let point = transaction.savepoint();
-                match target.attach_restored(&plan, parent, name).await {
+                match target.publish_restored(&plan, destination).await {
                     Ok(loaded) => attached = Some(loaded),
                     Err(e) if progress && restore_batch_limit(&e) => transaction.restore(point),
                     Err(e) => return Err(e),
                 }
             }
-            // The only path to the detached subtree is the final directory
-            // edit. All earlier commits create inode/index/share records only.
+            if rollback && attached.is_some() {
+                transaction.fence_readers()?;
+            }
+            // Only the final edit connects the restored tree to the live root.
             let next_generation = transaction
                 .generation()
                 .checked_add(1)
@@ -557,9 +621,30 @@ impl Volume {
         name: &str,
         options: SnapshotOptions,
     ) -> Result<Loaded> {
+        let destination = RestoreDestination::Subtree { parent, name };
+        self.restore_snapshot_at(id, destination, options).await
+    }
+
+    /// Restore a saved tree as the live volume. Exclusive offline maintenance
+    /// is required. Subsequent callers must reopen the volume.
+    pub async fn rollback_snapshot(&self, id: [u8; 16], options: SnapshotOptions) -> Result<()> {
+        if self.store.is_transaction_view() || self.persistent_writeback_enabled() {
+            return Err(Error::Invalid);
+        }
+        self.restore_snapshot_at(id, RestoreDestination::LiveRoot, options)
+            .await
+            .map(|_| ())
+    }
+
+    async fn restore_snapshot_at(
+        &self,
+        id: [u8; 16],
+        destination: RestoreDestination<'_>,
+        options: SnapshotOptions,
+    ) -> Result<Loaded> {
         options.check()?;
         if self.store.is_transaction_view() {
-            let plan = self.plan_restore(id, parent, name, options).await?;
+            let plan = self.plan_restore(id, destination, options).await?;
             let source = &plan.snapshot.volume;
             for (&inode, &kind) in &plan.tree.inodes {
                 source
@@ -567,7 +652,7 @@ impl Volume {
                     .await?;
             }
             source.check_tree_etags(&plan.tree).await?;
-            return self.attach_restored(&plan, parent, name).await;
+            return self.publish_restored(&plan, destination).await;
         }
         let namespace = self
             .store
@@ -575,7 +660,7 @@ impl Volume {
             .ok_or(Error::Invalid)?
             .with_empty_caches();
         let result = self
-            .restore_snapshot_batches(&namespace, id, parent, name, options)
+            .restore_snapshot_batches(&namespace, id, destination, options)
             .await;
         if let Err(e) = namespace.release_idle_reader_fence().await {
             log::debug!("administrative reader cleanup deferred: {e}");

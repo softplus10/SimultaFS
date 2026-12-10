@@ -223,6 +223,7 @@ impl Server {
         let volume = Arc::new(Volume {
             fs_id: [1; 16],
             root: [2; 16],
+            rollback_epoch: None,
             store: Arc::new(namespace),
             prefix: "unit/".into(),
             data_prefix: "unit/".into(),

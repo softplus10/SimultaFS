@@ -137,6 +137,7 @@ struct Staging {
     writes: BTreeMap<String, Option<Arc<Value>>>,
     bytes: usize,
     full_scan: bool,
+    fence_readers: bool,
     delete_budget: usize,
     data_deletes: BTreeMap<String, Option<String>>,
     closed: bool,
@@ -164,6 +165,14 @@ pub struct Transaction {
 impl Transaction {
     pub(crate) fn generation(&self) -> u64 {
         self.snapshot.root.generation
+    }
+    pub(crate) fn fence_readers(&self) -> Result<()> {
+        let mut stage = self.stage.lock().unwrap();
+        if stage.closed || self.workspace || !stage.full_scan || stage.writes.is_empty() {
+            return Err("reader fencing requires a guarded namespace update".into());
+        }
+        stage.fence_readers = true;
+        Ok(())
     }
     pub(crate) fn savepoint(&self) -> Savepoint {
         Savepoint(self.stage.lock().unwrap().clone())
@@ -780,7 +789,7 @@ impl NamespaceStore {
         if !Arc::ptr_eq(&self.inner, &transaction.owner.inner) {
             return Err("transaction belongs to another namespace".into());
         }
-        let (reads, writes, full_scan, data_deletes) = {
+        let (reads, writes, full_scan, data_deletes, fence_readers) = {
             let mut s = transaction.stage.lock().unwrap();
             if s.closed {
                 return Err("namespace transaction already closed".into());
@@ -812,6 +821,7 @@ impl NamespaceStore {
                     .collect::<BTreeMap<_, _>>(),
                 s.full_scan,
                 s.data_deletes.clone(),
+                s.fence_readers,
             )
         };
         if writes.is_empty() && data_deletes.is_empty() {
@@ -992,18 +1002,23 @@ impl NamespaceStore {
                     .take(wire::RECENT_COMMITS - 1),
             );
             let history = self.append_history(&snapshot.root, transaction).await?;
+            let generation = snapshot
+                .root
+                .generation
+                .checked_add(1)
+                .ok_or("namespace generation overflow")?;
+            let mut gc = snapshot.root.gc.clone();
+            gc.history = Some(history);
+            if fence_readers {
+                gc.floor = generation;
+                gc.clients.clear();
+                gc.worker = None;
+            }
             let root = Root {
-                generation: snapshot
-                    .root
-                    .generation
-                    .checked_add(1)
-                    .ok_or("namespace generation overflow")?,
+                generation,
                 tree,
                 recent,
-                gc: crate::format::gc::State {
-                    history: Some(history),
-                    ..snapshot.root.gc.clone()
-                },
+                gc,
             };
             let bytes = wire::seal(
                 &self.inner.key,

@@ -2,7 +2,7 @@
 
 use super::{
     codec,
-    common::{MAX_METADATA_SIZE, object_aad, validate_extensions},
+    common::{MAX_METADATA_SIZE, object_aad, validate_extensions, validate_extensions_allowing},
     header::{Extension, FormatError, MAX_EXTENSIONS, SealedRegion},
 };
 use codec::bounded;
@@ -17,6 +17,7 @@ pub const VERSION: u16 = 14;
 pub const FILE: u8 = 1;
 pub const DIRECTORY: u8 = 2;
 pub const SYMLINK: u8 = 3;
+pub(crate) const ROLLBACK_EPOCH: u16 = 0xb003;
 pub const MAX_MUTATIONS: usize = 4096;
 pub const MAX_INLINE_SIZE: usize = 64 * 1024;
 /// Only tiny file payloads share inode headers; directory/index page bounds stay 64 KiB.
@@ -360,7 +361,23 @@ impl InodeBody {
         }
         self.content.size()?;
         self.metadata.validate()?;
-        validate_extensions(&self.extensions)
+        validate_extensions_allowing(&self.extensions, &[ROLLBACK_EPOCH])?;
+        self.rollback_epoch().map(|_| ())
+    }
+    pub(crate) fn rollback_epoch(&self) -> Result<Option<[u8; 16]>> {
+        let Some(extension) = self
+            .extensions
+            .iter()
+            .find(|e| e.kind == ROLLBACK_EPOCH && e.required)
+        else {
+            return Ok(None);
+        };
+        let epoch = <[u8; 16]>::try_from(extension.value.as_slice())
+            .map_err(|_| FormatError::Invalid("rollback epoch"))?;
+        if self.kind != DIRECTORY || self.deleted || epoch == [0; 16] {
+            return Err(FormatError::Invalid("rollback epoch"));
+        }
+        Ok(Some(epoch))
     }
     pub fn size(&self) -> Result<u64> {
         self.content.size()

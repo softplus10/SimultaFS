@@ -7,6 +7,18 @@ fn offline() -> SnapshotOptions {
         ..Default::default()
     }
 }
+async fn reopen(server: &Server) -> Arc<Volume> {
+    Volume::open(
+        Connection::test_client(&server.endpoint),
+        "unit/".into(),
+        b"snapshots",
+        None,
+        WriterPolicy::default(),
+    )
+    .await
+    .unwrap()
+}
+
 async fn volume(server: &Server, suite: u16) -> Arc<Volume> {
     let mut v = Volume::format(
         Connection::test_client(&server.endpoint),
@@ -230,6 +242,176 @@ async fn indexed_file_and_directory_pages_remain_private_and_readable_after_sour
     let expected: Vec<_> = (0..5000).flat_map(|i| vec![(i % 251) as u8; 128]).collect();
     assert_eq!(read(&view, &server, id, expected.len()).await, expected);
     assert_eq!(view.list(view.root()).await.unwrap().len(), 1100);
+}
+
+#[tokio::test]
+async fn rollback_restores_saved_tree_preserves_catalog_and_fences_existing_clients() {
+    let server = Server::new();
+    let v = volume(&server, 1).await;
+    let inode = v.create(v.root, "file", FILE).await.unwrap();
+    let old_id = inode.body.id;
+    let mut file = v.file(inode, &server.cache).unwrap();
+    file.write(0, &[17; 8192]).await.unwrap();
+    file.commit().await.unwrap();
+    v.link(old_id, v.root, "alias").await.unwrap();
+    let saved = v
+        .create_snapshot("before", SnapshotOptions::default())
+        .await
+        .unwrap();
+    file.write(0, &[29; 8192]).await.unwrap();
+    file.commit().await.unwrap();
+    v.create(v.root, "new", FILE).await.unwrap();
+    let later = v
+        .create_snapshot("later", SnapshotOptions::default())
+        .await
+        .unwrap();
+
+    let stale_reader = reopen(&server).await;
+    let stale_writer = reopen(&server).await;
+    let namespace = v.store.namespace_store().unwrap();
+    let before = namespace.gc_root().await.unwrap().0;
+    let puts = server.state.pack_puts.load(Ordering::SeqCst);
+    let gets = server.state.pack_get_bytes.load(Ordering::SeqCst);
+    assert!(matches!(
+        v.rollback_snapshot(saved.id, SnapshotOptions::default())
+            .await,
+        Err(Error::Invalid)
+    ));
+    v.rollback_snapshot(saved.id, offline()).await.unwrap();
+    let after = namespace.gc_root().await.unwrap().0;
+    assert_eq!(after.generation, before.generation + 1);
+    assert_eq!(after.recent[1..], before.recent);
+    assert_eq!(after.gc.floor, after.generation);
+    assert!(after.gc.clients.is_empty());
+    assert_eq!(server.state.pack_puts.load(Ordering::SeqCst), puts);
+    assert_eq!(server.state.pack_get_bytes.load(Ordering::SeqCst), gets);
+    let stale = |result: Error| {
+        matches!(result, Error::Other(e)
+        if e.downcast_ref::<std::io::Error>().and_then(std::io::Error::raw_os_error) == Some(libc::ESTALE))
+    };
+    assert!(stale(
+        stale_reader
+            .lookup(stale_reader.root, "file")
+            .await
+            .unwrap_err()
+    ));
+    assert!(stale(
+        stale_writer
+            .create(stale_writer.root, "stale", FILE)
+            .await
+            .err()
+            .unwrap()
+    ));
+    drop(file);
+
+    let reopened = reopen(&server).await;
+    assert_eq!(reopened.root, v.root);
+    assert!(reopened.rollback_epoch.is_some());
+    assert_eq!(
+        reopened.list_snapshots().await.unwrap(),
+        [saved, later.clone()]
+    );
+    assert!(
+        reopened
+            .lookup(reopened.root, "new")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let restored = reopened
+        .lookup(reopened.root, "file")
+        .await
+        .unwrap()
+        .unwrap()
+        .id;
+    let alias = reopened
+        .lookup(reopened.root, "alias")
+        .await
+        .unwrap()
+        .unwrap()
+        .id;
+    assert_eq!(restored, alias);
+    assert_ne!(restored, old_id);
+    let mut restored = reopened
+        .file(reopened.load(restored).await.unwrap(), &server.cache)
+        .unwrap();
+    assert_eq!(restored.read(0, 8192).await.unwrap(), vec![17; 8192]);
+    let later = reopened.open_snapshot(later.id).await.unwrap();
+    assert_eq!(read(&later, &server, old_id, 8192).await, vec![29; 8192]);
+}
+
+#[tokio::test]
+async fn rollback_fences_pending_namespace_writeback_after_reopen() {
+    use crate::volume::persistent_writeback::Options;
+
+    let server = Server::new();
+    let admin = volume(&server, 1).await;
+    let saved = admin
+        .create_snapshot("before", SnapshotOptions::default())
+        .await
+        .unwrap();
+    let device = reopen(&server).await;
+    let opts = Options {
+        directory: server.cache.join("old-epoch"),
+        destination: server.endpoint.clone(),
+        max_bytes: 16 * 1024 * 1024,
+    };
+    device.enable_persistent_writeback(opts.clone()).unwrap();
+    let local = device.with_local_namespace().await.unwrap();
+    let queue = local.enable_commit_queue().unwrap();
+    local.create(local.root, "unpublished", FILE).await.unwrap();
+    assert_eq!(
+        local
+            .journal()
+            .unwrap()
+            .namespace_records()
+            .unwrap()
+            .0
+            .len(),
+        1
+    );
+    assert!(
+        admin
+            .lookup(admin.root, "unpublished")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    drop(queue);
+    drop(local);
+    drop(device);
+    let path = opts.directory.join("pending.sqlite");
+    let encrypted = std::fs::read(&path).unwrap();
+
+    admin.rollback_snapshot(saved.id, offline()).await.unwrap();
+    let reopened = reopen(&server).await;
+    let error = reopened
+        .enable_persistent_writeback(opts.clone())
+        .unwrap_err();
+    assert!(error.to_string().contains("rollback epoch"));
+    assert_eq!(std::fs::read(&path).unwrap(), encrypted);
+    assert!(
+        reopened
+            .lookup(reopened.root, "unpublished")
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    reopened
+        .enable_persistent_writeback(Options {
+            directory: server.cache.join("new-epoch"),
+            ..opts
+        })
+        .unwrap();
+    let local = reopened.with_local_namespace().await.unwrap();
+    assert!(
+        local
+            .lookup(local.root, "unpublished")
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[tokio::test]

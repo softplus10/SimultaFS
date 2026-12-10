@@ -135,7 +135,11 @@ impl Volume {
         }
         let journal = self.journal().ok_or(Error::Invalid)?;
         let namespace = self.store.namespace_store().ok_or(Error::Invalid)?;
-        let transaction = namespace.begin().await?.fork_workspace()?;
+        let transaction = namespace.begin().await?;
+        self.view(transaction.clone())
+            .check_rollback_epoch()
+            .await?;
+        let transaction = transaction.fork_workspace()?;
         let (records, sequence) = journal.blocking(|j| j.namespace_records()).await?;
         let local = Arc::new(LocalNamespace {
             admission: tokio::sync::Mutex::new(()),

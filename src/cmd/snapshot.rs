@@ -53,6 +53,12 @@ enum Command {
         #[command(flatten)]
         offline: Offline,
     },
+    /// Replace the live volume with a saved snapshot in exclusive offline maintenance.
+    Rollback {
+        snapshot: String,
+        #[command(flatten)]
+        offline: Offline,
+    },
     /// List one directory in a read-only snapshot; symlinks are not followed.
     Ls {
         snapshot: String,
@@ -158,6 +164,11 @@ pub(super) fn run(args: Args) -> Result<(), ConnectionError> {
                     .restore_snapshot(id, parent, name, offline.options()?)
                     .await?;
                 println!("Restored snapshot {snapshot} into {destination}");
+            }
+            Command::Rollback { snapshot, offline } => {
+                let id = select(&volume, &snapshot).await?;
+                volume.rollback_snapshot(id, offline.options()?).await?;
+                println!("Rolled back the live volume to snapshot {snapshot}");
             }
             Command::Ls { snapshot, path } => {
                 let view = volume

@@ -31,6 +31,9 @@ async fn configured(server: &Server) -> (Arc<Volume>, FileSession) {
         .await;
     let id = f.base.body.id;
     drop(f);
+    v.create_inode(v.root, inode::DIRECTORY, Default::default())
+        .await
+        .unwrap();
     v.enable_persistent_writeback(options(server)).unwrap();
     let f = v.file(v.load(id).await.unwrap(), &server.cache).unwrap();
     (v, f)
@@ -331,6 +334,9 @@ async fn quota_does_not_evict_accepted_pending_data() {
     drop(file);
     let mut opts = options(&server);
     opts.max_bytes = 512 * 1024;
+    v.create_inode(v.root, inode::DIRECTORY, Default::default())
+        .await
+        .unwrap();
     v.enable_persistent_writeback(opts.clone()).unwrap();
     let mut accepted = 0;
     for i in 0..20 {
@@ -473,9 +479,6 @@ async fn pending_startup_recovery_blocks_new_checkpoints() {
 async fn unpublished_share_construction_does_not_create_recovery_records() {
     let server = Server::new();
     let (v, mut file) = configured(&server).await;
-    v.create_inode(v.root, crate::format::inode::DIRECTORY, Default::default())
-        .await
-        .unwrap();
     let id = file.base.body.id;
     file.write(0, &vec![17; 4096]).await.unwrap();
     file.commit().await.unwrap();

@@ -325,15 +325,25 @@ impl Journal {
             postcard::to_allocvec(&(volume.fs_id, &volume.prefix, &options.destination))
                 .map_err(|e| Error::Other(e.into()))?,
         );
+        if let Some(epoch) = volume.rollback_epoch {
+            aad.extend_from_slice(b"SimultaFS/rollback-epoch\0");
+            aad.extend_from_slice(&epoch);
+        }
         let cipher = Cipher {
             key: kdf::derive(&volume.master, &volume.fs_id, kdf::Purpose::LocalWriteback)?,
             aad,
         };
         let meta = directory.join("cache.meta");
         if meta.exists() {
-            if cipher.open("cache.meta", &read_private(&meta)?)?.as_slice()
-                != b"SimultaFS encrypted writeback v1"
-            {
+            let bytes = read_private(&meta)?;
+            let plaintext = cipher.open("cache.meta", &bytes).map_err(|error| {
+                if volume.rollback_epoch.is_some() {
+                    Error::Other("writeback cache could not be authenticated for this volume's rollback epoch; preserve the old cache and use a fresh directory".into())
+                } else {
+                    error
+                }
+            })?;
+            if plaintext.as_slice() != b"SimultaFS encrypted writeback v1" {
                 return Err(Error::Invalid);
             }
         } else {
@@ -1075,6 +1085,7 @@ impl Volume {
         let mut recovered = 0;
         for group in receipts.chunks(64) {
             let view = self.fresh_read_view().await?;
+            view.check_rollback_epoch().await?;
             let mut sessions = vec![];
             for receipt in group {
                 if journal.conflict(receipt.inode)?.is_some() {
