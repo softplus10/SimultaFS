@@ -1,8 +1,11 @@
 //! Client working-state generations and bounded immutable-chunk upload pipeline.
+mod copy;
 mod edits;
 mod persistent;
 mod spool;
 mod upload;
+
+pub use copy::CopySegment;
 
 use self::{edits::PendingEdits, spool::SpoolStore, upload::UploadPipeline};
 use super::{

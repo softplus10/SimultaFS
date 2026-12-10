@@ -1,5 +1,5 @@
 //! Open file/directory handle table and per-inode working-session registry.
-use fuser::{FileHandle, INodeNo};
+use fuser::{FileHandle, INodeNo, OpenFlags};
 use simultafs::volume::{Error, FileSession, resources::Memory};
 use std::{
     collections::{BTreeMap, HashMap},
@@ -13,6 +13,7 @@ pub(super) struct OpenFile {
     pub(super) id: [u8; 16],
     generation: Option<u64>,
     pub(super) ino: u64,
+    flags: OpenFlags,
     _memory: Memory,
 }
 
@@ -86,6 +87,7 @@ impl HandleTable {
         ino: INodeNo,
         session: Session,
         generation: Option<u64>,
+        flags: OpenFlags,
         memory: Memory,
     ) -> FileHandle {
         let fh = self.next_handle;
@@ -102,6 +104,7 @@ impl HandleTable {
                 id,
                 generation,
                 ino: ino.0,
+                flags,
                 _memory: memory,
             },
         );
@@ -113,6 +116,14 @@ impl HandleTable {
             .get(&fh.0)
             .map(|handle| handle.session.clone())
             .ok_or(Error::Missing)
+    }
+
+    pub fn copy_handle(&self, ino: INodeNo, fh: FileHandle) -> Result<(Session, OpenFlags), Error> {
+        self.handles
+            .get(&fh.0)
+            .filter(|handle| handle.ino == ino.0)
+            .map(|handle| (handle.session.clone(), handle.flags))
+            .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EBADF).into())
     }
 
     pub fn writeback_handle(&self, fh: FileHandle) -> Result<([u8; 16], Session), Error> {

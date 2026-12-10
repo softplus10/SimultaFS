@@ -1,6 +1,50 @@
 use super::*;
 
 #[tokio::test]
+async fn copy_segments_follow_indexed_data_pending_writes_and_truncate() {
+    use crate::volume::CopySegment;
+
+    let server = Server::new();
+    let (volume, mut file) = server.file_with_single_record_packs(64 * 1024).await;
+    for i in 0..32 {
+        file.write(i * 8192, &[i as u8; 4096]).await.unwrap();
+    }
+    file.commit().await.unwrap();
+    let mut file = volume
+        .file(volume.load(file.base.body.id).await.unwrap(), &server.cache)
+        .unwrap();
+    assert!(matches!(file.base.body.content, InodeContent::Indexed(_)));
+    assert!(matches!(
+        file.read_copy_segment(3000, 6000).await.unwrap(),
+        CopySegment::Data(bytes) if bytes == vec![0; 1096]
+    ));
+    assert!(matches!(
+        file.read_copy_segment(4096, 6000).await.unwrap(),
+        CopySegment::Hole(4096)
+    ));
+
+    file.write(5120, &[9; 1024]).await.unwrap();
+    assert!(matches!(
+        file.read_copy_segment(4096, 6000).await.unwrap(),
+        CopySegment::Hole(1024)
+    ));
+    assert!(matches!(
+        file.read_copy_segment(5120, 6000).await.unwrap(),
+        CopySegment::Data(bytes) if bytes == vec![9; 1024]
+    ));
+    file.resize(6144).unwrap();
+    file.resize(16384).unwrap();
+    assert!(matches!(
+        file.read_copy_segment(6144, 16384).await.unwrap(),
+        CopySegment::Hole(10240)
+    ));
+    assert!(matches!(
+        file.read_copy_segment(16384, 4096).await.unwrap(),
+        CopySegment::Data(bytes) if bytes.is_empty()
+    ));
+}
+
+#[tokio::test]
 async fn repeated_small_fsync_uploads_only_patches_and_cold_reads_fetch_objects_once() {
     let server = Server::new();
     let (volume, mut file) = server.file_with_single_record_packs(8 * 1024 * 1024).await;

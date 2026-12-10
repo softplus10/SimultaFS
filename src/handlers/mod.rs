@@ -1,4 +1,5 @@
 //! FUSE trait wiring; operation bodies and adapter state live in sibling modules.
+mod copy;
 pub mod development;
 mod directory;
 mod file;
@@ -118,6 +119,24 @@ impl Filesystem for S3Filesystem {
     ) {
         let _trace = simultafs::request_trace::operation("read");
         self.handle_read(_req, _ino, fh, offset, size, _flags, _lock_owner, reply)
+    }
+    fn copy_file_range(
+        &self,
+        req: &Request,
+        ino_in: INodeNo,
+        fh_in: FileHandle,
+        offset_in: u64,
+        ino_out: INodeNo,
+        fh_out: FileHandle,
+        offset_out: u64,
+        len: u64,
+        flags: CopyFileRangeFlags,
+        reply: ReplyWrite,
+    ) {
+        let _trace = simultafs::request_trace::operation("copy_file_range");
+        self.handle_copy_file_range(
+            req, ino_in, fh_in, offset_in, ino_out, fh_out, offset_out, len, flags, reply,
+        );
     }
     fn write(
         &self,

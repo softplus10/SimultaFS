@@ -267,6 +267,14 @@ impl S3Filesystem {
         self.handles.lock().unwrap().file_session(fh)
     }
 
+    pub(super) fn copy_handle(
+        &self,
+        ino: INodeNo,
+        fh: FileHandle,
+    ) -> Result<(Session, OpenFlags), Error> {
+        self.handles.lock().unwrap().copy_handle(ino, fh)
+    }
+
     pub(super) fn cache_handle(&self, fh: FileHandle) -> Result<(Session, u64), Error> {
         self.handles.lock().unwrap().cache_handle(fh)
     }
@@ -322,7 +330,7 @@ impl S3Filesystem {
             .handles
             .lock()
             .unwrap()
-            .insert_file_handle(id, ino, session, generation, memory))
+            .insert_file_handle(id, ino, session, generation, flags, memory))
     }
 
     pub(super) fn attr(
