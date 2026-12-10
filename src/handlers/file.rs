@@ -6,7 +6,7 @@ use fuser::*;
 use simultafs::{
     format::metadata::Timestamp,
     format::{directory::Entry, inode},
-    volume::{Error, MetadataUpdate},
+    volume::{Error, MetadataUpdate, SparseSeek},
 };
 use std::ffi::OsStr;
 use std::time::SystemTime;
@@ -128,6 +128,25 @@ impl S3Filesystem {
         match result {
             Ok((bytes, _memory)) => reply.data(&bytes),
             Err(e) => reply.error(errno(e)),
+        }
+    }
+    pub(super) fn handle_lseek(&self, fh: FileHandle, offset: i64, whence: i32, reply: ReplyLseek) {
+        let seek = match whence {
+            libc::SEEK_DATA => SparseSeek::Data,
+            libc::SEEK_HOLE => SparseSeek::Hole,
+            _ => return reply.error(Errno::EINVAL),
+        };
+        let Ok(offset) = u64::try_from(offset) else {
+            return reply.error(Errno::ENXIO);
+        };
+        let result = self.handle(fh).and_then(|session| {
+            self.runtime
+                .block_on(session.lock().unwrap().seek_sparse(offset, seek))
+        });
+        match result {
+            Ok(Some(offset)) => reply.offset(offset as i64),
+            Ok(None) => reply.error(Errno::ENXIO),
+            Err(error) => reply.error(errno(error)),
         }
     }
     pub(super) fn handle_write(

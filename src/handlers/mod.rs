@@ -119,6 +119,18 @@ impl Filesystem for S3Filesystem {
         let _trace = simultafs::request_trace::operation("read");
         self.handle_read(_req, _ino, fh, offset, size, _flags, _lock_owner, reply)
     }
+    fn lseek(
+        &self,
+        _req: &Request,
+        _ino: INodeNo,
+        fh: FileHandle,
+        offset: i64,
+        whence: i32,
+        reply: ReplyLseek,
+    ) {
+        let _trace = simultafs::request_trace::operation("lseek");
+        self.handle_lseek(fh, offset, whence, reply)
+    }
     fn write(
         &self,
         _req: &Request,
