@@ -6,6 +6,7 @@ mod handles;
 mod inodes;
 mod permissions;
 mod state;
+mod xattrs;
 use fuser::*;
 pub use state::S3Filesystem;
 use std::{ffi::OsStr, time::SystemTime};
@@ -55,6 +56,34 @@ impl Filesystem for S3Filesystem {
     fn getattr(&self, _req: &Request, ino: INodeNo, _fh: Option<FileHandle>, reply: ReplyAttr) {
         let _trace = simultafs::request_trace::operation("getattr");
         self.handle_getattr(_req, ino, _fh, reply)
+    }
+    fn getxattr(&self, _req: &Request, ino: INodeNo, name: &OsStr, size: u32, reply: ReplyXattr) {
+        let _trace = simultafs::request_trace::operation("getxattr");
+        self.handle_getxattr(ino, name, size, reply);
+    }
+    fn listxattr(&self, _req: &Request, ino: INodeNo, size: u32, reply: ReplyXattr) {
+        let _trace = simultafs::request_trace::operation("listxattr");
+        self.handle_listxattr(ino, size, reply);
+    }
+    fn setxattr(
+        &self,
+        _req: &Request,
+        ino: INodeNo,
+        name: &OsStr,
+        value: &[u8],
+        flags: i32,
+        position: u32,
+        reply: ReplyEmpty,
+    ) {
+        let _trace = simultafs::request_trace::operation("setxattr");
+        if position != 0 {
+            return reply.error(Errno::EINVAL);
+        }
+        self.handle_setxattr(ino, name, value, flags, reply);
+    }
+    fn removexattr(&self, _req: &Request, ino: INodeNo, name: &OsStr, reply: ReplyEmpty) {
+        let _trace = simultafs::request_trace::operation("removexattr");
+        self.handle_removexattr(ino, name, reply);
     }
     fn create(
         &self,

@@ -136,7 +136,9 @@ trusted-client model, not remote per-user authentication: a holder of the volume
 keys and S3 write credentials can construct its own metadata. There is no account
 mapping, identity service, per-user key isolation or server-side numeric DAC.
 
-ACLs, xattrs, application file locks, fallocate, fixed-capacity statfs reporting,
+Linux `user.*` attributes on regular files and directories follow the inode.
+The encrypted representation has a 4 KiB aggregate limit per inode.
+ACLs, other xattr namespaces, application file locks, fallocate, fixed-capacity statfs reporting,
 rollback protection and online orphan/inode reclamation are unsupported. An
 [offline collector](garbage-collection.md) inspects and sweeps unreachable objects. Superseded
 committed data packs are reclaimed by exclusive volume-wide offline GC. Namespace operations are

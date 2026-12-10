@@ -52,6 +52,14 @@ pub(super) enum Kind {
         after: BTreeMap<Id, crate::format::gc::PackStamp>,
         release: Option<crate::format::namespace::Reference>,
     },
+    // Append to preserve the on-disk discriminants of existing journal records.
+    UserXattr {
+        id: Id,
+        name: Vec<u8>,
+        edit: super::xattrs::XattrEdit,
+        changed: crate::format::metadata::Timestamp,
+        previous: Option<Vec<u8>>,
+    },
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct NameGuard {
@@ -309,6 +317,22 @@ impl LocalNamespace {
                     actor: *actor,
                 }
             }
+            Mutation::UserXattr {
+                id,
+                name,
+                edit,
+                changed,
+            } => {
+                affected.push(*id);
+                Kind::UserXattr {
+                    id: *id,
+                    name: name.clone(),
+                    edit: edit.clone(),
+                    changed: *changed,
+                    previous: crate::format::xattrs::decode(&view.load(*id).await?.body)?
+                        .remove(name.as_slice()),
+                }
+            }
             Mutation::Publish(p) => {
                 affected.push(p.loaded.body.id);
                 Kind::Publish {
@@ -563,6 +587,25 @@ impl LocalNamespace {
                         update: update.clone(),
                         actor: *actor,
                     },
+                    UserXattr {
+                        id,
+                        name,
+                        edit,
+                        changed,
+                        previous,
+                    } => {
+                        let attributes =
+                            crate::format::xattrs::decode(&volume.load(*id).await?.body)?;
+                        if attributes.get(name) != previous.as_ref() {
+                            return Err(Error::Conflict);
+                        }
+                        Mutation::UserXattr {
+                            id: *id,
+                            name: name.clone(),
+                            edit: edit.clone(),
+                            changed: *changed,
+                        }
+                    }
                     _ => unreachable!(),
                 };
                 let result = super::commit_queue::apply_local(volume, tx, mutation).await?;
