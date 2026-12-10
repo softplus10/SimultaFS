@@ -2,6 +2,7 @@
 mod bulk_create;
 mod cache;
 mod commit_queue;
+mod compact;
 mod conflicts;
 mod cow;
 mod directory_and_password;

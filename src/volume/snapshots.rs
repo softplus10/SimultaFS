@@ -114,7 +114,7 @@ impl Volume {
         format!("{}snapshots/catalog", self.prefix)
     }
 
-    async fn validate_snapshot_header(&self) -> Result<()> {
+    pub(super) async fn validate_snapshot_header(&self) -> Result<()> {
         let stored = self
             .store
             .get(&format!("{}header", self.prefix), MAX_SIZE)

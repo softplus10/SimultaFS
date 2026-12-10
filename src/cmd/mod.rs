@@ -3,6 +3,7 @@ mod add_key;
 mod args;
 mod change_key;
 mod clone;
+mod compact;
 mod format;
 mod fsck;
 mod gc;
@@ -44,6 +45,8 @@ enum Command {
     Snapshot(snapshot::Args),
     /// COW-clone a committed regular file into a new path in the same volume.
     Clone(clone::Args),
+    /// Repack live slices of partially occupied data packs with all clients stopped.
+    Compact(compact::Args),
     /// Mount the read-only development filesystem in the foreground.
     #[command(name = "mount_test")]
     MountTest(mount_test::Args),
@@ -82,6 +85,7 @@ pub(crate) fn run() -> Result<(), ConnectionError> {
         Command::ShareServer(args) => share::serve(args),
         Command::Snapshot(args) => snapshot::run(args),
         Command::Clone(args) => clone::run(args),
+        Command::Compact(args) => compact::run(args),
         Command::MountTest(args) => mount_test::run(args),
         Command::Format(args) => format::run(args),
         Command::ChangeKey(args) => change_key::run(args),

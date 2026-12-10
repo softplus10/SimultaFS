@@ -112,9 +112,9 @@ listed object sizes, and deletes a pack only when it has no live inode reference
 The `packs/<32 lowercase hex digits>` namespace is reserved for filesystem-owned
 objects, alongside the existing 64-hex metadata object names.
 
-Dead records inside a live pack remain stored. Pack compaction and an online
-cross-inode reference/reclamation protocol are future work. A failed commit can
-also leave unreachable whole packs for offline collection.
+GC retains dead records inside live packs. [Offline pack
+compaction](pack-compaction.md) rewrites eligible partially occupied packs.
+A failed commit can also leave unreachable whole packs for offline collection.
 
 Old open snapshots may keep reading retained data packs after another writer's
 commit. A new clean open validates the inode ETag and refreshes shared local

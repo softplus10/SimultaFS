@@ -140,7 +140,9 @@ pub use gc::{GcOptions, GcReport};
 mod background_gc;
 pub mod commit_queue;
 pub use background_gc::{BackgroundGc, BackgroundGcOptions};
+mod compact;
 mod cow;
+pub use compact::{CompactOptions, CompactReport};
 
 mod metadata;
 mod namespace;
