@@ -52,9 +52,21 @@ impl Filesystem for S3Filesystem {
         let _trace = simultafs::request_trace::operation("lookup");
         self.handle_lookup(_req, parent, name, reply)
     }
-    fn getattr(&self, _req: &Request, ino: INodeNo, _fh: Option<FileHandle>, reply: ReplyAttr) {
+    fn getattr(&self, _req: &Request, ino: INodeNo, fh: Option<FileHandle>, reply: ReplyAttr) {
         let _trace = simultafs::request_trace::operation("getattr");
-        self.handle_getattr(_req, ino, _fh, reply)
+        self.handle_getattr(ino, fh, reply)
+    }
+    fn statx(
+        &self,
+        _req: &Request,
+        ino: INodeNo,
+        fh: Option<FileHandle>,
+        _flags: u32,
+        _mask: StatxMask,
+        reply: ReplyStatx,
+    ) {
+        let _trace = simultafs::request_trace::operation("statx");
+        self.handle_statx(ino, fh, reply);
     }
     fn create(
         &self,

@@ -92,13 +92,25 @@ async fn online_gc_shared_pack_snapshots_and_open_unlinked_files() {
     v.delete_snapshot(snapshot.id, SnapshotOptions::default())
         .await
         .unwrap();
-    let report = v.collect_garbage_online(opts).await.unwrap();
-    assert!(report.deleted_objects > 0);
+    v.collect_garbage_online(opts).await.unwrap();
+    assert_eq!(v.load(clone).await.unwrap().body.nlink, 0);
+    assert!(c.get(&shared[0].key, 10000).await.unwrap().is_some());
+    let report = v
+        .collect_garbage(simultafs::volume::GcOptions {
+            delete: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        v.load(clone).await,
+        Err(simultafs::volume::Error::Missing)
+    ));
     assert!(c.get(&shared[0].key, 10000).await.unwrap().is_none());
     let mut f = v.file(v.load(id).await.unwrap(), &cache).unwrap();
     assert_eq!(f.read(0, 8192).await.unwrap(), vec![2; 8192]);
     drop(f);
-    eprintln!("online GC MinIO shared/snapshot report: {report:?}");
+    eprintln!("offline GC MinIO shared/snapshot report: {report:?}");
     std::fs::remove_dir_all(cache).unwrap();
 }
 

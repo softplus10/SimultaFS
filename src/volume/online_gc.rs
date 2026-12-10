@@ -29,6 +29,7 @@ pub struct OnlineGcReport {
     pub candidate_metadata: usize,
     pub candidate_packs: usize,
     pub deleted_objects: usize,
+    /// Unlinked inode reclamation is offline, so this count is always zero.
     pub unlinked_inodes_pruned: usize,
     pub resumed_deletions: usize,
 }
@@ -114,9 +115,6 @@ impl Volume {
             PutResult::Applied(_) => Ok(()),
             PutResult::Conflict => Err(Error::Conflict),
         }
-    }
-    async fn inode_packs(&self, loaded: &Loaded) -> Result<BTreeMap<[u8; 16], PackStamp>> {
-        Ok(self.file_gc_summary(loaded, false).await?.0)
     }
     pub(super) async fn create_release_job(
         &self,
@@ -394,57 +392,6 @@ impl Volume {
         }
         Ok(())
     }
-    async fn prune_unlinked_online(&self, event: &gc::Unlinked) -> Result<bool> {
-        let loaded = match self.load(event.inode).await {
-            Ok(l) => l,
-            Err(Error::Missing) => return Ok(false),
-            Err(e) => return Err(e),
-        };
-        if loaded.body.nlink != 0 || loaded.etag != event.revision {
-            return Ok(false);
-        }
-        let (packs, keys) = self.file_gc_summary(&loaded, true).await?;
-        let deferred = packs.len() + keys.len() > 128;
-        let job = if deferred {
-            self.create_release_job(
-                event.inode,
-                packs.iter().map(|(id, s)| (*id, s.clone())).collect(),
-                keys.clone(),
-            )
-            .await?
-        } else {
-            None
-        };
-        self.transaction(|view| {
-            let packs = &packs;
-            let keys = &keys;
-            let job = &job;
-            async move {
-                let current = match view.load(event.inode).await {
-                    Ok(l) => l,
-                    Err(Error::Missing) => return Ok(false),
-                    Err(e) => return Err(e),
-                };
-                if current.etag != event.revision || current.body.nlink != 0 {
-                    return Ok(false);
-                }
-                if let Some(job) = job {
-                    view.store.retire_pack_refs(job.clone())?;
-                } else {
-                    view.reconcile_pack_maps(event.inode, packs, &BTreeMap::new(), None)
-                        .await?;
-                    for key in keys {
-                        view.store.delete(key).await?;
-                    }
-                }
-                view.store
-                    .delete_checked(&view.inode_name(&event.inode)?, &current.etag)
-                    .await?;
-                Ok(true)
-            }
-        })
-        .await
-    }
     async fn seal_dead_packs(
         &self,
         ids: &BTreeMap<[u8; 16], [u8; 16]>,
@@ -477,8 +424,8 @@ impl Volume {
         }
         Ok(sealed)
     }
-    /// Collect only committed retirements. Failed/unpublished uploads require an
-    /// exclusive offline orphan sweep; an age threshold cannot make those safe.
+    /// Collect committed retirements. Unlinked inodes and unpublished uploads
+    /// are reclaimed by the exclusive offline sweep.
     pub async fn collect_garbage_online(&self, options: OnlineGcOptions) -> Result<OnlineGcReport> {
         let namespace = self.store.namespace_store().ok_or(Error::Invalid)?;
         let _activity = namespace.gc_activity().await?;
@@ -507,7 +454,6 @@ impl Volume {
         } else {
             0
         };
-        let mut pruned_total = 0;
         let mut deleted_total = 0;
         // On a conflict all plans remain non-destructive until a matching root
         // CAS installs their persistent deletion manifest and generation fence.
@@ -567,7 +513,6 @@ impl Volume {
                 history_records: history.len(),
                 resumed_deletions: resumed,
                 deleted_objects: deleted_total,
-                unlinked_inodes_pruned: pruned_total,
                 ..Default::default()
             };
             let mut retained = Vec::new();
@@ -634,10 +579,10 @@ impl Volume {
             let mut retired = BTreeSet::new();
             let mut old_pages = BTreeMap::new();
             let mut packs = BTreeMap::new();
-            let mut prune = Vec::new();
             for (_, record) in &history {
                 let mut keep = record.clone();
                 keep.previous = None;
+                keep.unlinked.clear();
                 if options.delete {
                     keep.releases.clear();
                     for job in &record.releases {
@@ -708,12 +653,9 @@ impl Volume {
                             // Revived packs acquire a new death record later.
                         }
                     }
-                    prune.extend(record.unlinked.iter().cloned());
-                    keep.unlinked.clear();
                 }
                 if keep.tree.is_some()
                     || !keep.deaths.is_empty()
-                    || !keep.unlinked.is_empty()
                     || !keep.retired_snapshots.is_empty()
                     || !keep.releases.is_empty()
                 {
@@ -729,7 +671,6 @@ impl Volume {
             if retained.len() == history.len()
                 && report.expired_roots == 0
                 && packs.is_empty()
-                && prune.is_empty()
                 && keys.is_empty()
                 && job_keys.is_empty()
                 && job_budget == 64
@@ -738,17 +679,9 @@ impl Volume {
                 namespace.gc_finish_idle(&root).await?;
                 return Ok(report);
             }
-            // Inode pruning and pack sealing are ordinary OCC transactions. A
-            // competing relink/clone wins or loses at the same root CAS.
+            // Pack sealing and a competing clone use the same OCC checks.
             drop(view);
             drop(transaction);
-            let mut changed = false;
-            for event in &prune {
-                if self.prune_unlinked_online(event).await? {
-                    pruned_total += 1;
-                    changed = true;
-                }
-            }
             let sealed = self.seal_dead_packs(&packs).await?;
             let (fresh, fresh_etag) = namespace.gc_root().await?;
             if fresh.gc.scanning != root.gc.scanning || fresh.gc.archives != root.gc.archives {
@@ -772,8 +705,8 @@ impl Volume {
             {
                 deleted_total += namespace.gc_resume(options.max_objects).await?;
                 report.deleted_objects = deleted_total;
-                if changed || job_budget < 64 {
-                    // Our own bounded inode cleanup adds deaths to the new active
+                if job_budget < 64 {
+                    // Bounded release jobs can add deaths to the new active
                     // history. Process those in the next captured segment, without
                     // restarting due to unrelated foreground writers.
                     continue;
@@ -781,10 +714,9 @@ impl Volume {
                 return Ok(report);
             }
         }
-        if deleted_total > 0 || pruned_total > 0 {
+        if deleted_total > 0 {
             return Ok(OnlineGcReport {
                 deleted_objects: deleted_total,
-                unlinked_inodes_pruned: pruned_total,
                 resumed_deletions: resumed,
                 ..Default::default()
             });

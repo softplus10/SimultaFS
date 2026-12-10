@@ -61,6 +61,7 @@ pub struct History {
     pub previous: Option<Reference>,
     #[serde(deserialize_with = "codec::bounded::<_, _, MAX_ITEMS>")]
     pub deaths: Vec<PackDeath>,
+    /// Retained for decoding older records. Unlinked inode reclamation is offline.
     #[serde(deserialize_with = "codec::bounded::<_, _, MAX_ITEMS>")]
     pub unlinked: Vec<Unlinked>,
     #[serde(deserialize_with = "codec::bounded::<_, _, MAX_ITEMS>")]

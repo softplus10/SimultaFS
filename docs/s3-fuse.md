@@ -226,12 +226,10 @@ append, polling and DAC rules. `--inode-poll-seconds` defaults to five seconds;
 Rename, rmdir, hard links and symlinks are supported as described in
 [atomic namespace transactions](atomic-namespace.md). ACLs, xattrs, application locks and
 fallocate are unsupported. Cross-directory rename uses the namespace-root transaction.
-Successful inode commits retain data packs, which may be shared by other inodes.
-Excluded private metadata remains physically immutable until exclusive offline GC.
-That metadata cleanup requires S3 DeleteObject permission; failures are logged
-without failing an already successful commit.
-Unreferenced data packs, unlinked inodes and never-committed uploads remain in S3 until
-[offline collection](garbage-collection.md); no online/automatic sweep exists.
+Commits retire packs when the last inode reference is dropped. [Online GC](online-gc.md)
+reclaims eligible retired packs and committed metadata versions after the retention
+window and reader/snapshot checks. Unlinked inodes and their current data, along
+with never-committed uploads, require [offline collection](garbage-collection.md).
 Link counts are not a reclamation authority after partial failures.
 Sparse holes create no data objects. Large files use the [extent/version trees](file-index.md);
 logical size is bounded by i64::MAX and each tree by 1,000,000 records.

@@ -672,12 +672,7 @@ impl Volume {
             loaded.object_extensions.clone(),
         )?;
         match self.store.put(&name, object.encode()?, expected).await? {
-            PutResult::Applied(etag) => {
-                if body.nlink == 0 && self.store.capture_generation().is_some() {
-                    self.store.retire_inode(body.id, etag.clone())?;
-                }
-                Ok(etag)
-            }
+            PutResult::Applied(etag) => Ok(etag),
             PutResult::Conflict => Err(Error::Conflict),
         }
     }

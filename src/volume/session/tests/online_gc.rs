@@ -344,7 +344,7 @@ async fn deleting_a_snapshot_retires_its_exclusive_metadata_after_history_compac
 }
 
 #[tokio::test]
-async fn unlink_waits_for_open_file_then_retires_pack_in_same_prune_commit() {
+async fn unlinked_inode_and_its_pack_are_reclaimed_only_offline() {
     let server = Server::new();
     let v = volume(&server).await;
     let id = v.create(v.root, "file", FILE).await.unwrap().body.id;
@@ -352,11 +352,36 @@ async fn unlink_waits_for_open_file_then_retires_pack_in_same_prune_commit() {
     let old = packs(&v, id).await;
     let mut f = v.file(v.load(id).await.unwrap(), &server.cache).unwrap();
     v.unlink(v.root, "file").await.unwrap();
+    let ns = v.store.namespace_store().unwrap();
+    let (mut root, _) = ns.gc_root().await.unwrap();
+    let head = root.gc.history.as_ref().unwrap();
+    let mut record =
+        crate::format::gc::History::decode(&ns.get_gc("history", head).await.unwrap()).unwrap();
+    assert!(record.unlinked.is_empty());
+    // Earlier clients can leave an event for this exact unlinked revision.
+    record.unlinked.push(crate::format::gc::Unlinked {
+        inode: id,
+        revision: v.load(id).await.unwrap().etag,
+    });
+    root.gc.history = Some(
+        ns.put_gc("history", record.encode().unwrap())
+            .await
+            .unwrap(),
+    );
+    replace_gc_fixture_root(&v, &server, root);
     v.collect_garbage_online(options()).await.unwrap();
     assert_eq!(f.read(0, 8192).await.unwrap(), vec![51; 8192]);
     drop(f);
     v.collect_garbage_online(options()).await.unwrap();
     v.collect_garbage_online(options()).await.unwrap();
+    assert_eq!(v.load(id).await.unwrap().body.nlink, 0);
+    assert!(exists(&server, &v, &old));
+    v.collect_garbage(crate::volume::GcOptions {
+        delete: true,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
     assert!(matches!(v.load(id).await, Err(Error::Missing)));
     assert!(!exists(&server, &v, &old));
 }
@@ -384,11 +409,12 @@ async fn interrupted_delete_resumes_while_unrelated_writer_commits() {
 }
 
 #[tokio::test]
-async fn online_gc_does_not_list_or_remove_unpublished_preparations() {
+async fn online_gc_only_deletes_the_marked_pack_and_leaves_unpublished_objects() {
     let server = Server::new();
     let v = volume(&server).await;
     let id = v.create(v.root, "file", FILE).await.unwrap().body.id;
     write(&v, &server, id, 71).await;
+    let old = packs(&v, id).await;
     write(&v, &server, id, 72).await;
     let orphan = "unit/namespace/objects/prepared.01234567890123456789012345678901";
     let pending = "unit/packs/01234567890123456789012345678901";
@@ -400,9 +426,21 @@ async fn online_gc_does_not_list_or_remove_unpublished_preparations() {
     let lists = server.state.list_requests.load(Ordering::SeqCst);
     v.collect_garbage_online(options()).await.unwrap();
     assert_eq!(server.state.list_requests.load(Ordering::SeqCst), lists);
+    assert!(!exists(&server, &v, &old));
+    {
+        let objects = server.state.objects.lock().unwrap();
+        assert!(objects.contains_key(orphan));
+        assert!(objects.contains_key(pending));
+    }
+    v.collect_garbage(crate::volume::GcOptions {
+        delete: true,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
     let objects = server.state.objects.lock().unwrap();
-    assert!(objects.contains_key(orphan));
-    assert!(objects.contains_key(pending));
+    assert!(!objects.contains_key(orphan));
+    assert!(!objects.contains_key(pending));
 }
 
 #[tokio::test]
@@ -454,8 +492,7 @@ async fn offline_sweep_removes_unlinked_inodes_from_shared_referrers() {
             vec![clone]
         );
     }
-    v.unlink(v.root, "clone").await.unwrap();
-    v.collect_garbage_online(options()).await.unwrap();
+    write(&v, &server, clone, 83).await;
     v.collect_garbage_online(options()).await.unwrap();
     assert!(!exists(&server, &v, &old));
 }
@@ -592,7 +629,7 @@ async fn many_packs(
 }
 
 #[tokio::test]
-async fn more_than_4096_pack_releases_are_resumable_for_truncate_and_unlink() {
+async fn more_than_4096_pack_releases_are_resumable_for_truncate() {
     let server = Server::new();
     let v = volume(&server).await;
     let (id, old) = many_packs(&v, &server, "truncate").await;
@@ -603,12 +640,6 @@ async fn more_than_4096_pack_releases_are_resumable_for_truncate_and_unlink() {
     v.collect_garbage_online(options()).await.unwrap();
     assert!(!exists(&server, &v, &old));
     assert_eq!(v.load(id).await.unwrap().body.size().unwrap(), 0);
-    let (id, old) = many_packs(&v, &server, "unlink").await;
-    v.unlink(v.root, "unlink").await.unwrap();
-    v.collect_garbage_online(options()).await.unwrap();
-    v.collect_garbage_online(options()).await.unwrap();
-    assert!(matches!(v.load(id).await, Err(Error::Missing)));
-    assert!(!exists(&server, &v, &old));
 }
 
 async fn set_oldest_death_time(v: &Volume, server: &Server, id: [u8; 16], timestamp: u64) {
@@ -628,6 +659,10 @@ async fn set_oldest_death_time(v: &Volume, server: &Server, id: [u8; 16], timest
     }
     root.gc.history = head;
     root.gc.archives.clear();
+    replace_gc_fixture_root(v, server, root);
+}
+
+fn replace_gc_fixture_root(v: &Volume, server: &Server, mut root: crate::format::namespace::Root) {
     root.gc.control += 1;
     let key =
         crate::crypto::kdf::derive(&v.master, &v.fs_id, crate::crypto::kdf::Purpose::Namespace)
@@ -643,7 +678,7 @@ async fn set_oldest_death_time(v: &Volume, server: &Server, id: [u8; 16], timest
     .unwrap();
     server.state.objects.lock().unwrap().insert(
         "unit/namespace/root".into(),
-        (bytes, format!("\"clock-{}\"", root.gc.control)),
+        (bytes, format!("\"test-root-{}\"", root.gc.control)),
     );
 }
 #[tokio::test]

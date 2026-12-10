@@ -44,8 +44,8 @@ configurable and is not a fixed physical-object-count ceiling.
 ## One publication protocol
 
 Every content commit uploads an encrypted immutable `namespace/history/<uuid>`
-record containing the previous tree, its generation, retirement time, pack deaths
-and newly unlinked inode revisions. Its pointer is published in the same root CAS
+record containing the previous tree, its generation, retirement time and pack deaths.
+Its pointer is published in the same root CAS
 as inode/directory/index changes. Losing preparations are not history. There is
 one extra immutable history PUT per content commit; periodic reader registration
 CAS updates do not create content generations or history records. Root GC state
@@ -124,10 +124,7 @@ Long-lived open files and stale pinned views deliberately retain more history.
    pack scan. Catalog revisions and snapshot IDs are memoized; generation interval
    queries use an ordered set. Retired traversal skips authenticated subtrees already
    marked live. Test pack deaths against snapshot intervals and the sharing table.
-2. Eligible unlinked inodes are pruned by conditional inode-revision checks. Their
-   private index pages and pack-reference releases commit atomically. A relink
-   or inode write invalidates that prune. Open file guards defer eligibility.
-3. Seal only zero-reference packs whose retirement IDs still match the captured
+2. Seal only zero-reference packs whose retirement IDs still match the captured
    deaths. Revival or a later lifetime invalidates that pack candidate through OCC.
    Upload compacted sealed history and encrypted deletion-manifest pages. A short
    root CAS preserves the latest live tree, active append chain and current clients,
@@ -137,18 +134,22 @@ Long-lived open files and stale pinned views deliberately retain more history.
    retained and snapshot trees protect all old sources usable by future writers;
    new uploads have fresh UUIDs. Every rebase, including after backoff, validates
    client membership and the floor before reusing those sources.
-4. Delete only the UUID objects named by that installed plan, with at most four
+3. Delete only the UUID objects named by that installed plan, with at most four
    requests in flight. Ordinary writers preserve the pending-manifest pointer.
    A failed or killed collector leaves the manifest for the next `--delete` run.
    Repeated DELETEs are safe because physical names are immutable and sealed
    packs cannot be republished. Completion clears the pointer by CAS, drops sealed empty sharing records
    in bounded OCC batches, then removes its manifest pages. A crash in this final cleanup can leak a manifest page.
 
-Online GC deliberately does **not** enumerate uncommitted uploads. A writer can
-upload data and pause before publication; age alone does not make that object
-garbage. Failed preparations, abandoned uploads, orphan manifest/history records
-and seals left by a failed final cleanup are reclaimed by the exclusive offline
-sweep. Online GC normally removes its empty sealed table entries after deletion.
+Unlinked inodes and their current pack references stay in place until exclusive
+offline GC. A pack shared by an unlinked inode is still a live pack for online GC.
+Run the updated collector on every mount with background collection enabled to
+apply this policy across the volume.
+
+Offline GC also reclaims failed preparations, abandoned uploads, orphan
+manifest/history records, and seals left by a failed final cleanup. Uncommitted
+uploads may still belong to an active writer. Online GC normally removes its
+empty sealed table entries after deletion.
 
 `gc --offline --delete` retains its exclusive-maintenance contract: stop all
 clients, readers, mappings and upload workers. It releases online history and

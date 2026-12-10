@@ -1,6 +1,6 @@
 //! Reader leases and immutable history. All fences live in the namespace CAS.
 use super::*;
-use crate::format::gc::{self, Client, History, PackDeath, Unlinked};
+use crate::format::gc::{self, Client, History, PackDeath};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Default)]
@@ -478,7 +478,7 @@ impl NamespaceStore {
         root: &Root,
         transaction: &Transaction,
     ) -> Result<Reference> {
-        let (deaths, unlinked, retired_snapshots, releases) = {
+        let (deaths, retired_snapshots, releases) = {
             let stage = transaction.stage.lock().unwrap();
             (
                 stage
@@ -488,14 +488,6 @@ impl NamespaceStore {
                         pack: *pack,
                         birth: *birth,
                         retirement: *retirement,
-                    })
-                    .collect(),
-                stage
-                    .unlinked
-                    .iter()
-                    .map(|(inode, revision)| Unlinked {
-                        inode: *inode,
-                        revision: revision.clone(),
                     })
                     .collect(),
                 stage.retired_snapshots.clone(),
@@ -510,7 +502,7 @@ impl NamespaceStore {
                 tree: root.tree.clone(),
                 previous: root.gc.history.clone(),
                 deaths,
-                unlinked,
+                unlinked: Vec::new(),
                 retired_snapshots,
                 releases,
             }
