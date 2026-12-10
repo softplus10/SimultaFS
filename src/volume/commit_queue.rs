@@ -52,6 +52,12 @@ pub(crate) enum Mutation {
         update: MetadataUpdate,
         actor: (u32, u32),
     },
+    UserXattr {
+        id: Id,
+        name: Vec<u8>,
+        edit: super::xattrs::XattrEdit,
+        changed: crate::format::metadata::Timestamp,
+    },
     /// Built by `Volume::prepare_publish`; its revisions are already uploaded.
     Publish(Box<PreparedPublish>),
     Local(Arc<super::local_namespace::Record>),
@@ -467,9 +473,12 @@ impl CommitQueue {
                 }
             }
             let optimistic = attempt == 0
-                && !batch
-                    .iter()
-                    .any(|t| matches!(t.operation, Mutation::Metadata { .. }));
+                && !batch.iter().any(|t| {
+                    matches!(
+                        t.operation,
+                        Mutation::Metadata { .. } | Mutation::UserXattr { .. }
+                    )
+                });
             let transaction = if optimistic {
                 namespace.begin_optimistic().await?
             } else {
@@ -670,6 +679,16 @@ async fn apply(
                 view.update_metadata_inner(*id, update, *actor, baseline, desired)
                     .await?,
             )
+        }
+        UserXattr {
+            id,
+            name,
+            edit,
+            changed,
+        } => {
+            view.edit_user_xattr_inner(*id, name, edit, *changed)
+                .await?;
+            Reply::Done
         }
         // Revisions were uploaded outside the lane; stage their references only.
         Publish(prepared) => {

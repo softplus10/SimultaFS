@@ -202,7 +202,7 @@ impl S3Filesystem {
         Ok(self.shared_session(ino, None)?.0)
     }
 
-    fn active_session(&self, id: &[u8; 16]) -> Option<Session> {
+    pub(super) fn active_session(&self, id: &[u8; 16]) -> Option<Session> {
         self.handles.lock().unwrap().active_session(id)
     }
 

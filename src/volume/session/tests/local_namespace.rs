@@ -42,6 +42,79 @@ async fn finish(queue: &Arc<CommitQueue>, worker: tokio::task::JoinHandle<()>) {
     queue.shutdown().await;
     worker.await.unwrap();
 }
+
+#[tokio::test]
+async fn user_xattrs_survive_local_journal_publication_and_file_commit() {
+    use crate::volume::XattrSetMode::{Create, Replace, Set};
+
+    let server = Server::new();
+    let v = configured(&server).await;
+    let q = v.enable_commit_queue().unwrap();
+    let directory = v
+        .create(v.root, "directory", inode::DIRECTORY)
+        .await
+        .unwrap()
+        .body
+        .id;
+    let file = v.create(directory, "file", FILE).await.unwrap().body.id;
+    v.set_user_xattr(directory, b"user.info", b"dir", Set)
+        .await
+        .unwrap();
+    v.set_user_xattr(file, b"user.\xff", &[0, 255], Create)
+        .await
+        .unwrap();
+    assert!(matches!(
+        v.set_user_xattr(file, b"user.\xff", b"other", Create).await,
+        Err(Error::Exists)
+    ));
+    assert!(
+        matches!(v.set_user_xattr(file, b"user.missing", b"", Replace).await,
+        Err(Error::Other(error)) if error.downcast_ref::<std::io::Error>().and_then(std::io::Error::raw_os_error) == Some(libc::ENODATA))
+    );
+    assert_eq!(
+        v.list_user_xattrs(file).await.unwrap(),
+        [b"user.\xff".to_vec()]
+    );
+    assert_eq!(
+        v.get_user_xattr(file, b"user.\xff").await.unwrap(),
+        [0, 255]
+    );
+    let worker = tokio::spawn(q.clone().run());
+    q.barrier().await.unwrap();
+
+    let observer = remote(&server).await;
+    assert_eq!(
+        observer
+            .get_user_xattr(directory, b"user.info")
+            .await
+            .unwrap(),
+        b"dir"
+    );
+    assert_eq!(
+        observer.get_user_xattr(file, b"user.\xff").await.unwrap(),
+        [0, 255]
+    );
+    let mut writer = observer
+        .file(observer.load(file).await.unwrap(), &server.cache)
+        .unwrap();
+    v.set_user_xattr(file, b"user.\xff", b"new", Replace)
+        .await
+        .unwrap();
+    q.barrier().await.unwrap();
+    writer.write(4096, &[3; 64]).await.unwrap();
+    writer.commit().await.unwrap();
+    assert_eq!(
+        observer.get_user_xattr(file, b"user.\xff").await.unwrap(),
+        b"new"
+    );
+
+    observer
+        .remove_user_xattr(file, b"user.\xff")
+        .await
+        .unwrap();
+    assert!(observer.list_user_xattrs(file).await.unwrap().is_empty());
+    finish(&q, worker).await;
+}
 #[tokio::test]
 async fn encrypted_cache_read_yields_while_sqlite_is_busy() {
     let server = Server::new();

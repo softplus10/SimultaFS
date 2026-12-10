@@ -17,3 +17,4 @@ pub mod snapshot;
 
 pub mod gc;
 pub mod namespace;
+pub(crate) mod xattrs;

@@ -155,9 +155,11 @@ mod local_namespace;
 pub mod persistent_writeback;
 pub mod writeback;
 mod writer_policy;
+mod xattrs;
 pub use metadata::MetadataUpdate;
 pub use session::FileSession;
 pub use writer_policy::{DEFAULT_CHUNK_SIZE, DEFAULT_PACK_SIZE, WriterPolicy};
+pub use xattrs::XattrSetMode;
 
 pub struct Volume {
     pub fs_id: [u8; 16],
