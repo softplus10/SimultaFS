@@ -29,8 +29,9 @@ unit (default 8 MiB); `--pack-size` sets the S3 PUT plaintext target (default 32
 See [data packs](docs/data-packs.md) for packing limits and barrier/memory flush policy.
 Committed retired versions and dead packs support [online GC](docs/online-gc.md)
 with retained roots, snapshot protection and reader fencing. Mounts collect in
-the background every five minutes; the interval and retention are configurable. Unpublished orphans
-still require exclusive offline GC. New clean opens validate the latest inode.
+the background every five minutes. The interval and retention are configurable.
+Unlinked inodes and unpublished uploads require exclusive offline GC.
+New clean opens validate the latest inode.
 Numeric uid/gid/mode/timestamps are persisted. Full POSIX semantics remain future work. Offline namespace checking
 and repair use [fsck](docs/fsck.md); offline inspection and collection use
 [gc](docs/garbage-collection.md). See the [policy contract](docs/concurrency-and-metadata.md).
@@ -286,7 +287,6 @@ within one volume, reusing committed data records with private inode keys/index 
 Cross-directory rename, mkdir and link-count changes commit atomically through the
 [namespace root CAS](docs/atomic-namespace.md). Header v11/inode v14 are a breaking
 format change: recreate a fresh volume or export/import with separate old/new clients.
-Online orphan reclamation remains separate work.
 
 ## License
 

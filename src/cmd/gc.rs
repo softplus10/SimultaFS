@@ -87,7 +87,6 @@ pub(super) fn run(args: Args) -> Result<(), ConnectionError> {
             "Candidates: {} metadata objects, {} packs; {} snapshot-protected packs",
             report.candidate_metadata, report.candidate_packs, report.snapshot_protected_packs
         );
-        println!("Pruned unlinked inodes: {}", report.unlinked_inodes_pruned);
         println!(
             "Deleted: {} objects; resumed: {}",
             report.deleted_objects, report.resumed_deletions

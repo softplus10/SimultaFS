@@ -42,9 +42,6 @@ pub trait ObjectStore: Send + Sync {
     ) -> Result<(), ConnectionError> {
         Err("pack retirement outside a namespace transaction".into())
     }
-    fn retire_inode(&self, _inode: [u8; 16], _revision: String) -> Result<(), ConnectionError> {
-        Err("inode retirement outside a namespace transaction".into())
-    }
     fn is_local_store(&self) -> bool {
         false
     }

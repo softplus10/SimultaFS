@@ -525,9 +525,6 @@ impl LocalNamespace {
                 volume
                     .reconcile_pack_maps(*id, before, packs, release.as_ref())
                     .await?;
-                if after.body.nlink == 0 {
-                    volume.store.retire_inode(*id, after.etag.clone())?;
-                }
                 Reply::Loaded(Box::new(after))
             }
             other => {
@@ -582,15 +579,6 @@ impl LocalNamespace {
             return Err(Error::Conflict);
         }
         let reply = self.replay(volume, tx, record).await?;
-        // Journal replay preserves revision IDs after semantic edits. Retire
-        // exactly the installed revision, rather than the temporary replay ID.
-        for id in &record.affected {
-            if let Ok(loaded) = volume.load(*id).await
-                && loaded.body.nlink == 0
-            {
-                volume.store.retire_inode(*id, loaded.etag)?;
-            }
-        }
         for object in &record.objects {
             self.journal.restore_object(volume, *object).await?;
         }

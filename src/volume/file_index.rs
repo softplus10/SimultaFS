@@ -5,6 +5,7 @@ use crate::{
     crypto::{self, objects},
     format::{
         file_index::{Child, FileRoot, MAX_ENTRIES, MAX_HEIGHT, Page, Record, Root, Value},
+        gc::PackStamp,
         inode::{self, ChunkedContent, InodeContent, Mutation},
     },
     storage::{BoxFuture, s3::PutResult},
@@ -245,16 +246,9 @@ impl Volume {
     }
     /// Stream only extent leaves for GC/reference accounting. Version pages are
     /// unnecessary, and one page at a time is charged instead of 512 B/record.
-    pub(super) async fn file_gc_summary(
-        &self,
-        l: &Loaded,
-        names: bool,
-    ) -> Result<(
-        std::collections::BTreeMap<[u8; 16], crate::format::gc::PackStamp>,
-        Vec<String>,
-    )> {
+    pub(super) async fn inode_packs(&self, l: &Loaded) -> Result<BTreeMap<[u8; 16], PackStamp>> {
+        let mut packs = BTreeMap::new();
         let InodeContent::Indexed(root) = &l.body.content else {
-            let mut packs = std::collections::BTreeMap::new();
             for p in super::pieces(&l.body) {
                 if p.lifetime.owner == [0; 16]
                     || packs
@@ -264,60 +258,44 @@ impl Volume {
                     return Err(Error::Invalid);
                 }
             }
-            return Ok((
-                packs,
-                if names {
-                    self.index_page_names(l)?
-                } else {
-                    vec![]
-                },
-            ));
+            return Ok(packs);
         };
-        let mut packs = std::collections::BTreeMap::new();
-        let mut keys = vec![];
         let mut seen = BTreeSet::new();
-        for (tree, extents) in [(&root.extents, true), (&root.versions, false)] {
-            if !extents && !names {
-                continue;
+        let mut todo = root
+            .extents
+            .iter()
+            .map(|tree| (tree.child.clone(), tree.height))
+            .collect::<Vec<_>>();
+        while let Some((child, height)) = todo.pop() {
+            if !seen.insert(child.id) {
+                return Err(Error::Invalid);
             }
-            let Some(tree) = tree else { continue };
-            let mut todo = vec![(tree.child.clone(), tree.height)];
-            while let Some((child, height)) = todo.pop() {
-                if !seen.insert(child.id) {
-                    return Err(Error::Invalid);
+            let _memory = self
+                .resources
+                .work_memory(u64::from(child.len) * 8 + 1024)?;
+            let mut cache = BTreeMap::new();
+            if let Some(page) = l.index.as_ref().and_then(|i| i.pages.get(&child.id)) {
+                cache.insert(child.id, page.clone());
+            }
+            match self.index_page(l, &child, height, &mut cache).await? {
+                Page::Branch(children) => {
+                    todo.extend(children.into_iter().map(|c| (c, height - 1)))
                 }
-                let _memory = self
-                    .resources
-                    .work_memory(u64::from(child.len) * 8 + 1024)?;
-                let mut cache = BTreeMap::new();
-                if let Some(page) = l.index.as_ref().and_then(|i| i.pages.get(&child.id)) {
-                    cache.insert(child.id, page.clone());
-                }
-                let page = self.index_page(l, &child, height, &mut cache).await?;
-                if names {
-                    keys.push(self.file_page_name(l, &child)?);
-                }
-                match page {
-                    Page::Branch(children) => {
-                        todo.extend(children.into_iter().map(|c| (c, height - 1)))
-                    }
-                    Page::Leaf(records) if extents => {
-                        for r in records {
-                            let p = r.piece()?;
-                            if p.lifetime.owner == [0; 16]
-                                || packs
-                                    .insert(p.object, p.lifetime.clone())
-                                    .is_some_and(|old| old != p.lifetime)
-                            {
-                                return Err(Error::Invalid);
-                            }
+                Page::Leaf(records) => {
+                    for r in records {
+                        let p = r.piece()?;
+                        if p.lifetime.owner == [0; 16]
+                            || packs
+                                .insert(p.object, p.lifetime.clone())
+                                .is_some_and(|old| old != p.lifetime)
+                        {
+                            return Err(Error::Invalid);
                         }
                     }
-                    Page::Leaf(_) => {}
                 }
             }
         }
-        Ok((packs, keys))
+        Ok(packs)
     }
     pub(super) async fn hydrate_file(&self, l: &mut Loaded) -> Result<()> {
         let InodeContent::Indexed(root) = &l.body.content else {
@@ -486,11 +464,11 @@ impl Volume {
         let writes = recorder.finish().await?;
         Ok(super::commit_queue::Mutation::Publish(Box::new({
             let before = if expected.is_some() {
-                self.file_gc_summary(l, false).await?.0
+                self.inode_packs(l).await?
             } else {
                 BTreeMap::new()
             };
-            let after = self.file_gc_summary(&loaded, false).await?.0;
+            let after = self.inode_packs(&loaded).await?;
             let removed: Vec<_> = before
                 .iter()
                 .filter(|(id, _)| !after.contains_key(*id))

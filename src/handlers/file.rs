@@ -11,22 +11,27 @@ use simultafs::{
 use std::ffi::OsStr;
 use std::time::SystemTime;
 impl S3Filesystem {
-    pub(super) fn handle_getattr(
-        &self,
-        _req: &Request,
-        ino: INodeNo,
-        _fh: Option<FileHandle>,
-        reply: ReplyAttr,
-    ) {
-        reply_attr(reply, None, || {
-            if self.node(ino).is_ok_and(|n| n.kind == inode::FILE)
-                && let Some(fh) = _fh
-            {
-                self.getattr_handle(ino, fh)
-            } else {
-                self.getattr_inner(ino)
+    fn getattr_for_request(&self, ino: INodeNo, fh: Option<FileHandle>) -> Result<FileAttr, Error> {
+        if let Some(fh) = fh
+            && self.node(ino).is_ok_and(|n| n.kind == inode::FILE)
+        {
+            self.getattr_handle(ino, fh)
+        } else {
+            self.getattr_inner(ino)
+        }
+    }
+    pub(super) fn handle_getattr(&self, ino: INodeNo, fh: Option<FileHandle>, reply: ReplyAttr) {
+        reply_attr(reply, None, || self.getattr_for_request(ino, fh));
+    }
+    pub(super) fn handle_statx(&self, ino: INodeNo, fh: Option<FileHandle>, reply: ReplyStatx) {
+        match self.getattr_for_request(ino, fh) {
+            Ok(attr) => {
+                let mut statx = StatxAttr::from(attr);
+                statx.btime = Some(attr.crtime);
+                reply.statx(attr_ttl(&attr), &statx);
             }
-        });
+            Err(e) => reply.error(errno(e)),
+        }
     }
     pub(super) fn handle_create(
         &self,

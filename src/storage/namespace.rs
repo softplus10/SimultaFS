@@ -141,7 +141,6 @@ struct Staging {
     data_deletes: BTreeMap<String, Option<String>>,
     closed: bool,
     deaths: BTreeMap<[u8; 16], (u64, [u8; 16])>,
-    unlinked: BTreeMap<[u8; 16], String>,
     retired_snapshots: Vec<Reference>,
     releases: Vec<Reference>,
 }
@@ -1684,17 +1683,6 @@ impl ObjectStore for Transaction {
             return Err("GC pack death limit/closed transaction".into());
         }
         stage.deaths.insert(pack, (birth, retirement));
-        Ok(())
-    }
-    fn retire_inode(&self, inode: [u8; 16], revision: String) -> Result<()> {
-        let mut stage = self.stage.lock().unwrap();
-        if stage.closed
-            || (stage.unlinked.len() >= crate::format::gc::MAX_ITEMS
-                && !stage.unlinked.contains_key(&inode))
-        {
-            return Err("GC inode retirement limit/closed transaction".into());
-        }
-        stage.unlinked.insert(inode, revision);
         Ok(())
     }
     fn namespace_store(&self) -> Option<NamespaceStore> {
