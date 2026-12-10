@@ -11,6 +11,7 @@ use crate::{
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
+    ops::ControlFlow,
     sync::Arc,
 };
 #[derive(Clone)]
@@ -242,6 +243,60 @@ impl Volume {
             }
         }
         Ok((pieces, memory))
+    }
+
+    /// Visit sparse data ranges in order without loading file payloads or
+    /// retaining all visited extent pages in the working set.
+    pub(super) async fn visit_indexed_extent_ranges(
+        &self,
+        loaded: &Loaded,
+        start: u64,
+        end: u64,
+        mut visit: impl FnMut(u64, u64) -> ControlFlow<u64>,
+    ) -> Result<ControlFlow<u64>> {
+        let InodeContent::Indexed(root) = &loaded.body.content else {
+            return Err(Error::Invalid);
+        };
+        let Some(tree) = &root.extents else {
+            return Ok(ControlFlow::Continue(()));
+        };
+        let mut pending = vec![(tree.child.clone(), tree.height)];
+        while let Some((child, height)) = pending.pop() {
+            if child.end <= start || child.first >= end {
+                continue;
+            }
+            let _memory = self
+                .resources
+                .work_memory(u64::from(child.len) * 8 + 1024)?;
+            let mut cache = BTreeMap::new();
+            if let Some(page) = loaded
+                .index
+                .as_ref()
+                .and_then(|index| index.pages.get(&child.id))
+            {
+                cache.insert(child.id, page.clone());
+            }
+            match self.index_page(loaded, &child, height, &mut cache).await? {
+                Page::Branch(children) => {
+                    pending.extend(children.into_iter().rev().map(|child| (child, height - 1)));
+                }
+                Page::Leaf(records) => {
+                    for record in records
+                        .into_iter()
+                        .skip_while(|record| record.end <= start)
+                        .take_while(|record| record.start < end)
+                    {
+                        if !matches!(record.value, Value::Extent { .. }) {
+                            return Err(Error::Invalid);
+                        }
+                        if let ControlFlow::Break(found) = visit(record.start, record.end) {
+                            return Ok(ControlFlow::Break(found));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(ControlFlow::Continue(()))
     }
     /// Stream only extent leaves for GC/reference accounting. Version pages are
     /// unnecessary, and one page at a time is charged instead of 512 B/record.

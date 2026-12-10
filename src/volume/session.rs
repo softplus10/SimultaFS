@@ -1,6 +1,7 @@
 //! Client working-state generations and bounded immutable-chunk upload pipeline.
 mod edits;
 mod persistent;
+mod sparse_seek;
 mod spool;
 mod upload;
 
@@ -13,6 +14,7 @@ use crate::format::{
     inode::{self, ChunkedContent, InodeBody, InodeContent},
     metadata::{Metadata, Timestamp},
 };
+pub use sparse_seek::SparseSeek;
 use std::{fs::File, path::PathBuf, sync::Arc};
 use zeroize::Zeroizing;
 

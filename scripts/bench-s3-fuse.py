@@ -342,11 +342,30 @@ try:
     finally:libc.closedir(handle)
     (mounts[0]/'dotdot-b'/'sub').rmdir();(mounts[0]/'dotdot-b').rmdir()
     # Sparse 16 GiB logical file stores only the explicitly written bytes.
-    sparse=os.open(mounts[0]/'large-hole',os.O_CREAT|os.O_RDWR,0o600)
-    os.ftruncate(sparse,1<<34);os.fsync(sparse)
-    st=(mounts[1]/'large-hole').stat();assert st.st_size==1<<34 and st.st_blocks==0,st
-    os.pwrite(sparse,b'middle',1<<33);os.fsync(sparse);os.close(sparse)
-    with open(mounts[2]/'large-hole','rb') as f:f.seek((1<<33)-2);assert f.read(10)==bytes(2)+b'middle'+bytes(2)
+    sparse = os.open(mounts[0]/'large-hole', os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        os.ftruncate(sparse, 1 << 34)
+        os.fsync(sparse)
+        st = (mounts[1]/'large-hole').stat()
+        assert st.st_size == 1 << 34 and st.st_blocks == 0, st
+        assert os.lseek(sparse, 0, os.SEEK_HOLE) == 0
+        try:
+            os.lseek(sparse, 0, os.SEEK_DATA)
+        except OSError as error:
+            assert error.errno == errno.ENXIO, error
+        else:
+            raise AssertionError('all-hole file reported data')
+        os.pwrite(sparse, b'middle', 1 << 33)
+        assert os.lseek(sparse, 0, os.SEEK_DATA) == 1 << 33
+        assert os.lseek(sparse, 1 << 33, os.SEEK_HOLE) == (1 << 33) + len(b'middle')
+        os.fsync(sparse)
+    finally:
+        os.close(sparse)
+    with open(mounts[2]/'large-hole', 'rb') as f:
+        assert os.lseek(f.fileno(), 0, os.SEEK_DATA) == 1 << 33
+        assert os.lseek(f.fileno(), 1 << 33, os.SEEK_HOLE) == (1 << 33) + len(b'middle')
+        f.seek((1 << 33) - 2)
+        assert f.read(10) == bytes(2) + b'middle' + bytes(2)
     assert (mounts[1]/'large-hole').stat().st_blocks<=8
     # Repeat independent same-file writes from all three clients.
     merge=mounts[0]/'merge-three';write_committed(merge,bytes(4096))
@@ -395,7 +414,7 @@ try:
     common[common.index('--password-file')+1]=str(changed_password)
     mounts[2]=start(2)
     assert (mounts[2]/'indexed'/'renamed').read_bytes()==b'0'
-    record('correctness',{'passed':True,'checks':['cross-client','nested-directory','overwrite','truncate','sparse-gap','stale-writer-conflict','unlink','remount','partial-fsync-append','background-close-commit','disjoint-merge','append-first-CAS','snapshot-polling','shared-pack-snapshot-and-clean-open-refresh','numeric-metadata-permissions','rename-replace','hard-link','open-unlink-write','symlink','rmdir','directory-move-cycle','open-dir-handle-dotdot-after-move','objectless-16GiB-hole','three-client-merge-12-rounds','namespace-contention-36-rounds','indexed-directory-1200','password-change-and-remount','shared-local-inode','shared-local-truncate','shared-local-fd-flags-and-offsets','clean-open-refresh','concurrent-local-opens','local-atomic-append','mmap-shared-msync-13-checks']})
+    record('correctness',{'passed':True,'checks':['cross-client','nested-directory','overwrite','truncate','sparse-gap','stale-writer-conflict','unlink','remount','partial-fsync-append','background-close-commit','disjoint-merge','append-first-CAS','snapshot-polling','shared-pack-snapshot-and-clean-open-refresh','numeric-metadata-permissions','rename-replace','hard-link','open-unlink-write','symlink','rmdir','directory-move-cycle','open-dir-handle-dotdot-after-move','objectless-16GiB-hole','seek-data-hole','three-client-merge-12-rounds','namespace-contention-36-rounds','indexed-directory-1200','password-change-and-remount','shared-local-inode','shared-local-truncate','shared-local-fd-flags-and-offsets','clean-open-refresh','concurrent-local-opens','local-atomic-append','mmap-shared-msync-13-checks']})
     if a.benchmark:
         # Same-directory metadata contention, with each writer on a different mount.
         def small_files(i):

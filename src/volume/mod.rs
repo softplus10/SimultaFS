@@ -156,7 +156,7 @@ pub mod persistent_writeback;
 pub mod writeback;
 mod writer_policy;
 pub use metadata::MetadataUpdate;
-pub use session::FileSession;
+pub use session::{FileSession, SparseSeek};
 pub use writer_policy::{DEFAULT_CHUNK_SIZE, DEFAULT_PACK_SIZE, WriterPolicy};
 
 pub struct Volume {
