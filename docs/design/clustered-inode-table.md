@@ -1,7 +1,7 @@
 # Clustered inode table implementation
 
 Status: implemented on `codex/clustered-inode-btree` for disposable-volume testing.
-Header v9, inode v13 and namespace v4 are a breaking format, with no migration.
+Header v11, inode v13 and namespace v6 are a breaking format, with no migration.
 The production Drive volume remains unchanged. PR #11 (`1d06e46`) is the
 cache/batched READDIRPLUS baseline; comparisons retain its byte budgets and TTL.
 
@@ -18,10 +18,11 @@ map is an ordered metadata B+Tree with two logical key ranges:
 Thus the inode table is a contiguous key range in the global metadata B+Tree,
 not attributes copied into each directory entry. The root register still names
 one complete metadata-tree root plus generation/commit receipts. Both indexes
-publish through one conditional PUT. The two indexes retain separate engines/codecs: `storage/metadata_tree.rs` serves
-the global table and `volume/directory_index.rs` serves directory names. They have
-different encryption/owner domains and logical roles; neither duplicates inode
-attributes in directory entries.
+publish through one conditional PUT. The indexes retain separate codecs and encryption/owner domains.
+`storage/metadata_tree.rs`, `volume/directory_index.rs` and `volume/file_index.rs`
+adapt their records and storage to the [shared B+Tree engine](../shared-btree.md).
+The common engine handles splitting, selective merging, COW preparation and root
+collapse; neither index duplicates inode attributes in directory entries.
 
 Physical pages are immutable COW objects. Every preparatory page and data upload
 must complete before root publication. Conflict validation remains per logical
@@ -85,11 +86,11 @@ Publishing promotes extent/history metadata to the file index when the encoded
 body exceeds 1 KiB; optional large extensions can still spill the complete inode
 revision. Name lists larger than 512 encoded bytes use the existing directory
 B+Tree. Symlinks retain their prior payload bound. The namespace leaf embeds
-ciphertexts up to 2 KiB; larger revisions use external objects. Attribute reads
+ciphertexts up to 4 KiB; larger revisions use external objects. Attribute reads
 therefore avoid downloading 4–32 KiB file contents.
 
-Leaves target 16 KiB by estimated encoded bytes, with at most 128 entries and a
-64 KiB hard wire limit. Branches contain at most 32 children with authenticated
+Leaves and branches target 24 KiB by measured Postcard item size plus framing
+reserve, with at most 128 items and a 64 KiB hard wire limit. Branches contain at most 128 children with authenticated
 first/last-key bounds and child height. Deletes merge compatible neighbors and
 collapse single-child roots. COW rewriting one inode still rewrites
 its leaf and path. A B+Tree improves locality, not write-amplification by itself.
@@ -114,7 +115,7 @@ The initial v8/namespace-v3 implementation retained duplicate external copies.
 Header v9/namespace v4 instead treats embedded bytes as canonical, with cache-miss
 reads tied to the pinned tree. External spills retain one immutable object.
 Draft planning avoids uploading intermediate merge pages, unrelated sparse siblings
-and collapsed one-child wrappers. The 16 KiB target is retained after an 8 KiB control; smaller pages saved
+and collapsed one-child wrappers. The initial 16 KiB target was retained after an 8 KiB control; smaller pages saved
 more bytes but increased first-list GETs. Physical identity, not root/child position,
 controls prepared-node reuse after CAS conflicts, with child bounds still checked.
 The old prototype results are in [the historical benchmark](../benchmarks/packed-inode-prototype-2026-12-08.md).

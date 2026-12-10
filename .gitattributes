@@ -1,0 +1,4 @@
+# Raw measurements remain available while the PR opens on source and reports.
+docs/benchmarks/*.json linguist-generated=true
+# A unified patch's blank context lines intentionally contain one space.
+docs/benchmarks/*.patch whitespace=-blank-at-eol

@@ -1,6 +1,6 @@
 # Atomic namespace (breaking format)
 
-Header v10 and inode v14 replace directory leases and independent inode publication.
+Header v11 and inode v14 replace directory leases and independent inode publication.
 Older volumes and clients are rejected. There is no compatibility mode or in-place
 migration. Export a volume with its old client and import into a separately created
 new volume; keep the original until the copy is verified. Never format over an
@@ -68,27 +68,27 @@ Root and B+Tree pages use the volume AEAD and an HKDF-SHA256 key with filesystem
 salt and purpose `SimultaFS/v1/namespace`. AAD binds the namespace schema,
 filesystem ID, physical object name, algorithm and nonce. Canonical Postcard frames
 are `SMTFSNSE`/`SMTFSNPE` for encrypted envelopes and `SMTFSNSR`/`SMTFSNSP`
-for plaintext payloads, all version 5. Root payload contains a u64 generation,
+for plaintext payloads, all version 6. Root payload contains a u64 generation,
 optional page reference, recent commit UUIDs and encrypted GC state (active/sealed history, scan checkpoint, deletion manifest, collector ownership, control revision, reader registrations and minimum accepted generation). A reference has a UUID and u32
-encoded plaintext length. Leaves contain the canonical ciphertext for nonempty revisions up to 2 KiB;
+encoded plaintext length. Leaves contain the canonical ciphertext for nonempty revisions up to 4 KiB;
 UUID and length remain their logical identity, even without an external object.
 Larger values and zero-length generic records use external revisions. Cache misses
 resolve embedded bytes from the exact pinned tree; they never assume a duplicate
 object exists. Preupload records compact values locally and uploads only spills.
 GC marks external objects only for external entries, while retaining all referenced
-pages from live/snapshot roots. Header v10/namespace v5 reject copy-based readers.
+pages from live/snapshot roots. Header v11/namespace v6 reject copy-based readers.
 Pages are sorted leaves of logical-key/revision pairs
 or sorted branches of first/last key bounds, child height and page references.
 Inode routes sort by stable birth-group/ID rather than hashed keys. Child ranges,
 heights and ordering are validated on downloaded pages and cache hits. The
 per-inode HMAC encryption AAD is separate from this ordered storage route.
 
-Bounds: 128 entries per leaf, 32 children, 64 tree levels, 16 KiB target / 64 KiB hard page limit,
+Bounds: 128 entries per leaf, 128 children, 64 tree levels, 24 KiB target / 64 KiB hard page limit,
 16 KiB per root, 4,096 individually tracked read keys for ordinary online
 transactions, 1,024 staged metadata PUTs and 32 MiB staged ciphertext.
 Offline scans guard the entire root ETag and do not accumulate per-key reads.
-The per-commit COW memo holds at most 4,096 entries within a 16 MiB tracked
-budget for draft bytes, decoded fields and keys (map/allocation overhead is additional).
+The per-commit COW memo holds at most 4,096 entries within an estimated 16 MiB
+budget for drafts and decoded fields (map/allocation overhead is additional).
 Draft nodes are immutable local preparations. Finalized children upload through a
 bounded queue; intermediate merges and collapsed root wrappers do not upload.
 Only changed-neighbor boundaries are eligible for merge. No-op page reuse compares
@@ -179,7 +179,7 @@ root commits can rebase the catalog edit without recapturing T0; catalog changes
 still invalidate the read set and restart the operation. One root CAS publishes
 the catalog revision; capture never
 copies inodes or computes whole-volume summaries. Catalog v4 is required by header
-v10. Snapshot readers use immutable, read-only namespace views without transaction
+v11. Snapshot readers use immutable, read-only namespace views without transaction
 read-set growth, and cannot mutate logical metadata or physical packs.
 
 Offline GC marks all currently cataloged trees and data packs. Shared authenticated

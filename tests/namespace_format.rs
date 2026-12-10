@@ -224,3 +224,76 @@ fn reader_fences_reject_invalid_floors_and_duplicate_client_identities() {
         assert!(Root::decode(&root.encode().unwrap()).is_err());
     }
 }
+
+#[test]
+fn shared_tree_branches_accept_128_children_and_reject_namespace_v4() {
+    let children = (0..FANOUT)
+        .map(|i| Child {
+            first: format!("k{i:04}"),
+            last: format!("k{i:04}"),
+            height: 0,
+            page: Reference {
+                id: [(i + 1) as u8; 16],
+                len: 32,
+            },
+        })
+        .collect();
+    let mut bytes = Page::Branch(children).encode().unwrap();
+    assert!(Page::decode(&bytes, &[]).is_ok());
+    bytes[8..10].copy_from_slice(&4_u16.to_le_bytes());
+    assert!(Page::decode(&bytes, &[]).is_err());
+}
+
+#[test]
+fn larger_embedded_revisions_roundtrip_and_reject_namespace_v5() {
+    for len in [2049, 4096] {
+        let mut value = entry();
+        value.inline = vec![7; len];
+        value.value.len = len as u32;
+        let mut bytes = Page::Leaf(vec![value.clone()]).encode().unwrap();
+        let Page::Leaf(values) = Page::decode(&bytes, &[]).unwrap() else {
+            panic!()
+        };
+        assert_eq!(values, vec![value]);
+        bytes[8..10].copy_from_slice(&5_u16.to_le_bytes());
+        assert!(matches!(
+            Page::decode(&bytes, &[]),
+            Err(FormatError::UnsupportedVersion(5))
+        ));
+    }
+}
+
+#[test]
+fn embedded_byte_codec_preserves_sequence_wire_bytes_in_both_directions() {
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct SequenceEntry {
+        key: String,
+        value: Reference,
+        inline: Vec<u8>,
+    }
+    for len in [0, 1, 127, 128, 2048, 2049, namespace::MAX_INLINE] {
+        let value = Entry {
+            key: "key".into(),
+            value: Reference {
+                id: [1; 16],
+                len: len as u32,
+            },
+            inline: (0..len).map(|i| (i % 256) as u8).collect(),
+        };
+        let sequence = SequenceEntry {
+            key: value.key.clone(),
+            value: value.value.clone(),
+            inline: value.inline.clone(),
+        };
+        let old = postcard::to_allocvec(&sequence).unwrap();
+        let bytes = postcard::to_allocvec(&value).unwrap();
+        assert_eq!(old, bytes);
+        assert_eq!(postcard::from_bytes::<Entry>(&old).unwrap(), value);
+        assert_eq!(
+            postcard::from_bytes::<SequenceEntry>(&bytes)
+                .unwrap()
+                .inline,
+            value.inline
+        );
+    }
+}

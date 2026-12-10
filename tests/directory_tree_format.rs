@@ -28,7 +28,7 @@ fn directory_roots_and_pages_roundtrip_and_old_inline_reader_rejects_tree() {
         Page::Branch(vec![child("a"), child("b")]),
     ] {
         let bytes = page.encode().unwrap();
-        assert_eq!(&bytes[..10], b"SMTFSDPG\x01\x00");
+        assert_eq!(&bytes[..10], b"SMTFSDPG\x02\x00");
         assert_eq!(Page::decode(&bytes).unwrap(), page);
         for end in 0..bytes.len() {
             assert!(Page::decode(&bytes[..end]).is_err());
@@ -84,4 +84,17 @@ fn directory_pages_reject_invalid_names_order_bounds_and_empty_nodes() {
     root.entries = 1;
     root.child.page.len = 0;
     assert!(root.encode().is_err());
+}
+
+#[test]
+fn shared_tree_pages_accept_128_entries_and_reject_old_page_frames() {
+    let page = Page::Leaf(
+        (0..FANOUT)
+            .map(|i| entry(&format!("entry-{i:04}")))
+            .collect(),
+    );
+    let mut bytes = page.encode().unwrap();
+    assert_eq!(Page::decode(&bytes).unwrap(), page);
+    bytes[8..10].copy_from_slice(&1_u16.to_le_bytes());
+    assert!(Page::decode(&bytes).is_err());
 }

@@ -1,0 +1,4838 @@
+{
+  "items": 1000,
+  "rounds": 3,
+  "profile": "dev, opt-level=0, debug assertions enabled",
+  "machine": "Linux-6.12.0-264.22.1.el10_3.x86_64-x86_64-with-glibc2.39",
+  "data_parent": "/dev/shm",
+  "minio_sha256": "190b95f074b747902c178f27b73a94a05aec9cf8f2c20872b0e23de6b12a5edd",
+  "harness_sha256": "2ce57cbb6496b9f9229db4893e2422e2891bd01e86dd1fb87e4521c7c2e67921",
+  "candidates": {
+    "before": {
+      "binary_sha256": "c09208b74a2b64ec1f001c181a2d8642f7f8ec00290d926771dfc395d166bc90"
+    },
+    "shared": {
+      "binary_sha256": "60131663c22522a597cbdd2076877bc1012f6d21e12122e4de62bebe336d0687"
+    }
+  },
+  "runs": [
+    {
+      "label": "before",
+      "round": 1,
+      "phases": [
+        {
+          "phase": "directory_create",
+          "start_us": 1796836019532071,
+          "end_us": 1796836033841857,
+          "seconds": 14.309786956,
+          "operations": 1000,
+          "s3": {
+            "requests": 328,
+            "methods": {
+              "GET root": 16,
+              "PUT page": 296,
+              "PUT root": 16
+            },
+            "statuses": {
+              "200": 312,
+              "304": 16
+            },
+            "request_seconds": 1.366322,
+            "latency_ms": {
+              "GET root": {
+                "mean": 2.63,
+                "max": 3.037
+              },
+              "PUT page": {
+                "mean": 4.249,
+                "max": 14.554
+              },
+              "PUT root": {
+                "mean": 4.161,
+                "max": 6.8
+              }
+            },
+            "detail": {
+              "GET root 304": 16,
+              "PUT page 200": 296,
+              "PUT root 200": 16
+            },
+            "root_put_attempts": 16,
+            "root_put_applied": 16,
+            "root_put_conflicts": 0,
+            "by_client": {
+              "0": {
+                "requests": 328,
+                "root_conflicts": 0
+              }
+            },
+            "response_bytes": 0,
+            "upload_bytes": 3197166,
+            "upload_bytes_by_category": {
+              "page": 3192639,
+              "root": 4527
+            }
+          }
+        },
+        {
+          "phase": "directory_point_insert",
+          "start_us": 1796836033841945,
+          "end_us": 1796836037616460,
+          "seconds": 3.774514677,
+          "operations": 32,
+          "s3": {
+            "requests": 299,
+            "methods": {
+              "GET root": 32,
+              "PUT page": 235,
+              "PUT root": 32
+            },
+            "statuses": {
+              "200": 267,
+              "304": 32
+            },
+            "request_seconds": 1.279044,
+            "latency_ms": {
+              "GET root": {
+                "mean": 2.892,
+                "max": 4.751
+              },
+              "PUT page": {
+                "mean": 4.487,
+                "max": 9.894
+              },
+              "PUT root": {
+                "mean": 4.127,
+                "max": 4.947
+              }
+            },
+            "detail": {
+              "GET root 304": 32,
+              "PUT page 200": 235,
+              "PUT root 200": 32
+            },
+            "root_put_attempts": 32,
+            "root_put_applied": 32,
+            "root_put_conflicts": 0,
+            "by_client": {
+              "0": {
+                "requests": 299,
+                "root_conflicts": 0
+              }
+            },
+            "response_bytes": 0,
+            "upload_bytes": 1829358,
+            "upload_bytes_by_category": {
+              "page": 1808014,
+              "root": 21344
+            }
+          }
+        },
+        {
+          "phase": "directory_delete",
+          "start_us": 1796836037616495,
+          "end_us": 1796836102392684,
+          "seconds": 64.776189357,
+          "operations": 500,
+          "s3": {
+            "requests": 4533,
+            "methods": {
+              "GET page": 6,
+              "GET root": 500,
+              "PUT page": 3527,
+              "PUT root": 500
+            },
+            "statuses": {
+              "200": 4033,
+              "304": 500
+            },
+            "request_seconds": 18.993133,
+            "latency_ms": {
+              "GET page": {
+                "mean": 3.59,
+                "max": 5.309
+              },
+              "GET root": {
+                "mean": 2.817,
+                "max": 18.157
+              },
+              "PUT page": {
+                "mean": 4.367,
+                "max": 26.454
+              },
+              "PUT root": {
+                "mean": 4.321,
+                "max": 25.35
+              }
+            },
+            "detail": {
+              "GET page 200": 6,
+              "GET root 304": 500,
+              "PUT page 200": 3527,
+              "PUT root 200": 500
+            },
+            "root_put_attempts": 500,
+            "root_put_applied": 500,
+            "root_put_conflicts": 0,
+            "by_client": {
+              "0": {
+                "requests": 4533,
+                "root_conflicts": 0
+              }
+            },
+            "response_bytes": 53179,
+            "upload_bytes": 29861133,
+            "upload_bytes_by_category": {
+              "page": 28097345,
+              "root": 1763788
+            }
+          }
+        },
+        {
+          "phase": "directory_cold_list",
+          "start_us": 1796836105927104,
+          "end_us": 1796836105981996,
+          "seconds": 0.054891251,
+          "operations": 532,
+          "s3": {
+            "requests": 2,
+            "methods": {
+              "GET page": 2
+            },
+            "statuses": {
+              "200": 2
+            },
+            "request_seconds": 0.005905,
+            "latency_ms": {
+              "GET page": {
+                "mean": 2.953,
+                "max": 3.053
+              }
+            },
+            "detail": {
+              "GET page 200": 2
+            },
+            "root_put_attempts": 0,
+            "root_put_applied": 0,
+            "root_put_conflicts": 0,
+            "by_client": {
+              "0": {
+                "requests": 2,
+                "root_conflicts": 0
+              }
+            },
+            "response_bytes": 21690,
+            "upload_bytes": 0,
+            "upload_bytes_by_category": {}
+          }
+        },
+        {
+          "phase": "directory_warm_list",
+          "start_us": 1796836105982019,
+          "end_us": 1796836106009778,
+          "seconds": 0.027758924,
+          "operations": 532,
+          "s3": {
+            "requests": 0,
+            "methods": {},
+            "statuses": {},
+            "request_seconds": 0,
+            "latency_ms": {},
+            "detail": {},
+            "root_put_attempts": 0,
+            "root_put_applied": 0,
+            "root_put_conflicts": 0,
+            "by_client": {},
+            "response_bytes": 0,
+            "upload_bytes": 0,
+            "upload_bytes_by_category": {}
+          }
+        },
+        {
+          "phase": "directory_cold_attributes",
+          "start_us": 1796836109166764,
+          "end_us": 1796836110557736,
+          "seconds": 1.39097147,
+          "operations": 532,
+          "s3": {
+            "requests": 34,
+            "methods": {
+              "GET page": 34
+            },
+            "statuses": {
+              "200": 34
+            },
+            "request_seconds": 0.102837,
+            "latency_ms": {
+              "GET page": {
+                "mean": 3.025,
+                "max": 3.845
+              }
+            },
+            "detail": {
+              "GET page 200": 34
+            },
+            "root_put_attempts": 0,
+            "root_put_applied": 0,
+            "root_put_conflicts": 0,
+            "by_client": {
+              "0": {
+                "requests": 34,
+                "root_conflicts": 0
+              }
+            },
+            "response_bytes": 359223,
+            "upload_bytes": 0,
+            "upload_bytes_by_category": {}
+          }
+        },
+        {
+          "phase": "file_index_build",
+          "start_us": 1796836110611282,
+          "end_us": 1796836112378212,
+          "seconds": 1.766930639,
+          "operations": 2048,
+          "s3": {
+            "requests": 28,
+            "methods": {
+              "GET root": 1,
+              "PUT pack": 2,
+              "PUT page": 8,
+              "PUT revision": 16,
+              "PUT root": 1
+            },
+            "statuses": {
+              "200": 27,
+              "304": 1
+            },
+            "request_seconds": 0.138884,
+            "latency_ms": {
+              "GET root": {
+                "mean": 1.797,
+                "max": 1.797
+              },
+              "PUT pack": {
+                "mean": 4.503,
+                "max": 4.874
+              },
+              "PUT page": {
+                "mean": 3.979,
+                "max": 5.737
+              },
+              "PUT revision": {
+                "mean": 5.707,
+                "max": 7.52
+              },
+              "PUT root": {
+                "mean": 4.933,
+                "max": 4.933
+              }
+            },
+            "detail": {
+              "GET root 304": 1,
+              "PUT pack 200": 2,
+              "PUT page 200": 8,
+              "PUT revision 200": 16,
+              "PUT root 200": 1
+            },
+            "root_put_attempts": 1,
+            "root_put_applied": 1,
+            "root_put_conflicts": 0,
+            "by_client": {
+              "0": {
+                "requests": 28,
+                "root_conflicts": 0
+              }
+            },
+            "response_bytes": 0,
+            "upload_bytes": 299462,
+            "upload_bytes_by_category": {
+              "pack": 83968,
+              "page": 59737,
+              "revision": 151560,
+              "root": 4197
+            }
+          }
+        },
+        {
+          "phase": "file_index_point_updates",
+          "start_us": 1796836112380808,
+          "end_us": 1796836121675655,
+          "seconds": 9.29484787,
+          "operations": 32,
+          "s3": {
+            "requests": 373,
+            "methods": {
+              "GET root": 32,
+              "PUT pack": 32,
+              "PUT page": 245,
+              "PUT revision": 32,
+              "PUT root": 32
+            },
+            "statuses": {
+              "200": 341,
+              "304": 32
+            },
+            "request_seconds": 1.478368,
+            "latency_ms": {
+              "GET root": {
+                "mean": 2.707,
+                "max": 4.108
+              },
+              "PUT pack": {
+                "mean": 3.456,
+                "max": 4.262
+              },
+              "PUT page": {
+                "mean": 4.183,
+                "max": 7.774
+              },
+              "PUT revision": {
+                "mean": 4.037,
+                "max": 4.776
+              },
+              "PUT root": {
+                "mean": 3.97,
+                "max": 5.067
+              }
+            },
+            "detail": {
+              "GET root 304": 32,
+              "PUT pack 200": 32,
+              "PUT page 200": 245,
+              "PUT revision 200": 32,
+              "PUT root 200": 32
+            },
+            "root_put_attempts": 32,
+            "root_put_applied": 32,
+            "root_put_conflicts": 0,
+            "by_client": {
+              "0": {
+                "requests": 373,
+                "root_conflicts": 0
+              }
+            },
+            "response_bytes": 0,
+            "upload_bytes": 2311977,
+            "upload_bytes_by_category": {
+              "pack": 1312,
+              "page": 1874077,
+              "revision": 302284,
+              "root": 134304
+            }
+          }
+        },
+        {
+          "phase": "file_index_cold_reads",
+          "start_us": 1796836125083280,
+          "end_us": 1796836126800081,
+          "seconds": 1.71680149,
+          "operations": 64,
+          "s3": {
+            "requests": 84,
+            "methods": {
+              "GET pack": 64,
+              "GET page": 4,
+              "GET revision": 16
+            },
+            "statuses": {
+              "200": 20,
+              "206": 64
+            },
+            "request_seconds": 0.263421,
+            "latency_ms": {
+              "GET pack": {
+                "mean": 3.165,
+                "max": 3.681
+              },
+              "GET page": {
+                "mean": 2.929,
+                "max": 3.362
+              },
+              "GET revision": {
+                "mean": 3.071,
+                "max": 3.303
+              }
+            },
+            "detail": {
+              "GET pack 206": 64,
+              "GET page 200": 4,
+              "GET revision 200": 16
+            },
+            "root_put_attempts": 0,
+            "root_put_applied": 0,
+            "root_put_conflicts": 0,
+            "by_client": {
+              "0": {
+                "requests": 84,
+                "root_conflicts": 0
+              }
+            },
+            "response_bytes": 192847,
+            "upload_bytes": 0,
+            "upload_bytes_by_category": {}
+          }
+        },
+        {
+          "phase": "file_index_truncate",
+          "start_us": 1796836126800117,
+          "end_us": 1796836127077780,
+          "seconds": 0.277663303,
+          "operations": 1792,
+          "s3": {
+            "requests": 8,
+            "methods": {
+              "GET root": 1,
+              "PUT page": 6,
+              "PUT root": 1
+            },
+            "statuses": {
+              "200": 7,
+              "304": 1
+            },
+            "request_seconds": 0.031119,
+            "latency_ms": {
+              "GET root": {
+                "mean": 2.768,
+                "max": 2.768
+              },
+              "PUT page": {
+                "mean": 4.021,
+                "max": 4.5
+              },
+              "PUT root": {
+                "mean": 4.227,
+                "max": 4.227
+              }
+            },
+            "detail": {
+              "GET root 304": 1,
+              "PUT page 200": 6,
+              "PUT root 200": 1
+            },
+            "root_put_attempts": 1,
+            "root_put_applied": 1,
+            "root_put_conflicts": 0,
+            "by_client": {
+              "0": {
+                "requests": 8,
+                "root_conflicts": 0
+              }
+            },
+            "response_bytes": 0,
+            "upload_bytes": 49023,
+            "upload_bytes_by_category": {
+              "page": 44826,
+              "root": 4197
+            }
+          }
+        },
+        {
+          "phase": "namespace_build",
+          "start_us": 1796836130580503,
+          "end_us": 1796836133192994,
+          "seconds": 2.612490625,
+          "operations": 1000,
+          "s3": {
+            "requests": 367,
+            "methods": {
+              "GET root": 16,
+              "PUT page": 85,
+              "PUT revision": 250,
+              "PUT root": 16
+            },
+            "statuses": {
+              "200": 351,
+              "304": 16
+            },
+            "request_seconds": 1.752388,
+            "latency_ms": {
+              "GET root": {
+                "mean": 2.597,
+                "max": 2.877
+              },
+              "PUT page": {
+                "mean": 4.167,
+                "max": 6.243
+              },
+              "PUT revision": {
+                "mean": 5.182,
+                "max": 9.213
+              },
+              "PUT root": {
+                "mean": 3.822,
+                "max": 4.111
+              }
+            },
+            "detail": {
+              "GET root 304": 16,
+              "PUT page 200": 85,
+              "PUT revision 200": 250,
+              "PUT root 200": 16
+            },
+            "root_put_attempts": 16,
+            "root_put_applied": 16,
+            "root_put_conflicts": 0,
+            "by_client": {
+              "0": {
+                "requests": 367,
+                "root_conflicts": 0
+              }
+            },
+            "response_bytes": 0,
+            "upload_bytes": 1927598,
+            "upload_bytes_by_category": {
+              "page": 899848,
+              "revision": 1024000,
+              "root": 3750
+            }
+          }
+        },
+        {
+          "phase": "namespace_point_updates",
+          "start_us": 1796836133202545,
+          "end_us": 1796836134904378,
+          "seconds": 1.701833138,
+          "operations": 32,
+          "s3": {
+            "requests": 172,
+            "methods": {
+              "GET root": 32,
+              "PUT page": 108,
+              "PUT root": 32
+            },
+            "statuses": {
+              "200": 140,
+              "304": 32
+            },
+            "request_seconds": 0.72509,
+            "latency_ms": {
+              "GET root": {
+                "mean": 2.611,
+                "max": 3.05
+              },
+              "PUT page": {
+                "mean": 4.829,
+                "max": 7.444
+              },
+              "PUT root": {
+                "mean": 3.75,
+                "max": 4.443
+              }
+            },
+            "detail": {
+              "GET root 304": 32,
+              "PUT page 200": 108,
+              "PUT root 200": 32
+            },
+            "root_put_attempts": 32,
+            "root_put_applied": 32,
+            "root_put_conflicts": 0,
+            "by_client": {
+              "0": {
+                "requests": 172,
+                "root_conflicts": 0
+              }
+            },
+            "response_bytes": 0,
+            "upload_bytes": 540511,
+            "upload_bytes_by_category": {
+              "page": 520723,
+              "root": 19788
+            }
+          }
+        },
+        {
+          "phase": "namespace_cold_scan",
+          "start_us": 1796836134904428,
+          "end_us": 1796836138690711,
+          "seconds": 3.786282991,
+          "operations": 1000,
+          "s3": {
+            "requests": 305,
+            "methods": {
+              "GET page": 62,
+              "GET revision": 242,
+              "GET root": 1
+            },
+            "statuses": {
+              "200": 304,
+              "304": 1
+            },
+            "request_seconds": 0.917352,
+            "latency_ms": {
+              "GET page": {
+                "mean": 2.994,
+                "max": 3.462
+              },
+              "GET revision": {
+                "mean": 3.013,
+                "max": 3.413
+              },
+              "GET root": {
+                "mean": 2.535,
+                "max": 2.535
+              }
+            },
+            "detail": {
+              "GET page 200": 62,
+              "GET revision 200": 242,
+              "GET root 304": 1
+            },
+            "root_put_attempts": 0,
+            "root_put_applied": 0,
+            "root_put_conflicts": 0,
+            "by_client": {
+              "0": {
+                "requests": 305,
+                "root_conflicts": 0
+              }
+            },
+            "response_bytes": 1687063,
+            "upload_bytes": 0,
+            "upload_bytes_by_category": {}
+          }
+        },
+        {
+          "phase": "namespace_delete",
+          "start_us": 1796836138690743,
+          "end_us": 1796836139360237,
+          "seconds": 0.669494336,
+          "operations": 750,
+          "s3": {
+            "requests": 54,
+            "methods": {
+              "GET root": 12,
+              "PUT page": 30,
+              "PUT root": 12
+            },
+            "statuses": {
+              "200": 42,
+              "304": 12
+            },
+            "request_seconds": 0.218025,
+            "latency_ms": {
+              "GET root": {
+                "mean": 2.577,
+                "max": 2.769
+              },
+              "PUT page": {
+                "mean": 4.695,
+                "max": 7.465
+              },
+              "PUT root": {
+                "mean": 3.853,
+                "max": 4.106
+              }
+            },
+            "detail": {
+              "GET root 304": 12,
+              "PUT page 200": 30,
+              "PUT root 200": 12
+            },
+            "root_put_attempts": 12,
+            "root_put_applied": 12,
+            "root_put_conflicts": 0,
+            "by_client": {
+              "0": {
+                "requests": 54,
+                "root_conflicts": 0
+              }
+            },
+            "response_bytes": 0,
+            "upload_bytes": 162653,
+            "upload_bytes_by_category": {
+              "page": 151006,
+              "root": 11647
+            }
+          }
+        }
+      ],
+      "verified": true,
+      "peak_rss_bytes": 112304128
+    },
+    {
+      "label": "shared",
+      "round": 1,
+      "phases": [
+        {
+          "phase": "directory_create",
+          "start_us": 1796836145528865,
+          "end_us": 1796836161993748,
+          "seconds": 16.464883394,
+          "operations": 1000,
+          "s3": {
+            "requests": 335,
+            "methods": {
+              "GET root": 16,
+              "PUT page": 288,
+              "PUT revision": 15,
+              "PUT root": 16
+            },
+            "statuses": {
+              "200": 319,
+              "304": 16
+            },
+            "request_seconds": 1.247808,
+            "latency_ms": {
+              "GET root": {
+                "mean": 2.518,
+                "max": 2.906
+              },
+              "PUT page": {
+                "mean": 3.788,
+                "max": 8.978
+              },
+              "PUT revision": {
+                "mean": 3.944,
+                "max": 4.614
+              },
+              "PUT root": {
+                "mean": 3.593,
+                "max": 3.864
+              }
+            },
+            "detail": {
+              "GET root 304": 16,
+              "PUT page 200": 288,
+              "PUT revision 200": 15,
+              "PUT root 200": 16
+            },
+            "root_put_attempts": 16,
+            "root_put_applied": 16,
+            "root_put_conflicts": 0,
+            "by_client": {
+              "0": {
+                "requests": 335,
+                "root_conflicts": 0
+              }
+            },
+            "response_bytes": 0,
+            "upload_bytes": 3234464,
+            "upload_bytes_by_category": {
+              "page": 3172173,
+              "revision": 57764,
+              "root": 4527
+            }
+          }
+        },
+        {
+          "phase": "directory_point_insert",
+          "start_us": 1796836161993789,
+          "end_us": 1796836165436994,
+          "seconds": 3.443205147,
+          "operations": 32,
+          "s3": {
+            "requests": 224,
+            "methods": {
+              "GET root": 32,
+              "PUT page": 145,
+              "PUT revision": 15,
+              "PUT root": 32
+            },
+            "statuses": {
+              "200": 192,
+              "304": 32
+            },
+            "request_seconds": 0.821213,
+            "latency_ms": {
+              "GET root": {
+                "mean": 2.711,
+                "max": 3.024
+              },
+              "PUT page": {
+                "mean": 3.829,
+                "max": 5.023
+              },
+              "PUT revision": {
+                "mean": 3.639,
+                "max": 3.815
+              },
+              "PUT root": {
+                "mean": 3.898,
+                "max": 4.395
+              }
+            },
+            "detail": {
+              "GET root 304": 32,
+              "PUT page 200": 145,
+              "PUT revision 200": 15,
+              "PUT root 200": 32
+            },
+            "root_put_attempts": 32,
+            "root_put_applied": 32,
+            "root_put_conflicts": 0,
+            "by_client": {
+              "0": {
+                "requests": 224,
+                "root_conflicts": 0
+              }
+            },
+            "response_bytes": 0,
+            "upload_bytes": 1564309,
+            "upload_bytes_by_category": {
+              "page": 1511683,
+              "revision": 31282,
+              "root": 21344
+            }
+          }
+        },
+        {
+          "phase": "directory_delete",
+          "start_us": 1796836165437033,
+          "end_us": 1796836221389419,
+          "seconds": 55.952386104,
+          "operations": 500,
+          "s3": {
+            "requests": 3202,
+            "methods": {
+              "GET root": 500,
+              "PUT page": 1745,
+              "PUT revision": 457,
+              "PUT root": 500
+            },
+            "statuses": {
+              "200": 2702,
+              "304": 500
+            },
+            "request_seconds": 11.242942,
+            "latency_ms": {
+              "GET root": {
+                "mean": 2.562,
+                "max": 5.135
+              },
+              "PUT page": {
+                "mean": 3.646,
+                "max": 11.205
+              },
+              "PUT revision": {
+                "mean": 3.594,
+                "max": 10.983
+              },
+              "PUT root": {
+                "mean": 3.916,
+                "max": 32.176
+              }
+            },
+            "detail": {
+              "GET root 304": 500,
+              "PUT page 200": 1745,
+              "PUT revision 200": 457,
+              "PUT root 200": 500
+            },
+            "root_put_attempts": 500,
+            "root_put_applied": 500,
+            "root_put_conflicts": 0,
+            "by_client": {
+              "0": {
+                "requests": 3202,
+                "root_conflicts": 0
+              }
+            },
+            "response_bytes": 0,
+            "upload_bytes": 20962213,
+            "upload_bytes_by_category": {
+              "page": 17805782,
+              "revision": 1392643,
+              "root": 1763788
+            }
+          }
+        },
+        {
+          "phase": "directory_cold_list",
+          "start_us": 1796836225278018,
+          "end_us": 1796836225343190,
+          "seconds": 0.065172569,
+          "operations": 532,
+          "s3": {
+            "requests": 6,
+            "methods": {
+              "GET revision": 6
+            },
+            "statuses": {
+              "200": 6
+            },
+            "request_seconds": 0.017903,
+            "latency_ms": {
+              "GET revision": {
+                "mean": 2.984,
+                "max": 3.253
+              }
+            },
+            "detail": {
+              "GET revision 200": 6
+            },
+            "root_put_attempts": 0,
+            "root_put_applied": 0,
+            "root_put_conflicts": 0,
+            "by_client": {
+              "0": {
+                "requests": 6,
+                "root_conflicts": 0
+              }
+            },
+            "response_bytes": 14780,
+            "upload_bytes": 0,
+            "upload_bytes_by_category": {}
+          }
+        },
+        {
+          "phase": "directory_warm_list",
+          "start_us": 1796836225343231,
+          "end_us": 1796836225373481,
+          "seconds": 0.030249965,
+          "operations": 532,
+          "s3": {
+            "requests": 0,
+            "methods": {},
+            "statuses": {},
+            "request_seconds": 0,
+            "latency_ms": {},
+            "detail": {},
+            "root_put_attempts": 0,
+            "root_put_applied": 0,
+            "root_put_conflicts": 0,
+            "by_client": {},
+            "response_bytes": 0,
+            "upload_bytes": 0,
+            "upload_bytes_by_category": {}
+          }
+        },
+        {
+          "phase": "directory_cold_attributes",
+          "start_us": 1796836228739027,
+          "end_us": 1796836230038090,
+          "seconds": 1.299062922,
+          "operations": 532,
+          "s3": {
+            "requests": 34,
+            "methods": {
+              "GET page": 28,
+              "GET revision": 6
+            },
+            "statuses": {
+              "200": 34
+            },
+            "request_seconds": 0.098444,
+            "latency_ms": {
+              "GET page": {
+                "mean": 2.936,
+                "max": 3.154
+              },
+              "GET revision": {
+                "mean": 2.704,
+                "max": 2.898
+              }
+            },
+            "detail": {
+              "GET page 200": 28,
+              "GET revision 200": 6
+            },
+            "root_put_attempts": 0,
+            "root_put_applied": 0,
+            "root_put_conflicts": 0,
+            "by_client": {
+              "0": {
+                "requests": 34,
+                "root_conflicts": 0
+              }
+            },
+            "response_bytes": 356026,
+            "upload_bytes": 0,
+            "upload_bytes_by_category": {}
+          }
+        },
+        {
+          "phase": "file_index_build",
+          "start_us": 1796836230089823,
+          "end_us": 1796836231849134,
+          "seconds": 1.75931152,
+          "operations": 2048,
+          "s3": {
+            "requests": 23,
+            "methods": {
+              "GET root": 1,
+              "PUT pack": 2,
+              "PUT page": 3,
+              "PUT revision": 16,
+              "PUT root": 1
+            },
+            "statuses": {
+              "200": 22,
+              "304": 1
+            },
+            "request_seconds": 0.099291,
+            "latency_ms": {
+              "GET root": {
+                "mean": 2.575,
+                "max": 2.575
+              },
+              "PUT pack": {
+                "mean": 4.345,
+                "max": 4.999
+              },
+              "PUT page": {
+                "mean": 3.603,
+                "max": 3.668
+              },
+              "PUT revision": {
+                "mean": 4.584,
+                "max": 5.801
+              },
+              "PUT root": {
+                "mean": 3.882,
+                "max": 3.882
+              }
+            },
+            "detail": {
+              "GET root 304": 1,
+              "PUT pack 200": 2,
+              "PUT page 200": 3,
+              "PUT revision 200": 16,
+              "PUT root 200": 1
+            },
+            "root_put_attempts": 1,
+            "root_put_applied": 1,
+            "root_put_conflicts": 0,
+            "by_client": {
+              "0": {
+                "requests": 23,
+                "root_conflicts": 0
+              }
+            },
+            "response_bytes": 0,
+            "upload_bytes": 273891,
+            "upload_bytes_by_category": {
+              "pack": 83968,
+              "page": 34166,
+              "revision": 151560,
+              "root": 4197
+            }
+          }
+        },
+        {
+          "phase": "file_index_point_updates",
+          "start_us": 1796836231851275,
+          "end_us": 1796836240161708,
+          "seconds": 8.310433443,
+          "operations": 32,
+          "s3": {
+            "requests": 229,
+            "methods": {
+              "GET root": 32,
+              "PUT pack": 32,
+              "PUT page": 101,
+              "PUT revision": 32,
+              "PUT root": 32
+            },
+            "statuses": {
+              "200": 197,
+              "304": 32
+            },
+            "request_seconds": 0.795987,
+            "latency_ms": {
+              "GET root": {
+                "mean": 2.557,
+                "max": 2.937
+              },
+              "PUT pack": {
+                "mean": 3.3,
+                "max": 3.75
+              },
+              "PUT page": {
+                "mean": 3.617,
+                "max": 4.466
+              },
+              "PUT revision": {
+                "mean": 3.802,
+                "max": 4.277
+              },
+              "PUT root": {
+                "mean": 3.799,
+                "max": 4.404
+              }
+            },
+            "detail": {
+              "GET root 304": 32,
+              "PUT pack 200": 32,
+              "PUT page 200": 101,
+              "PUT revision 200": 32,
+              "PUT root 200": 32
+            },
+            "root_put_attempts": 32,
+            "root_put_applied": 32,
+            "root_put_conflicts": 0,
+            "by_client": {
+              "0": {
+                "requests": 229,
+                "root_conflicts": 0
+              }
+            },
+            "response_bytes": 0,
+            "upload_bytes": 1532343,
+            "upload_bytes_by_category": {
+              "pack": 1312,
+              "page": 1094443,
+              "revision": 302284,
+              "root": 134304
+            }
+          }
+        },
+        {
+          "phase": "file_index_cold_reads",
+          "start_us": 1796836243585086,
+          "end_us": 1796836245270641,
+          "seconds": 1.685555557,
+          "operations": 64,
+          "s3": {
+            "requests": 81,
+            "methods": {
+              "GET pack": 64,
+              "GET page": 1,
+              "GET revision": 16
+            },
+            "statuses": {
+              "200": 17,
+              "206": 64
+            },
+            "request_seconds": 0.246298,
+            "latency_ms": {
+              "GET pack": {
+                "mean": 3.047,
+                "max": 3.68
+              },
+              "GET page": {
+                "mean": 2.815,
+                "max": 2.815
+              },
+              "GET revision": {
+                "mean": 3.031,
+                "max": 3.331
+              }
+            },
+            "detail": {
+              "GET pack 206": 64,
+              "GET page 200": 1,
+              "GET revision 200": 16
+            },
+            "root_put_attempts": 0,
+            "root_put_applied": 0,
+            "root_put_conflicts": 0,
+            "by_client": {
+              "0": {
+                "requests": 81,
+                "root_conflicts": 0
+              }
+            },
+            "response_bytes": 166851,
+            "upload_bytes": 0,
+            "upload_bytes_by_category": {}
+          }
+        },
+        {
+          "phase": "file_index_truncate",
+          "start_us": 1796836245270703,
+          "end_us": 1796836245499275,
+          "seconds": 0.228572385,
+          "operations": 1792,
+          "s3": {
+            "requests": 4,
+            "methods": {
+              "GET root": 1,
+              "PUT page": 2,
+              "PUT root": 1
+            },
+            "statuses": {
+              "200": 3,
+              "304": 1
+            },
+            "request_seconds": 0.014368,
+            "latency_ms": {
+              "GET root": {
+                "mean": 2.944,
+                "max": 2.944
+              },
+              "PUT page": {
+                "mean": 3.786,
+                "max": 4.01
+              },
+              "PUT root": {
+                "mean": 3.852,
+                "max": 3.852
+              }
+            },
+            "detail": {
+              "GET root 304": 1,
+              "PUT page 200": 2,
+              "PUT root 200": 1
+            },
+            "root_put_attempts": 1,
+            "root_put_applied": 1,
+            "root_put_conflicts": 0,
+            "by_client": {
+              "0": {
+                "requests": 4,
+                "root_conflicts": 0
+              }
+            },
+            "response_bytes": 0,
+            "upload_bytes": 23681,
+            "upload_bytes_by_category": {
+              "page": 19484,
+              "root": 4197
+            }
+          }
+        },
+        {
+          "phase": "namespace_build",
+          "start_us": 1796836248978653,
+          "end_us": 1796836251619446,
+          "seconds": 2.640792979,
+          "operations": 1000,
+          "s3": {
+            "requests": 360,
+            "methods": {
+              "GET root": 16,
+              "PUT page": 78,
+              "PUT revision": 250,
+              "PUT root": 16
+            },
+            "statuses": {
+              "200": 344,
+              "304": 16
+            },
+            "request_seconds": 1.635376,
+            "latency_ms": {
+              "GET root": {
+                "mean": 2.531,
+                "max": 2.942
+              },
+              "PUT page": {
+                "mean": 3.733,
+                "max": 5.258
+              },
+              "PUT revision": {
+                "mean": 4.982,
+                "max": 8.564
+              },
+              "PUT root": {
+                "mean": 3.645,
+                "max": 3.89
+              }
+            },
+            "detail": {
+              "GET root 304": 16,
+              "PUT page 200": 78,
+              "PUT revision 200": 250,
+              "PUT root 200": 16
+            },
+            "root_put_attempts": 16,
+            "root_put_applied": 16,
+            "root_put_conflicts": 0,
+            "by_client": {
+              "0": {
+                "requests": 360,
+                "root_conflicts": 0
+              }
+            },
+            "response_bytes": 0,
+            "upload_bytes": 1894077,
+            "upload_bytes_by_category": {
+              "page": 866321,
+              "revision": 1024000,
+              "root": 3756
+            }
+          }
+        },
+        {
+          "phase": "namespace_point_updates",
+          "start_us": 1796836251628565,
+          "end_us": 1796836253374595,
+          "seconds": 1.74603033,
+          "operations": 32,
+          "s3": {
+            "requests": 146,
+            "methods": {
+              "GET root": 32,
+              "PUT page": 82,
+              "PUT root": 32
+            },
+            "statuses": {
+              "200": 114,
+              "304": 32
+            },
+            "request_seconds": 0.531528,
+            "latency_ms": {
+              "GET root": {
+                "mean": 2.602,
+                "max": 3.009
+              },
+              "PUT page": {
+                "mean": 3.971,
+                "max": 6.2
+              },
+              "PUT root": {
+                "mean": 3.834,
+                "max": 4.697
+              }
+            },
+            "detail": {
+              "GET root 304": 32,
+              "PUT page 200": 82,
+              "PUT root 200": 32
+            },
+            "root_put_attempts": 32,
+            "root_put_applied": 32,
+            "root_put_conflicts": 0,
+            "by_client": {
+              "0": {
+                "requests": 146,
+                "root_conflicts": 0
+              }
+            },
+            "response_bytes": 0,
+            "upload_bytes": 588147,
+            "upload_bytes_by_category": {
+              "page": 568339,
+              "root": 19808
+            }
+          }
+        },
+        {
+          "phase": "namespace_cold_scan",
+          "start_us": 1796836253374648,
+          "end_us": 1796836257254303,
+          "seconds": 3.8796559520000002,
+          "operations": 1000,
+          "s3": {
+            "requests": 309,
+            "methods": {
+              "GET page": 66,
+              "GET revision": 242,
+              "GET root": 1
+            },
+            "statuses": {
+              "200": 308,
+              "304": 1
+            },
+            "request_seconds": 0.934361,
+            "latency_ms": {
+              "GET page": {
+                "mean": 2.998,
+                "max": 4.236
+              },
+              "GET revision": {
+                "mean": 3.033,
+                "max": 3.646
+              },
+              "GET root": {
+                "mean": 2.44,
+                "max": 2.44
+              }
+            },
+            "detail": {
+              "GET page 200": 66,
+              "GET revision 200": 242,
+              "GET root 304": 1
+            },
+            "root_put_attempts": 0,
+            "root_put_applied": 0,
+            "root_put_conflicts": 0,
+            "by_client": {
+              "0": {
+                "requests": 309,
+                "root_conflicts": 0
+              }
+            },
+            "response_bytes": 1687547,
+            "upload_bytes": 0,
+            "upload_bytes_by_category": {}
+          }
+        },
+        {
+          "phase": "namespace_delete",
+          "start_us": 1796836257254340,
+          "end_us": 1796836257896807,
+          "seconds": 0.642467372,
+          "operations": 750,
+          "s3": {
+            "requests": 48,
+            "methods": {
+              "GET root": 12,
+              "PUT page": 24,
+              "PUT root": 12
+            },
+            "statuses": {
+              "200": 36,
+              "304": 12
+            },
+            "request_seconds": 0.182181,
+            "latency_ms": {
+              "GET root": {
+                "mean": 2.713,
+                "max": 2.879
+              },
+              "PUT page": {
+                "mean": 4.271,
+                "max": 5.744
+              },
+              "PUT root": {
+                "mean": 3.926,
+                "max": 4.419
+              }
+            },
+            "detail": {
+              "GET root 304": 12,
+              "PUT page 200": 24,
+              "PUT root 200": 12
+            },
+            "root_put_attempts": 12,
+            "root_put_applied": 12,
+            "root_put_conflicts": 0,
+            "by_client": {
+              "0": {
+                "requests": 48,
+                "root_conflicts": 0
+              }
+            },
+            "response_bytes": 0,
+            "upload_bytes": 151596,
+            "upload_bytes_by_category": {
+              "page": 139944,
+              "root": 11652
+            }
+          }
+        }
+      ],
+      "verified": true,
+      "peak_rss_bytes": 113205248
+    },
+    {
+      "label": "shared",
+      "round": 2,
+      "phases": [
+        {
+          "phase": "directory_create",
+          "start_us": 1796836263497257,
+          "end_us": 1796836280386535,
+          "seconds": 16.889278852,
+          "operations": 1000,
+          "s3": {
+            "requests": 330,
+            "methods": {
+              "GET root": 16,
+              "PUT page": 283,
+              "PUT revision": 15,
+              "PUT root": 16
+            },
+            "statuses": {
+              "200": 314,
+              "304": 16
+            },
+            "request_seconds": 1.252649,
+            "latency_ms": {
+              "GET root": {
+                "mean": 2.53,
+                "max": 2.954
+              },
+              "PUT page": {
+                "mean": 3.842,
+                "max": 7.028
+              },
+              "PUT revision": {
+                "mean": 4.07,
+                "max": 4.969
+              },
+              "PUT root": {
+                "mean": 3.991,
+                "max": 8.963
+              }
+            },
+            "detail": {
+              "GET root 304": 16,
+              "PUT page 200": 283,
+              "PUT revision 200": 15,
+              "PUT root 200": 16
+            },
+            "root_put_attempts": 16,
+            "root_put_applied": 16,
+            "root_put_conflicts": 0,
+            "by_client": {
+              "0": {
+                "requests": 330,
+                "root_conflicts": 0
+              }
+            },
+            "response_bytes": 0,
+            "upload_bytes": 3166973,
+            "upload_bytes_by_category": {
+              "page": 3104682,
+              "revision": 57764,
+              "root": 4527
+            }
+          }
+        },
+        {
+          "phase": "directory_point_insert",
+          "start_us": 1796836280386578,
+          "end_us": 1796836284047220,
+          "seconds": 3.660642005,
+          "operations": 32,
+          "s3": {
+            "requests": 232,
+            "methods": {
+              "GET root": 32,
+              "PUT page": 153,
+              "PUT revision": 15,
+              "PUT root": 32
+            },
+            "statuses": {
+              "200": 200,
+              "304": 32
+            },
+            "request_seconds": 0.868475,
+            "latency_ms": {
+              "GET root": {
+                "mean": 2.737,
+                "max": 3.075
+              },
+              "PUT page": {
+                "mean": 3.896,
+                "max": 4.837
+              },
+              "PUT revision": {
+                "mean": 3.75,
+                "max": 4.513
+              },
+              "PUT root": {
+                "mean": 4.017,
+                "max": 4.735
+              }
+            },
+            "detail": {
+              "GET root 304": 32,
+              "PUT page 200": 153,
+              "PUT revision 200": 15,
+              "PUT root 200": 32
+            },
+            "root_put_attempts": 32,
+            "root_put_applied": 32,
+            "root_put_conflicts": 0,
+            "by_client": {
+              "0": {
+                "requests": 232,
+                "root_conflicts": 0
+              }
+            },
+            "response_bytes": 0,
+            "upload_bytes": 1751569,
+            "upload_bytes_by_category": {
+              "page": 1698943,
+              "revision": 31282,
+              "root": 21344
+            }
+          }
+        },
+        {
+          "phase": "directory_delete",
+          "start_us": 1796836284047258,
+          "end_us": 1796836342808486,
+          "seconds": 58.761228505,
+          "operations": 500,
+          "s3": {
+            "requests": 3293,
+            "methods": {
+              "GET page": 1,
+              "GET root": 500,
+              "PUT page": 1835,
+              "PUT revision": 457,
+              "PUT root": 500
+            },
+            "statuses": {
+              "200": 2793,
+              "304": 500
+            },
+            "request_seconds": 11.935104,
+            "latency_ms": {
+              "GET page": {
+                "mean": 3.757,
+                "max": 3.757
+              },
+              "GET root": {
+                "mean": 2.667,
+                "max": 13.676
+              },
+              "PUT page": {
+                "mean": 3.762,
+                "max": 16.841
+              },
+              "PUT revision": {
+                "mean": 3.658,
+                "max": 12.533
+              },
+              "PUT root": {
+                "mean": 4.046,
+                "max": 26.109
+              }
+            },
+            "detail": {
+              "GET page 200": 1,
+              "GET root 304": 500,
+              "PUT page 200": 1835,
+              "PUT revision 200": 457,
+              "PUT root 200": 500
+            },
+            "root_put_attempts": 500,
+            "root_put_applied": 500,
+            "root_put_conflicts": 0,
+            "by_client": {
+              "0": {
+                "requests": 3293,
+                "root_conflicts": 0
+              }
+            },
+            "response_bytes": 8399,
+            "upload_bytes": 23243278,
+            "upload_bytes_by_category": {
+              "page": 20086847,
+              "revision": 1392643,
+              "root": 1763788
+            }
+          }
+        },
+        {
+          "phase": "directory_cold_list",
+          "start_us": 1796836346300577,
+          "end_us": 1796836346353585,
+          "seconds": 0.05300888,
+          "operations": 532,
+          "s3": {
+            "requests": 6,
+            "methods": {
+              "GET revision": 6
+            },
+            "statuses": {
+              "200": 6
+            },
+            "request_seconds": 0.017684,
+            "latency_ms": {
+              "GET revision": {
+                "mean": 2.947,
+                "max": 3.197
+              }
+            },
+            "detail": {
+              "GET revision 200": 6
+            },
+            "root_put_attempts": 0,
+            "root_put_applied": 0,
+            "root_put_conflicts": 0,
+            "by_client": {
+              "0": {
+                "requests": 6,
+                "root_conflicts": 0
+              }
+            },
+            "response_bytes": 14780,
+            "upload_bytes": 0,
+            "upload_bytes_by_category": {}
+          }
+        },
+        {
+          "phase": "directory_warm_list",
+          "start_us": 1796836346353621,
+          "end_us": 1796836346366339,
+          "seconds": 0.012717913,
+          "operations": 532,
+          "s3": {
+            "requests": 0,
+            "methods": {},
+            "statuses": {},
+            "request_seconds": 0,
+            "latency_ms": {},
+            "detail": {},
+            "root_put_attempts": 0,
+            "root_put_applied": 0,
+            "root_put_conflicts": 0,
+            "by_client": {},
+            "response_bytes": 0,
+            "upload_bytes": 0,
+            "upload_bytes_by_category": {}
+          }
+        },
+        {
+          "phase": "directory_cold_attributes",
+          "start_us": 1796836349722658,
+          "end_us": 1796836350980188,
+          "seconds": 1.257530355,
+          "operations": 532,
+          "s3": {
+            "requests": 37,
+            "methods": {
+              "GET page": 31,
+              "GET revision": 6
+            },
+            "statuses": {
+              "200": 37
+            },
+            "request_seconds": 0.109694,
+            "latency_ms": {
+              "GET page": {
+                "mean": 2.958,
+                "max": 3.426
+              },
+              "GET revision": {
+                "mean": 2.997,
+                "max": 3.338
+              }
+            },
+            "detail": {
+              "GET page 200": 31,
+              "GET revision 200": 6
+            },
+            "root_put_attempts": 0,
+            "root_put_applied": 0,
+            "root_put_conflicts": 0,
+            "by_client": {
+              "0": {
+                "requests": 37,
+                "root_conflicts": 0
+              }
+            },
+            "response_bytes": 364390,
+            "upload_bytes": 0,
+            "upload_bytes_by_category": {}
+          }
+        },
+        {
+          "phase": "file_index_build",
+          "start_us": 1796836351029147,
+          "end_us": 1796836352636459,
+          "seconds": 1.6073129320000001,
+          "operations": 2048,
+          "s3": {
+            "requests": 23,
+            "methods": {
+              "GET root": 1,
+              "PUT pack": 2,
+              "PUT page": 3,
+              "PUT revision": 16,
+              "PUT root": 1
+            },
+            "statuses": {
+              "200": 22,
+              "304": 1
+            },
+            "request_seconds": 0.098841,
+            "latency_ms": {
+              "GET root": {
+                "mean": 2.504,
+                "max": 2.504
+              },
+              "PUT pack": {
+                "mean": 4.358,
+                "max": 5.422
+              },
+              "PUT page": {
+                "mean": 3.919,
+                "max": 4.277
+              },
+              "PUT revision": {
+                "mean": 4.492,
+                "max": 7.968
+              },
+              "PUT root": {
+                "mean": 3.997,
+                "max": 3.997
+              }
+            },
+            "detail": {
+              "GET root 304": 1,
+              "PUT pack 200": 2,
+              "PUT page 200": 3,
+              "PUT revision 200": 16,
+              "PUT root 200": 1
+            },
+            "root_put_attempts": 1,
+            "root_put_applied": 1,
+            "root_put_conflicts": 0,
+            "by_client": {
+              "0": {
+                "requests": 23,
+                "root_conflicts": 0
+              }
+            },
+            "response_bytes": 0,
+            "upload_bytes": 279288,
+            "upload_bytes_by_category": {
+              "pack": 83968,
+              "page": 39563,
+              "revision": 151560,
+              "root": 4197
+            }
+          }
+        },
+        {
+          "phase": "file_index_point_updates",
+          "start_us": 1796836352638233,
+          "end_us": 1796836361021694,
+          "seconds": 8.38346288,
+          "operations": 32,
+          "s3": {
+            "requests": 254,
+            "methods": {
+              "GET root": 32,
+              "PUT pack": 32,
+              "PUT page": 126,
+              "PUT revision": 32,
+              "PUT root": 32
+            },
+            "statuses": {
+              "200": 222,
+              "304": 32
+            },
+            "request_seconds": 0.909156,
+            "latency_ms": {
+              "GET root": {
+                "mean": 2.69,
+                "max": 3.28
+              },
+              "PUT pack": {
+                "mean": 3.369,
+                "max": 4.032
+              },
+              "PUT page": {
+                "mean": 3.706,
+                "max": 4.606
+              },
+              "PUT revision": {
+                "mean": 3.845,
+                "max": 4.831
+              },
+              "PUT root": {
+                "mean": 3.915,
+                "max": 4.378
+              }
+            },
+            "detail": {
+              "GET root 304": 32,
+              "PUT pack 200": 32,
+              "PUT page 200": 126,
+              "PUT revision 200": 32,
+              "PUT root 200": 32
+            },
+            "root_put_attempts": 32,
+            "root_put_applied": 32,
+            "root_put_conflicts": 0,
+            "by_client": {
+              "0": {
+                "requests": 254,
+                "root_conflicts": 0
+              }
+            },
+            "response_bytes": 0,
+            "upload_bytes": 1701418,
+            "upload_bytes_by_category": {
+              "pack": 1312,
+              "page": 1263518,
+              "revision": 302284,
+              "root": 134304
+            }
+          }
+        },
+        {
+          "phase": "file_index_cold_reads",
+          "start_us": 1796836364341952,
+          "end_us": 1796836366049578,
+          "seconds": 1.7076266549999999,
+          "operations": 64,
+          "s3": {
+            "requests": 82,
+            "methods": {
+              "GET pack": 64,
+              "GET page": 2,
+              "GET revision": 16
+            },
+            "statuses": {
+              "200": 18,
+              "206": 64
+            },
+            "request_seconds": 0.250892,
+            "latency_ms": {
+              "GET pack": {
+                "mean": 3.102,
+                "max": 3.516
+              },
+              "GET page": {
+                "mean": 2.891,
+                "max": 2.909
+              },
+              "GET revision": {
+                "mean": 2.912,
+                "max": 3.159
+              }
+            },
+            "detail": {
+              "GET pack 206": 64,
+              "GET page 200": 2,
+              "GET revision 200": 16
+            },
+            "root_put_attempts": 0,
+            "root_put_applied": 0,
+            "root_put_conflicts": 0,
+            "by_client": {
+              "0": {
+                "requests": 82,
+                "root_conflicts": 0
+              }
+            },
+            "response_bytes": 173137,
+            "upload_bytes": 0,
+            "upload_bytes_by_category": {}
+          }
+        },
+        {
+          "phase": "file_index_truncate",
+          "start_us": 1796836366049615,
+          "end_us": 1796836366332438,
+          "seconds": 0.282823702,
+          "operations": 1792,
+          "s3": {
+            "requests": 5,
+            "methods": {
+              "GET root": 1,
+              "PUT page": 3,
+              "PUT root": 1
+            },
+            "statuses": {
+              "200": 4,
+              "304": 1
+            },
+            "request_seconds": 0.017913,
+            "latency_ms": {
+              "GET root": {
+                "mean": 2.688,
+                "max": 2.688
+              },
+              "PUT page": {
+                "mean": 3.729,
+                "max": 3.967
+              },
+              "PUT root": {
+                "mean": 4.037,
+                "max": 4.037
+              }
+            },
+            "detail": {
+              "GET root 304": 1,
+              "PUT page 200": 3,
+              "PUT root 200": 1
+            },
+            "root_put_attempts": 1,
+            "root_put_applied": 1,
+            "root_put_conflicts": 0,
+            "by_client": {
+              "0": {
+                "requests": 5,
+                "root_conflicts": 0
+              }
+            },
+            "response_bytes": 0,
+            "upload_bytes": 29305,
+            "upload_bytes_by_category": {
+              "page": 25108,
+              "root": 4197
+            }
+          }
+        },
+        {
+          "phase": "namespace_build",
+          "start_us": 1796836370021314,
+          "end_us": 1796836372723525,
+          "seconds": 2.70221139,
+          "operations": 1000,
+          "s3": {
+            "requests": 360,
+            "methods": {
+              "GET root": 16,
+              "PUT page": 78,
+              "PUT revision": 250,
+              "PUT root": 16
+            },
+            "statuses": {
+              "200": 344,
+              "304": 16
+            },
+            "request_seconds": 1.69954,
+            "latency_ms": {
+              "GET root": {
+                "mean": 2.616,
+                "max": 3.092
+              },
+              "PUT page": {
+                "mean": 3.793,
+                "max": 5.494
+              },
+              "PUT revision": {
+                "mean": 5.206,
+                "max": 11.217
+              },
+              "PUT root": {
+                "mean": 3.773,
+                "max": 4.063
+              }
+            },
+            "detail": {
+              "GET root 304": 16,
+              "PUT page 200": 78,
+              "PUT revision 200": 250,
+              "PUT root 200": 16
+            },
+            "root_put_attempts": 16,
+            "root_put_applied": 16,
+            "root_put_conflicts": 0,
+            "by_client": {
+              "0": {
+                "requests": 360,
+                "root_conflicts": 0
+              }
+            },
+            "response_bytes": 0,
+            "upload_bytes": 1894077,
+            "upload_bytes_by_category": {
+              "page": 866321,
+              "revision": 1024000,
+              "root": 3756
+            }
+          }
+        },
+        {
+          "phase": "namespace_point_updates",
+          "start_us": 1796836372732999,
+          "end_us": 1796836374454473,
+          "seconds": 1.721473908,
+          "operations": 32,
+          "s3": {
+            "requests": 146,
+            "methods": {
+              "GET root": 32,
+              "PUT page": 82,
+              "PUT root": 32
+            },
+            "statuses": {
+              "200": 114,
+              "304": 32
+            },
+            "request_seconds": 0.54814,
+            "latency_ms": {
+              "GET root": {
+                "mean": 2.81,
+                "max": 5.623
+              },
+              "PUT page": {
+                "mean": 4.059,
+                "max": 6.694
+              },
+              "PUT root": {
+                "mean": 3.92,
+                "max": 4.578
+              }
+            },
+            "detail": {
+              "GET root 304": 32,
+              "PUT page 200": 82,
+              "PUT root 200": 32
+            },
+            "root_put_attempts": 32,
+            "root_put_applied": 32,
+            "root_put_conflicts": 0,
+            "by_client": {
+              "0": {
+                "requests": 146,
+                "root_conflicts": 0
+              }
+            },
+            "response_bytes": 0,
+            "upload_bytes": 588147,
+            "upload_bytes_by_category": {
+              "page": 568339,
+              "root": 19808
+            }
+          }
+        },
+        {
+          "phase": "namespace_cold_scan",
+          "start_us": 1796836374454540,
+          "end_us": 1796836378399074,
+          "seconds": 3.944534489,
+          "operations": 1000,
+          "s3": {
+            "requests": 309,
+            "methods": {
+              "GET page": 66,
+              "GET revision": 242,
+              "GET root": 1
+            },
+            "statuses": {
+              "200": 308,
+              "304": 1
+            },
+            "request_seconds": 0.992179,
+            "latency_ms": {
+              "GET page": {
+                "mean": 3.194,
+                "max": 3.602
+              },
+              "GET revision": {
+                "mean": 3.219,
+                "max": 3.896
+              },
+              "GET root": {
+                "mean": 2.464,
+                "max": 2.464
+              }
+            },
+            "detail": {
+              "GET page 200": 66,
+              "GET revision 200": 242,
+              "GET root 304": 1
+            },
+            "root_put_attempts": 0,
+            "root_put_applied": 0,
+            "root_put_conflicts": 0,
+            "by_client": {
+              "0": {
+                "requests": 309,
+                "root_conflicts": 0
+              }
+            },
+            "response_bytes": 1687547,
+            "upload_bytes": 0,
+            "upload_bytes_by_category": {}
+          }
+        },
+        {
+          "phase": "namespace_delete",
+          "start_us": 1796836378399123,
+          "end_us": 1796836379050144,
+          "seconds": 0.651021087,
+          "operations": 750,
+          "s3": {
+            "requests": 48,
+            "methods": {
+              "GET root": 12,
+              "PUT page": 24,
+              "PUT root": 12
+            },
+            "statuses": {
+              "200": 36,
+              "304": 12
+            },
+            "request_seconds": 0.185362,
+            "latency_ms": {
+              "GET root": {
+                "mean": 2.725,
+                "max": 3.047
+              },
+              "PUT page": {
+                "mean": 4.347,
+                "max": 5.974
+              },
+              "PUT root": {
+                "mean": 4.028,
+                "max": 4.41
+              }
+            },
+            "detail": {
+              "GET root 304": 12,
+              "PUT page 200": 24,
+              "PUT root 200": 12
+            },
+            "root_put_attempts": 12,
+            "root_put_applied": 12,
+            "root_put_conflicts": 0,
+            "by_client": {
+              "0": {
+                "requests": 48,
+                "root_conflicts": 0
+              }
+            },
+            "response_bytes": 0,
+            "upload_bytes": 151596,
+            "upload_bytes_by_category": {
+              "page": 139944,
+              "root": 11652
+            }
+          }
+        }
+      ],
+      "verified": true,
+      "peak_rss_bytes": 113590272
+    },
+    {
+      "label": "before",
+      "round": 2,
+      "phases": [
+        {
+          "phase": "directory_create",
+          "start_us": 1796836384633347,
+          "end_us": 1796836399517340,
+          "seconds": 14.883992271,
+          "operations": 1000,
+          "s3": {
+            "requests": 330,
+            "methods": {
+              "GET root": 16,
+              "PUT page": 298,
+              "PUT root": 16
+            },
+            "statuses": {
+              "200": 314,
+              "304": 16
+            },
+            "request_seconds": 1.383432,
+            "latency_ms": {
+              "GET root": {
+                "mean": 4.152,
+                "max": 24.374
+              },
+              "PUT page": {
+                "mean": 4.125,
+                "max": 14.078
+              },
+              "PUT root": {
+                "mean": 5.484,
+                "max": 29.847
+              }
+            },
+            "detail": {
+              "GET root 304": 16,
+              "PUT page 200": 298,
+              "PUT root 200": 16
+            },
+            "root_put_attempts": 16,
+            "root_put_applied": 16,
+            "root_put_conflicts": 0,
+            "by_client": {
+              "0": {
+                "requests": 330,
+                "root_conflicts": 0
+              }
+            },
+            "response_bytes": 0,
+            "upload_bytes": 3195456,
+            "upload_bytes_by_category": {
+              "page": 3190929,
+              "root": 4527
+            }
+          }
+        },
+        {
+          "phase": "directory_point_insert",
+          "start_us": 1796836399517403,
+          "end_us": 1796836403380243,
+          "seconds": 3.862840086,
+          "operations": 32,
+          "s3": {
+            "requests": 300,
+            "methods": {
+              "GET root": 32,
+              "PUT page": 236,
+              "PUT root": 32
+            },
+            "statuses": {
+              "200": 268,
+              "304": 32
+            },
+            "request_seconds": 1.273946,
+            "latency_ms": {
+              "GET root": {
+                "mean": 2.756,
+                "max": 3.153
+              },
+              "PUT page": {
+                "mean": 4.487,
+                "max": 7.474
+              },
+              "PUT root": {
+                "mean": 3.961,
+                "max": 4.77
+              }
+            },
+            "detail": {
+              "GET root 304": 32,
+              "PUT page 200": 236,
+              "PUT root 200": 32
+            },
+            "root_put_attempts": 32,
+            "root_put_applied": 32,
+            "root_put_conflicts": 0,
+            "by_client": {
+              "0": {
+                "requests": 300,
+                "root_conflicts": 0
+              }
+            },
+            "response_bytes": 0,
+            "upload_bytes": 1976477,
+            "upload_bytes_by_category": {
+              "page": 1955133,
+              "root": 21344
+            }
+          }
+        },
+        {
+          "phase": "directory_delete",
+          "start_us": 1796836403380315,
+          "end_us": 1796836469283216,
+          "seconds": 65.9029009,
+          "operations": 500,
+          "s3": {
+            "requests": 4618,
+            "methods": {
+              "GET page": 4,
+              "GET root": 500,
+              "PUT page": 3614,
+              "PUT root": 500
+            },
+            "statuses": {
+              "200": 4118,
+              "304": 500
+            },
+            "request_seconds": 18.851146,
+            "latency_ms": {
+              "GET page": {
+                "mean": 3.312,
+                "max": 3.889
+              },
+              "GET root": {
+                "mean": 2.726,
+                "max": 18.267
+              },
+              "PUT page": {
+                "mean": 4.269,
+                "max": 19.248
+              },
+              "PUT root": {
+                "mean": 4.093,
+                "max": 23.932
+              }
+            },
+            "detail": {
+              "GET page 200": 4,
+              "GET root 304": 500,
+              "PUT page 200": 3614,
+              "PUT root 200": 500
+            },
+            "root_put_attempts": 500,
+            "root_put_applied": 500,
+            "root_put_conflicts": 0,
+            "by_client": {
+              "0": {
+                "requests": 4618,
+                "root_conflicts": 0
+              }
+            },
+            "response_bytes": 39150,
+            "upload_bytes": 32088162,
+            "upload_bytes_by_category": {
+              "page": 30324374,
+              "root": 1763788
+            }
+          }
+        },
+        {
+          "phase": "directory_cold_list",
+          "start_us": 1796836473189235,
+          "end_us": 1796836473259160,
+          "seconds": 0.069925212,
+          "operations": 532,
+          "s3": {
+            "requests": 2,
+            "methods": {
+              "GET page": 2
+            },
+            "statuses": {
+              "200": 2
+            },
+            "request_seconds": 0.00561,
+            "latency_ms": {
+              "GET page": {
+                "mean": 2.805,
+                "max": 3.157
+              }
+            },
+            "detail": {
+              "GET page 200": 2
+            },
+            "root_put_attempts": 0,
+            "root_put_applied": 0,
+            "root_put_conflicts": 0,
+            "by_client": {
+              "0": {
+                "requests": 2,
+                "root_conflicts": 0
+              }
+            },
+            "response_bytes": 18954,
+            "upload_bytes": 0,
+            "upload_bytes_by_category": {}
+          }
+        },
+        {
+          "phase": "directory_warm_list",
+          "start_us": 1796836473259189,
+          "end_us": 1796836473298134,
+          "seconds": 0.038945285,
+          "operations": 532,
+          "s3": {
+            "requests": 0,
+            "methods": {},
+            "statuses": {},
+            "request_seconds": 0,
+            "latency_ms": {},
+            "detail": {},
+            "root_put_attempts": 0,
+            "root_put_applied": 0,
+            "root_put_conflicts": 0,
+            "by_client": {},
+            "response_bytes": 0,
+            "upload_bytes": 0,
+            "upload_bytes_by_category": {}
+          }
+        },
+        {
+          "phase": "directory_cold_attributes",
+          "start_us": 1796836476437854,
+          "end_us": 1796836477836137,
+          "seconds": 1.398282914,
+          "operations": 532,
+          "s3": {
+            "requests": 31,
+            "methods": {
+              "GET page": 31
+            },
+            "statuses": {
+              "200": 31
+            },
+            "request_seconds": 0.095453,
+            "latency_ms": {
+              "GET page": {
+                "mean": 3.079,
+                "max": 3.857
+              }
+            },
+            "detail": {
+              "GET page 200": 31
+            },
+            "root_put_attempts": 0,
+            "root_put_applied": 0,
+            "root_put_conflicts": 0,
+            "by_client": {
+              "0": {
+                "requests": 31,
+                "root_conflicts": 0
+              }
+            },
+            "response_bytes": 359492,
+            "upload_bytes": 0,
+            "upload_bytes_by_category": {}
+          }
+        },
+        {
+          "phase": "file_index_build",
+          "start_us": 1796836477899023,
+          "end_us": 1796836479658598,
+          "seconds": 1.75957465,
+          "operations": 2048,
+          "s3": {
+            "requests": 28,
+            "methods": {
+              "GET root": 1,
+              "PUT pack": 2,
+              "PUT page": 8,
+              "PUT revision": 16,
+              "PUT root": 1
+            },
+            "statuses": {
+              "200": 27,
+              "304": 1
+            },
+            "request_seconds": 0.150219,
+            "latency_ms": {
+              "GET root": {
+                "mean": 2.628,
+                "max": 2.628
+              },
+              "PUT pack": {
+                "mean": 4.066,
+                "max": 4.846
+              },
+              "PUT page": {
+                "mean": 4.116,
+                "max": 6.309
+              },
+              "PUT revision": {
+                "mean": 6.41,
+                "max": 11.101
+              },
+              "PUT root": {
+                "mean": 3.967,
+                "max": 3.967
+              }
+            },
+            "detail": {
+              "GET root 304": 1,
+              "PUT pack 200": 2,
+              "PUT page 200": 8,
+              "PUT revision 200": 16,
+              "PUT root 200": 1
+            },
+            "root_put_attempts": 1,
+            "root_put_applied": 1,
+            "root_put_conflicts": 0,
+            "by_client": {
+              "0": {
+                "requests": 28,
+                "root_conflicts": 0
+              }
+            },
+            "response_bytes": 0,
+            "upload_bytes": 307799,
+            "upload_bytes_by_category": {
+              "pack": 83968,
+              "page": 68074,
+              "revision": 151560,
+              "root": 4197
+            }
+          }
+        },
+        {
+          "phase": "file_index_point_updates",
+          "start_us": 1796836479661335,
+          "end_us": 1796836489308059,
+          "seconds": 9.646725137,
+          "operations": 32,
+          "s3": {
+            "requests": 366,
+            "methods": {
+              "GET root": 32,
+              "PUT pack": 32,
+              "PUT page": 238,
+              "PUT revision": 32,
+              "PUT root": 32
+            },
+            "statuses": {
+              "200": 334,
+              "304": 32
+            },
+            "request_seconds": 1.45912,
+            "latency_ms": {
+              "GET root": {
+                "mean": 2.737,
+                "max": 3.587
+              },
+              "PUT pack": {
+                "mean": 3.422,
+                "max": 4.152
+              },
+              "PUT page": {
+                "mean": 4.249,
+                "max": 6.91
+              },
+              "PUT revision": {
+                "mean": 3.958,
+                "max": 4.752
+              },
+              "PUT root": {
+                "mean": 3.874,
+                "max": 4.294
+              }
+            },
+            "detail": {
+              "GET root 304": 32,
+              "PUT pack 200": 32,
+              "PUT page 200": 238,
+              "PUT revision 200": 32,
+              "PUT root 200": 32
+            },
+            "root_put_attempts": 32,
+            "root_put_applied": 32,
+            "root_put_conflicts": 0,
+            "by_client": {
+              "0": {
+                "requests": 366,
+                "root_conflicts": 0
+              }
+            },
+            "response_bytes": 0,
+            "upload_bytes": 2399837,
+            "upload_bytes_by_category": {
+              "pack": 1312,
+              "page": 1961937,
+              "revision": 302284,
+              "root": 134304
+            }
+          }
+        },
+        {
+          "phase": "file_index_cold_reads",
+          "start_us": 1796836492748093,
+          "end_us": 1796836494528779,
+          "seconds": 1.780686666,
+          "operations": 64,
+          "s3": {
+            "requests": 83,
+            "methods": {
+              "GET pack": 64,
+              "GET page": 3,
+              "GET revision": 16
+            },
+            "statuses": {
+              "200": 19,
+              "206": 64
+            },
+            "request_seconds": 0.256745,
+            "latency_ms": {
+              "GET pack": {
+                "mean": 3.106,
+                "max": 3.409
+              },
+              "GET page": {
+                "mean": 2.822,
+                "max": 3.045
+              },
+              "GET revision": {
+                "mean": 3.092,
+                "max": 3.38
+              }
+            },
+            "detail": {
+              "GET pack 206": 64,
+              "GET page 200": 3,
+              "GET revision 200": 16
+            },
+            "root_put_attempts": 0,
+            "root_put_applied": 0,
+            "root_put_conflicts": 0,
+            "by_client": {
+              "0": {
+                "requests": 83,
+                "root_conflicts": 0
+              }
+            },
+            "response_bytes": 189035,
+            "upload_bytes": 0,
+            "upload_bytes_by_category": {}
+          }
+        },
+        {
+          "phase": "file_index_truncate",
+          "start_us": 1796836494528813,
+          "end_us": 1796836494814007,
+          "seconds": 0.285195044,
+          "operations": 1792,
+          "s3": {
+            "requests": 9,
+            "methods": {
+              "GET root": 1,
+              "PUT page": 7,
+              "PUT root": 1
+            },
+            "statuses": {
+              "200": 8,
+              "304": 1
+            },
+            "request_seconds": 0.037418,
+            "latency_ms": {
+              "GET root": {
+                "mean": 2.587,
+                "max": 2.587
+              },
+              "PUT page": {
+                "mean": 4.407,
+                "max": 5.795
+              },
+              "PUT root": {
+                "mean": 3.979,
+                "max": 3.979
+              }
+            },
+            "detail": {
+              "GET root 304": 1,
+              "PUT page 200": 7,
+              "PUT root 200": 1
+            },
+            "root_put_attempts": 1,
+            "root_put_applied": 1,
+            "root_put_conflicts": 0,
+            "by_client": {
+              "0": {
+                "requests": 9,
+                "root_conflicts": 0
+              }
+            },
+            "response_bytes": 0,
+            "upload_bytes": 57589,
+            "upload_bytes_by_category": {
+              "page": 53392,
+              "root": 4197
+            }
+          }
+        },
+        {
+          "phase": "namespace_build",
+          "start_us": 1796836498329119,
+          "end_us": 1796836500933305,
+          "seconds": 2.60418611,
+          "operations": 1000,
+          "s3": {
+            "requests": 367,
+            "methods": {
+              "GET root": 16,
+              "PUT page": 85,
+              "PUT revision": 250,
+              "PUT root": 16
+            },
+            "statuses": {
+              "200": 351,
+              "304": 16
+            },
+            "request_seconds": 1.722195,
+            "latency_ms": {
+              "GET root": {
+                "mean": 2.573,
+                "max": 3.022
+              },
+              "PUT page": {
+                "mean": 4.216,
+                "max": 7.047
+              },
+              "PUT revision": {
+                "mean": 5.053,
+                "max": 8.805
+              },
+              "PUT root": {
+                "mean": 3.719,
+                "max": 3.933
+              }
+            },
+            "detail": {
+              "GET root 304": 16,
+              "PUT page 200": 85,
+              "PUT revision 200": 250,
+              "PUT root 200": 16
+            },
+            "root_put_attempts": 16,
+            "root_put_applied": 16,
+            "root_put_conflicts": 0,
+            "by_client": {
+              "0": {
+                "requests": 367,
+                "root_conflicts": 0
+              }
+            },
+            "response_bytes": 0,
+            "upload_bytes": 1927598,
+            "upload_bytes_by_category": {
+              "page": 899848,
+              "revision": 1024000,
+              "root": 3750
+            }
+          }
+        },
+        {
+          "phase": "namespace_point_updates",
+          "start_us": 1796836500942811,
+          "end_us": 1796836502663341,
+          "seconds": 1.720530631,
+          "operations": 32,
+          "s3": {
+            "requests": 172,
+            "methods": {
+              "GET root": 32,
+              "PUT page": 108,
+              "PUT root": 32
+            },
+            "statuses": {
+              "200": 140,
+              "304": 32
+            },
+            "request_seconds": 0.746762,
+            "latency_ms": {
+              "GET root": {
+                "mean": 2.641,
+                "max": 3.022
+              },
+              "PUT page": {
+                "mean": 5.001,
+                "max": 7.517
+              },
+              "PUT root": {
+                "mean": 3.816,
+                "max": 4.437
+              }
+            },
+            "detail": {
+              "GET root 304": 32,
+              "PUT page 200": 108,
+              "PUT root 200": 32
+            },
+            "root_put_attempts": 32,
+            "root_put_applied": 32,
+            "root_put_conflicts": 0,
+            "by_client": {
+              "0": {
+                "requests": 172,
+                "root_conflicts": 0
+              }
+            },
+            "response_bytes": 0,
+            "upload_bytes": 540511,
+            "upload_bytes_by_category": {
+              "page": 520723,
+              "root": 19788
+            }
+          }
+        },
+        {
+          "phase": "namespace_cold_scan",
+          "start_us": 1796836502663394,
+          "end_us": 1796836506458655,
+          "seconds": 3.79526146,
+          "operations": 1000,
+          "s3": {
+            "requests": 305,
+            "methods": {
+              "GET page": 62,
+              "GET revision": 242,
+              "GET root": 1
+            },
+            "statuses": {
+              "200": 304,
+              "304": 1
+            },
+            "request_seconds": 0.906822,
+            "latency_ms": {
+              "GET page": {
+                "mean": 2.959,
+                "max": 3.476
+              },
+              "GET revision": {
+                "mean": 2.978,
+                "max": 3.599
+              },
+              "GET root": {
+                "mean": 2.656,
+                "max": 2.656
+              }
+            },
+            "detail": {
+              "GET page 200": 62,
+              "GET revision 200": 242,
+              "GET root 304": 1
+            },
+            "root_put_attempts": 0,
+            "root_put_applied": 0,
+            "root_put_conflicts": 0,
+            "by_client": {
+              "0": {
+                "requests": 305,
+                "root_conflicts": 0
+              }
+            },
+            "response_bytes": 1687063,
+            "upload_bytes": 0,
+            "upload_bytes_by_category": {}
+          }
+        },
+        {
+          "phase": "namespace_delete",
+          "start_us": 1796836506458729,
+          "end_us": 1796836507118611,
+          "seconds": 0.659881957,
+          "operations": 750,
+          "s3": {
+            "requests": 54,
+            "methods": {
+              "GET root": 12,
+              "PUT page": 30,
+              "PUT root": 12
+            },
+            "statuses": {
+              "200": 42,
+              "304": 12
+            },
+            "request_seconds": 0.219196,
+            "latency_ms": {
+              "GET root": {
+                "mean": 2.553,
+                "max": 3.102
+              },
+              "PUT page": {
+                "mean": 4.82,
+                "max": 6.523
+              },
+              "PUT root": {
+                "mean": 3.663,
+                "max": 3.93
+              }
+            },
+            "detail": {
+              "GET root 304": 12,
+              "PUT page 200": 30,
+              "PUT root 200": 12
+            },
+            "root_put_attempts": 12,
+            "root_put_applied": 12,
+            "root_put_conflicts": 0,
+            "by_client": {
+              "0": {
+                "requests": 54,
+                "root_conflicts": 0
+              }
+            },
+            "response_bytes": 0,
+            "upload_bytes": 162653,
+            "upload_bytes_by_category": {
+              "page": 151006,
+              "root": 11647
+            }
+          }
+        }
+      ],
+      "verified": true,
+      "peak_rss_bytes": 112349184
+    },
+    {
+      "label": "before",
+      "round": 3,
+      "phases": [
+        {
+          "phase": "directory_create",
+          "start_us": 1796836512887306,
+          "end_us": 1796836526725517,
+          "seconds": 13.838210478,
+          "operations": 1000,
+          "s3": {
+            "requests": 327,
+            "methods": {
+              "GET root": 16,
+              "PUT page": 295,
+              "PUT root": 16
+            },
+            "statuses": {
+              "200": 311,
+              "304": 16
+            },
+            "request_seconds": 1.213476,
+            "latency_ms": {
+              "GET root": {
+                "mean": 2.346,
+                "max": 2.695
+              },
+              "PUT page": {
+                "mean": 3.811,
+                "max": 11.135
+              },
+              "PUT root": {
+                "mean": 3.224,
+                "max": 4.307
+              }
+            },
+            "detail": {
+              "GET root 304": 16,
+              "PUT page 200": 295,
+              "PUT root 200": 16
+            },
+            "root_put_attempts": 16,
+            "root_put_applied": 16,
+            "root_put_conflicts": 0,
+            "by_client": {
+              "0": {
+                "requests": 327,
+                "root_conflicts": 0
+              }
+            },
+            "response_bytes": 0,
+            "upload_bytes": 3235368,
+            "upload_bytes_by_category": {
+              "page": 3230841,
+              "root": 4527
+            }
+          }
+        },
+        {
+          "phase": "directory_point_insert",
+          "start_us": 1796836526725565,
+          "end_us": 1796836530452603,
+          "seconds": 3.727037799,
+          "operations": 32,
+          "s3": {
+            "requests": 278,
+            "methods": {
+              "GET root": 32,
+              "PUT page": 214,
+              "PUT root": 32
+            },
+            "statuses": {
+              "200": 246,
+              "304": 32
+            },
+            "request_seconds": 1.139868,
+            "latency_ms": {
+              "GET root": {
+                "mean": 2.673,
+                "max": 3.072
+              },
+              "PUT page": {
+                "mean": 4.337,
+                "max": 7.223
+              },
+              "PUT root": {
+                "mean": 3.944,
+                "max": 4.548
+              }
+            },
+            "detail": {
+              "GET root 304": 32,
+              "PUT page 200": 214,
+              "PUT root 200": 32
+            },
+            "root_put_attempts": 32,
+            "root_put_applied": 32,
+            "root_put_conflicts": 0,
+            "by_client": {
+              "0": {
+                "requests": 278,
+                "root_conflicts": 0
+              }
+            },
+            "response_bytes": 0,
+            "upload_bytes": 1871396,
+            "upload_bytes_by_category": {
+              "page": 1850052,
+              "root": 21344
+            }
+          }
+        },
+        {
+          "phase": "directory_delete",
+          "start_us": 1796836530452639,
+          "end_us": 1796836593903504,
+          "seconds": 63.450866133,
+          "operations": 500,
+          "s3": {
+            "requests": 4204,
+            "methods": {
+              "GET page": 7,
+              "GET root": 500,
+              "PUT page": 3197,
+              "PUT root": 500
+            },
+            "statuses": {
+              "200": 3704,
+              "304": 500
+            },
+            "request_seconds": 17.251979,
+            "latency_ms": {
+              "GET page": {
+                "mean": 3.22,
+                "max": 4.064
+              },
+              "GET root": {
+                "mean": 2.738,
+                "max": 17.604
+              },
+              "PUT page": {
+                "mean": 4.324,
+                "max": 20.898
+              },
+              "PUT root": {
+                "mean": 4.075,
+                "max": 21.518
+              }
+            },
+            "detail": {
+              "GET page 200": 7,
+              "GET root 304": 500,
+              "PUT page 200": 3197,
+              "PUT root 200": 500
+            },
+            "root_put_attempts": 500,
+            "root_put_applied": 500,
+            "root_put_conflicts": 0,
+            "by_client": {
+              "0": {
+                "requests": 4204,
+                "root_conflicts": 0
+              }
+            },
+            "response_bytes": 65009,
+            "upload_bytes": 29138922,
+            "upload_bytes_by_category": {
+              "page": 27375134,
+              "root": 1763788
+            }
+          }
+        },
+        {
+          "phase": "directory_cold_list",
+          "start_us": 1796836597379277,
+          "end_us": 1796836597425104,
+          "seconds": 0.045827301,
+          "operations": 532,
+          "s3": {
+            "requests": 2,
+            "methods": {
+              "GET page": 2
+            },
+            "statuses": {
+              "200": 2
+            },
+            "request_seconds": 0.005303,
+            "latency_ms": {
+              "GET page": {
+                "mean": 2.652,
+                "max": 2.769
+              }
+            },
+            "detail": {
+              "GET page 200": 2
+            },
+            "root_put_attempts": 0,
+            "root_put_applied": 0,
+            "root_put_conflicts": 0,
+            "by_client": {
+              "0": {
+                "requests": 2,
+                "root_conflicts": 0
+              }
+            },
+            "response_bytes": 21690,
+            "upload_bytes": 0,
+            "upload_bytes_by_category": {}
+          }
+        },
+        {
+          "phase": "directory_warm_list",
+          "start_us": 1796836597425126,
+          "end_us": 1796836597444978,
+          "seconds": 0.019852048,
+          "operations": 532,
+          "s3": {
+            "requests": 0,
+            "methods": {},
+            "statuses": {},
+            "request_seconds": 0,
+            "latency_ms": {},
+            "detail": {},
+            "root_put_attempts": 0,
+            "root_put_applied": 0,
+            "root_put_conflicts": 0,
+            "by_client": {},
+            "response_bytes": 0,
+            "upload_bytes": 0,
+            "upload_bytes_by_category": {}
+          }
+        },
+        {
+          "phase": "directory_cold_attributes",
+          "start_us": 1796836600803260,
+          "end_us": 1796836602224877,
+          "seconds": 1.421617552,
+          "operations": 532,
+          "s3": {
+            "requests": 35,
+            "methods": {
+              "GET page": 35
+            },
+            "statuses": {
+              "200": 35
+            },
+            "request_seconds": 0.11256,
+            "latency_ms": {
+              "GET page": {
+                "mean": 3.216,
+                "max": 3.63
+              }
+            },
+            "detail": {
+              "GET page 200": 35
+            },
+            "root_put_attempts": 0,
+            "root_put_applied": 0,
+            "root_put_conflicts": 0,
+            "by_client": {
+              "0": {
+                "requests": 35,
+                "root_conflicts": 0
+              }
+            },
+            "response_bytes": 375597,
+            "upload_bytes": 0,
+            "upload_bytes_by_category": {}
+          }
+        },
+        {
+          "phase": "file_index_build",
+          "start_us": 1796836602277336,
+          "end_us": 1796836603906750,
+          "seconds": 1.629420095,
+          "operations": 2048,
+          "s3": {
+            "requests": 27,
+            "methods": {
+              "GET root": 1,
+              "PUT pack": 2,
+              "PUT page": 7,
+              "PUT revision": 16,
+              "PUT root": 1
+            },
+            "statuses": {
+              "200": 26,
+              "304": 1
+            },
+            "request_seconds": 0.122049,
+            "latency_ms": {
+              "GET root": {
+                "mean": 2.525,
+                "max": 2.525
+              },
+              "PUT pack": {
+                "mean": 4.486,
+                "max": 5.304
+              },
+              "PUT page": {
+                "mean": 4.149,
+                "max": 4.883
+              },
+              "PUT revision": {
+                "mean": 4.813,
+                "max": 8.02
+              },
+              "PUT root": {
+                "mean": 4.494,
+                "max": 4.494
+              }
+            },
+            "detail": {
+              "GET root 304": 1,
+              "PUT pack 200": 2,
+              "PUT page 200": 7,
+              "PUT revision 200": 16,
+              "PUT root 200": 1
+            },
+            "root_put_attempts": 1,
+            "root_put_applied": 1,
+            "root_put_conflicts": 0,
+            "by_client": {
+              "0": {
+                "requests": 27,
+                "root_conflicts": 0
+              }
+            },
+            "response_bytes": 0,
+            "upload_bytes": 295117,
+            "upload_bytes_by_category": {
+              "pack": 83968,
+              "page": 55392,
+              "revision": 151560,
+              "root": 4197
+            }
+          }
+        },
+        {
+          "phase": "file_index_point_updates",
+          "start_us": 1796836603909325,
+          "end_us": 1796836612612978,
+          "seconds": 8.703652922,
+          "operations": 32,
+          "s3": {
+            "requests": 331,
+            "methods": {
+              "GET root": 32,
+              "PUT pack": 32,
+              "PUT page": 203,
+              "PUT revision": 32,
+              "PUT root": 32
+            },
+            "statuses": {
+              "200": 299,
+              "304": 32
+            },
+            "request_seconds": 1.339734,
+            "latency_ms": {
+              "GET root": {
+                "mean": 2.87,
+                "max": 3.511
+              },
+              "PUT pack": {
+                "mean": 3.648,
+                "max": 4.866
+              },
+              "PUT page": {
+                "mean": 4.282,
+                "max": 12.317
+              },
+              "PUT revision": {
+                "mean": 4.188,
+                "max": 4.865
+              },
+              "PUT root": {
+                "mean": 3.999,
+                "max": 4.63
+              }
+            },
+            "detail": {
+              "GET root 304": 32,
+              "PUT pack 200": 32,
+              "PUT page 200": 203,
+              "PUT revision 200": 32,
+              "PUT root 200": 32
+            },
+            "root_put_attempts": 32,
+            "root_put_applied": 32,
+            "root_put_conflicts": 0,
+            "by_client": {
+              "0": {
+                "requests": 331,
+                "root_conflicts": 0
+              }
+            },
+            "response_bytes": 0,
+            "upload_bytes": 2132356,
+            "upload_bytes_by_category": {
+              "pack": 1312,
+              "page": 1694456,
+              "revision": 302284,
+              "root": 134304
+            }
+          }
+        },
+        {
+          "phase": "file_index_cold_reads",
+          "start_us": 1796836615938449,
+          "end_us": 1796836617630638,
+          "seconds": 1.692190085,
+          "operations": 64,
+          "s3": {
+            "requests": 84,
+            "methods": {
+              "GET pack": 64,
+              "GET page": 4,
+              "GET revision": 16
+            },
+            "statuses": {
+              "200": 20,
+              "206": 64
+            },
+            "request_seconds": 0.255601,
+            "latency_ms": {
+              "GET pack": {
+                "mean": 3.074,
+                "max": 3.474
+              },
+              "GET page": {
+                "mean": 2.826,
+                "max": 3.005
+              },
+              "GET revision": {
+                "mean": 2.972,
+                "max": 3.171
+              }
+            },
+            "detail": {
+              "GET pack 206": 64,
+              "GET page 200": 4,
+              "GET revision 200": 16
+            },
+            "root_put_attempts": 0,
+            "root_put_applied": 0,
+            "root_put_conflicts": 0,
+            "by_client": {
+              "0": {
+                "requests": 84,
+                "root_conflicts": 0
+              }
+            },
+            "response_bytes": 192847,
+            "upload_bytes": 0,
+            "upload_bytes_by_category": {}
+          }
+        },
+        {
+          "phase": "file_index_truncate",
+          "start_us": 1796836617630704,
+          "end_us": 1796836617911627,
+          "seconds": 0.280922723,
+          "operations": 1792,
+          "s3": {
+            "requests": 7,
+            "methods": {
+              "GET root": 1,
+              "PUT page": 5,
+              "PUT root": 1
+            },
+            "statuses": {
+              "200": 6,
+              "304": 1
+            },
+            "request_seconds": 0.027621,
+            "latency_ms": {
+              "GET root": {
+                "mean": 2.523,
+                "max": 2.523
+              },
+              "PUT page": {
+                "mean": 4.246,
+                "max": 4.898
+              },
+              "PUT root": {
+                "mean": 3.868,
+                "max": 3.868
+              }
+            },
+            "detail": {
+              "GET root 304": 1,
+              "PUT page 200": 5,
+              "PUT root 200": 1
+            },
+            "root_put_attempts": 1,
+            "root_put_applied": 1,
+            "root_put_conflicts": 0,
+            "by_client": {
+              "0": {
+                "requests": 7,
+                "root_conflicts": 0
+              }
+            },
+            "response_bytes": 0,
+            "upload_bytes": 44680,
+            "upload_bytes_by_category": {
+              "page": 40483,
+              "root": 4197
+            }
+          }
+        },
+        {
+          "phase": "namespace_build",
+          "start_us": 1796836621631125,
+          "end_us": 1796836624246097,
+          "seconds": 2.614972597,
+          "operations": 1000,
+          "s3": {
+            "requests": 367,
+            "methods": {
+              "GET root": 16,
+              "PUT page": 85,
+              "PUT revision": 250,
+              "PUT root": 16
+            },
+            "statuses": {
+              "200": 351,
+              "304": 16
+            },
+            "request_seconds": 1.769341,
+            "latency_ms": {
+              "GET root": {
+                "mean": 2.6,
+                "max": 2.818
+              },
+              "PUT page": {
+                "mean": 4.147,
+                "max": 7.981
+              },
+              "PUT revision": {
+                "mean": 5.259,
+                "max": 9.99
+              },
+              "PUT root": {
+                "mean": 3.788,
+                "max": 4.202
+              }
+            },
+            "detail": {
+              "GET root 304": 16,
+              "PUT page 200": 85,
+              "PUT revision 200": 250,
+              "PUT root 200": 16
+            },
+            "root_put_attempts": 16,
+            "root_put_applied": 16,
+            "root_put_conflicts": 0,
+            "by_client": {
+              "0": {
+                "requests": 367,
+                "root_conflicts": 0
+              }
+            },
+            "response_bytes": 0,
+            "upload_bytes": 1927598,
+            "upload_bytes_by_category": {
+              "page": 899848,
+              "revision": 1024000,
+              "root": 3750
+            }
+          }
+        },
+        {
+          "phase": "namespace_point_updates",
+          "start_us": 1796836624255411,
+          "end_us": 1796836625958058,
+          "seconds": 1.702646785,
+          "operations": 32,
+          "s3": {
+            "requests": 172,
+            "methods": {
+              "GET root": 32,
+              "PUT page": 108,
+              "PUT root": 32
+            },
+            "statuses": {
+              "200": 140,
+              "304": 32
+            },
+            "request_seconds": 0.719584,
+            "latency_ms": {
+              "GET root": {
+                "mean": 2.516,
+                "max": 2.699
+              },
+              "PUT page": {
+                "mean": 4.81,
+                "max": 7.586
+              },
+              "PUT root": {
+                "mean": 3.737,
+                "max": 4.231
+              }
+            },
+            "detail": {
+              "GET root 304": 32,
+              "PUT page 200": 108,
+              "PUT root 200": 32
+            },
+            "root_put_attempts": 32,
+            "root_put_applied": 32,
+            "root_put_conflicts": 0,
+            "by_client": {
+              "0": {
+                "requests": 172,
+                "root_conflicts": 0
+              }
+            },
+            "response_bytes": 0,
+            "upload_bytes": 540511,
+            "upload_bytes_by_category": {
+              "page": 520723,
+              "root": 19788
+            }
+          }
+        },
+        {
+          "phase": "namespace_cold_scan",
+          "start_us": 1796836625958107,
+          "end_us": 1796836629780052,
+          "seconds": 3.821945424,
+          "operations": 1000,
+          "s3": {
+            "requests": 305,
+            "methods": {
+              "GET page": 62,
+              "GET revision": 242,
+              "GET root": 1
+            },
+            "statuses": {
+              "200": 304,
+              "304": 1
+            },
+            "request_seconds": 0.914407,
+            "latency_ms": {
+              "GET page": {
+                "mean": 2.982,
+                "max": 3.386
+              },
+              "GET revision": {
+                "mean": 3.004,
+                "max": 3.677
+              },
+              "GET root": {
+                "mean": 2.464,
+                "max": 2.464
+              }
+            },
+            "detail": {
+              "GET page 200": 62,
+              "GET revision 200": 242,
+              "GET root 304": 1
+            },
+            "root_put_attempts": 0,
+            "root_put_applied": 0,
+            "root_put_conflicts": 0,
+            "by_client": {
+              "0": {
+                "requests": 305,
+                "root_conflicts": 0
+              }
+            },
+            "response_bytes": 1687063,
+            "upload_bytes": 0,
+            "upload_bytes_by_category": {}
+          }
+        },
+        {
+          "phase": "namespace_delete",
+          "start_us": 1796836629780091,
+          "end_us": 1796836630453427,
+          "seconds": 0.673336024,
+          "operations": 750,
+          "s3": {
+            "requests": 54,
+            "methods": {
+              "GET root": 12,
+              "PUT page": 30,
+              "PUT root": 12
+            },
+            "statuses": {
+              "200": 42,
+              "304": 12
+            },
+            "request_seconds": 0.224977,
+            "latency_ms": {
+              "GET root": {
+                "mean": 2.669,
+                "max": 2.993
+              },
+              "PUT page": {
+                "mean": 4.888,
+                "max": 6.608
+              },
+              "PUT root": {
+                "mean": 3.859,
+                "max": 4.413
+              }
+            },
+            "detail": {
+              "GET root 304": 12,
+              "PUT page 200": 30,
+              "PUT root 200": 12
+            },
+            "root_put_attempts": 12,
+            "root_put_applied": 12,
+            "root_put_conflicts": 0,
+            "by_client": {
+              "0": {
+                "requests": 54,
+                "root_conflicts": 0
+              }
+            },
+            "response_bytes": 0,
+            "upload_bytes": 162653,
+            "upload_bytes_by_category": {
+              "page": 151006,
+              "root": 11647
+            }
+          }
+        }
+      ],
+      "verified": true,
+      "peak_rss_bytes": 112455680
+    },
+    {
+      "label": "shared",
+      "round": 3,
+      "phases": [
+        {
+          "phase": "directory_create",
+          "start_us": 1796836636300136,
+          "end_us": 1796836652824796,
+          "seconds": 16.524660098,
+          "operations": 1000,
+          "s3": {
+            "requests": 327,
+            "methods": {
+              "GET root": 16,
+              "PUT page": 280,
+              "PUT revision": 15,
+              "PUT root": 16
+            },
+            "statuses": {
+              "200": 311,
+              "304": 16
+            },
+            "request_seconds": 1.32662,
+            "latency_ms": {
+              "GET root": {
+                "mean": 2.697,
+                "max": 5.464
+              },
+              "PUT page": {
+                "mean": 4.059,
+                "max": 28.015
+              },
+              "PUT revision": {
+                "mean": 4.469,
+                "max": 10.852
+              },
+              "PUT root": {
+                "mean": 4.994,
+                "max": 27.425
+              }
+            },
+            "detail": {
+              "GET root 304": 16,
+              "PUT page 200": 280,
+              "PUT revision 200": 15,
+              "PUT root 200": 16
+            },
+            "root_put_attempts": 16,
+            "root_put_applied": 16,
+            "root_put_conflicts": 0,
+            "by_client": {
+              "0": {
+                "requests": 327,
+                "root_conflicts": 0
+              }
+            },
+            "response_bytes": 0,
+            "upload_bytes": 3159723,
+            "upload_bytes_by_category": {
+              "page": 3097432,
+              "revision": 57764,
+              "root": 4527
+            }
+          }
+        },
+        {
+          "phase": "directory_point_insert",
+          "start_us": 1796836652824865,
+          "end_us": 1796836656500794,
+          "seconds": 3.675929248,
+          "operations": 32,
+          "s3": {
+            "requests": 237,
+            "methods": {
+              "GET root": 32,
+              "PUT page": 158,
+              "PUT revision": 15,
+              "PUT root": 32
+            },
+            "statuses": {
+              "200": 205,
+              "304": 32
+            },
+            "request_seconds": 0.895721,
+            "latency_ms": {
+              "GET root": {
+                "mean": 2.757,
+                "max": 3.293
+              },
+              "PUT page": {
+                "mean": 3.937,
+                "max": 5.496
+              },
+              "PUT revision": {
+                "mean": 3.712,
+                "max": 4.057
+              },
+              "PUT root": {
+                "mean": 4.057,
+                "max": 5.485
+              }
+            },
+            "detail": {
+              "GET root 304": 32,
+              "PUT page 200": 158,
+              "PUT revision 200": 15,
+              "PUT root 200": 32
+            },
+            "root_put_attempts": 32,
+            "root_put_applied": 32,
+            "root_put_conflicts": 0,
+            "by_client": {
+              "0": {
+                "requests": 237,
+                "root_conflicts": 0
+              }
+            },
+            "response_bytes": 0,
+            "upload_bytes": 1785901,
+            "upload_bytes_by_category": {
+              "page": 1733275,
+              "revision": 31282,
+              "root": 21344
+            }
+          }
+        },
+        {
+          "phase": "directory_delete",
+          "start_us": 1796836656500836,
+          "end_us": 1796836717335168,
+          "seconds": 60.834332954,
+          "operations": 500,
+          "s3": {
+            "requests": 3560,
+            "methods": {
+              "GET page": 2,
+              "GET root": 500,
+              "PUT page": 2101,
+              "PUT revision": 457,
+              "PUT root": 500
+            },
+            "statuses": {
+              "200": 3060,
+              "304": 500
+            },
+            "request_seconds": 12.94644,
+            "latency_ms": {
+              "GET page": {
+                "mean": 3.593,
+                "max": 3.663
+              },
+              "GET root": {
+                "mean": 2.7,
+                "max": 15.071
+              },
+              "PUT page": {
+                "mean": 3.74,
+                "max": 13.74
+              },
+              "PUT revision": {
+                "mean": 3.723,
+                "max": 13.511
+              },
+              "PUT root": {
+                "mean": 4.06,
+                "max": 24.302
+              }
+            },
+            "detail": {
+              "GET page 200": 2,
+              "GET root 304": 500,
+              "PUT page 200": 2101,
+              "PUT revision 200": 457,
+              "PUT root 200": 500
+            },
+            "root_put_attempts": 500,
+            "root_put_applied": 500,
+            "root_put_conflicts": 0,
+            "by_client": {
+              "0": {
+                "requests": 3560,
+                "root_conflicts": 0
+              }
+            },
+            "response_bytes": 19260,
+            "upload_bytes": 24882205,
+            "upload_bytes_by_category": {
+              "page": 21725774,
+              "revision": 1392643,
+              "root": 1763788
+            }
+          }
+        },
+        {
+          "phase": "directory_cold_list",
+          "start_us": 1796836721483786,
+          "end_us": 1796836721566304,
+          "seconds": 0.082518776,
+          "operations": 532,
+          "s3": {
+            "requests": 6,
+            "methods": {
+              "GET revision": 6
+            },
+            "statuses": {
+              "200": 6
+            },
+            "request_seconds": 0.017887,
+            "latency_ms": {
+              "GET revision": {
+                "mean": 2.981,
+                "max": 3.261
+              }
+            },
+            "detail": {
+              "GET revision 200": 6
+            },
+            "root_put_attempts": 0,
+            "root_put_applied": 0,
+            "root_put_conflicts": 0,
+            "by_client": {
+              "0": {
+                "requests": 6,
+                "root_conflicts": 0
+              }
+            },
+            "response_bytes": 14780,
+            "upload_bytes": 0,
+            "upload_bytes_by_category": {}
+          }
+        },
+        {
+          "phase": "directory_warm_list",
+          "start_us": 1796836721566342,
+          "end_us": 1796836721596903,
+          "seconds": 0.03056025,
+          "operations": 532,
+          "s3": {
+            "requests": 0,
+            "methods": {},
+            "statuses": {},
+            "request_seconds": 0,
+            "latency_ms": {},
+            "detail": {},
+            "root_put_attempts": 0,
+            "root_put_applied": 0,
+            "root_put_conflicts": 0,
+            "by_client": {},
+            "response_bytes": 0,
+            "upload_bytes": 0,
+            "upload_bytes_by_category": {}
+          }
+        },
+        {
+          "phase": "directory_cold_attributes",
+          "start_us": 1796836724964791,
+          "end_us": 1796836726362459,
+          "seconds": 1.397667762,
+          "operations": 532,
+          "s3": {
+            "requests": 37,
+            "methods": {
+              "GET page": 31,
+              "GET revision": 6
+            },
+            "statuses": {
+              "200": 37
+            },
+            "request_seconds": 0.113312,
+            "latency_ms": {
+              "GET page": {
+                "mean": 3.11,
+                "max": 3.707
+              },
+              "GET revision": {
+                "mean": 2.819,
+                "max": 3.211
+              }
+            },
+            "detail": {
+              "GET page 200": 31,
+              "GET revision 200": 6
+            },
+            "root_put_attempts": 0,
+            "root_put_applied": 0,
+            "root_put_conflicts": 0,
+            "by_client": {
+              "0": {
+                "requests": 37,
+                "root_conflicts": 0
+              }
+            },
+            "response_bytes": 360717,
+            "upload_bytes": 0,
+            "upload_bytes_by_category": {}
+          }
+        },
+        {
+          "phase": "file_index_build",
+          "start_us": 1796836726412921,
+          "end_us": 1796836727994591,
+          "seconds": 1.581670381,
+          "operations": 2048,
+          "s3": {
+            "requests": 24,
+            "methods": {
+              "GET root": 1,
+              "PUT pack": 2,
+              "PUT page": 4,
+              "PUT revision": 16,
+              "PUT root": 1
+            },
+            "statuses": {
+              "200": 23,
+              "304": 1
+            },
+            "request_seconds": 0.117692,
+            "latency_ms": {
+              "GET root": {
+                "mean": 2.641,
+                "max": 2.641
+              },
+              "PUT pack": {
+                "mean": 4.755,
+                "max": 5.473
+              },
+              "PUT page": {
+                "mean": 3.648,
+                "max": 3.976
+              },
+              "PUT revision": {
+                "mean": 5.45,
+                "max": 8.598
+              },
+              "PUT root": {
+                "mean": 3.745,
+                "max": 3.745
+              }
+            },
+            "detail": {
+              "GET root 304": 1,
+              "PUT pack 200": 2,
+              "PUT page 200": 4,
+              "PUT revision 200": 16,
+              "PUT root 200": 1
+            },
+            "root_put_attempts": 1,
+            "root_put_applied": 1,
+            "root_put_conflicts": 0,
+            "by_client": {
+              "0": {
+                "requests": 24,
+                "root_conflicts": 0
+              }
+            },
+            "response_bytes": 0,
+            "upload_bytes": 283063,
+            "upload_bytes_by_category": {
+              "pack": 83968,
+              "page": 43338,
+              "revision": 151560,
+              "root": 4197
+            }
+          }
+        },
+        {
+          "phase": "file_index_point_updates",
+          "start_us": 1796836727996220,
+          "end_us": 1796836736874609,
+          "seconds": 8.878388938,
+          "operations": 32,
+          "s3": {
+            "requests": 256,
+            "methods": {
+              "GET root": 32,
+              "PUT pack": 32,
+              "PUT page": 128,
+              "PUT revision": 32,
+              "PUT root": 32
+            },
+            "statuses": {
+              "200": 224,
+              "304": 32
+            },
+            "request_seconds": 0.934066,
+            "latency_ms": {
+              "GET root": {
+                "mean": 2.733,
+                "max": 3.423
+              },
+              "PUT pack": {
+                "mean": 3.433,
+                "max": 4.364
+              },
+              "PUT page": {
+                "mean": 3.754,
+                "max": 4.602
+              },
+              "PUT revision": {
+                "mean": 4.016,
+                "max": 5.668
+              },
+              "PUT root": {
+                "mean": 3.989,
+                "max": 4.656
+              }
+            },
+            "detail": {
+              "GET root 304": 32,
+              "PUT pack 200": 32,
+              "PUT page 200": 128,
+              "PUT revision 200": 32,
+              "PUT root 200": 32
+            },
+            "root_put_attempts": 32,
+            "root_put_applied": 32,
+            "root_put_conflicts": 0,
+            "by_client": {
+              "0": {
+                "requests": 256,
+                "root_conflicts": 0
+              }
+            },
+            "response_bytes": 0,
+            "upload_bytes": 1824696,
+            "upload_bytes_by_category": {
+              "pack": 1312,
+              "page": 1386796,
+              "revision": 302284,
+              "root": 134304
+            }
+          }
+        },
+        {
+          "phase": "file_index_cold_reads",
+          "start_us": 1796836740548629,
+          "end_us": 1796836742330493,
+          "seconds": 1.7818644529999998,
+          "operations": 64,
+          "s3": {
+            "requests": 81,
+            "methods": {
+              "GET pack": 64,
+              "GET page": 1,
+              "GET revision": 16
+            },
+            "statuses": {
+              "200": 17,
+              "206": 64
+            },
+            "request_seconds": 0.273619,
+            "latency_ms": {
+              "GET pack": {
+                "mean": 3.435,
+                "max": 9.304
+              },
+              "GET page": {
+                "mean": 2.758,
+                "max": 2.758
+              },
+              "GET revision": {
+                "mean": 3.19,
+                "max": 3.429
+              }
+            },
+            "detail": {
+              "GET pack 206": 64,
+              "GET page 200": 1,
+              "GET revision 200": 16
+            },
+            "root_put_attempts": 0,
+            "root_put_applied": 0,
+            "root_put_conflicts": 0,
+            "by_client": {
+              "0": {
+                "requests": 81,
+                "root_conflicts": 0
+              }
+            },
+            "response_bytes": 166322,
+            "upload_bytes": 0,
+            "upload_bytes_by_category": {}
+          }
+        },
+        {
+          "phase": "file_index_truncate",
+          "start_us": 1796836742330533,
+          "end_us": 1796836742662082,
+          "seconds": 0.33154956,
+          "operations": 1792,
+          "s3": {
+            "requests": 5,
+            "methods": {
+              "GET root": 1,
+              "PUT page": 3,
+              "PUT root": 1
+            },
+            "statuses": {
+              "200": 4,
+              "304": 1
+            },
+            "request_seconds": 0.020902,
+            "latency_ms": {
+              "GET root": {
+                "mean": 2.945,
+                "max": 2.945
+              },
+              "PUT page": {
+                "mean": 4.543,
+                "max": 5.53
+              },
+              "PUT root": {
+                "mean": 4.329,
+                "max": 4.329
+              }
+            },
+            "detail": {
+              "GET root 304": 1,
+              "PUT page 200": 3,
+              "PUT root 200": 1
+            },
+            "root_put_attempts": 1,
+            "root_put_applied": 1,
+            "root_put_conflicts": 0,
+            "by_client": {
+              "0": {
+                "requests": 5,
+                "root_conflicts": 0
+              }
+            },
+            "response_bytes": 0,
+            "upload_bytes": 32853,
+            "upload_bytes_by_category": {
+              "page": 28656,
+              "root": 4197
+            }
+          }
+        },
+        {
+          "phase": "namespace_build",
+          "start_us": 1796836746162117,
+          "end_us": 1796836748923925,
+          "seconds": 2.761808344,
+          "operations": 1000,
+          "s3": {
+            "requests": 360,
+            "methods": {
+              "GET root": 16,
+              "PUT page": 78,
+              "PUT revision": 250,
+              "PUT root": 16
+            },
+            "statuses": {
+              "200": 344,
+              "304": 16
+            },
+            "request_seconds": 1.758159,
+            "latency_ms": {
+              "GET root": {
+                "mean": 2.755,
+                "max": 3.16
+              },
+              "PUT page": {
+                "mean": 4.153,
+                "max": 6.567
+              },
+              "PUT revision": {
+                "mean": 5.304,
+                "max": 10.731
+              },
+              "PUT root": {
+                "mean": 4.014,
+                "max": 4.429
+              }
+            },
+            "detail": {
+              "GET root 304": 16,
+              "PUT page 200": 78,
+              "PUT revision 200": 250,
+              "PUT root 200": 16
+            },
+            "root_put_attempts": 16,
+            "root_put_applied": 16,
+            "root_put_conflicts": 0,
+            "by_client": {
+              "0": {
+                "requests": 360,
+                "root_conflicts": 0
+              }
+            },
+            "response_bytes": 0,
+            "upload_bytes": 1894077,
+            "upload_bytes_by_category": {
+              "page": 866321,
+              "revision": 1024000,
+              "root": 3756
+            }
+          }
+        },
+        {
+          "phase": "namespace_point_updates",
+          "start_us": 1796836748933333,
+          "end_us": 1796836750780317,
+          "seconds": 1.846984415,
+          "operations": 32,
+          "s3": {
+            "requests": 146,
+            "methods": {
+              "GET root": 32,
+              "PUT page": 82,
+              "PUT root": 32
+            },
+            "statuses": {
+              "200": 114,
+              "304": 32
+            },
+            "request_seconds": 0.636581,
+            "latency_ms": {
+              "GET root": {
+                "mean": 2.957,
+                "max": 5.606
+              },
+              "PUT page": {
+                "mean": 4.971,
+                "max": 9.383
+              },
+              "PUT root": {
+                "mean": 4.199,
+                "max": 7.114
+              }
+            },
+            "detail": {
+              "GET root 304": 32,
+              "PUT page 200": 82,
+              "PUT root 200": 32
+            },
+            "root_put_attempts": 32,
+            "root_put_applied": 32,
+            "root_put_conflicts": 0,
+            "by_client": {
+              "0": {
+                "requests": 146,
+                "root_conflicts": 0
+              }
+            },
+            "response_bytes": 0,
+            "upload_bytes": 588147,
+            "upload_bytes_by_category": {
+              "page": 568339,
+              "root": 19808
+            }
+          }
+        },
+        {
+          "phase": "namespace_cold_scan",
+          "start_us": 1796836750780388,
+          "end_us": 1796836754988254,
+          "seconds": 4.207870443,
+          "operations": 1000,
+          "s3": {
+            "requests": 309,
+            "methods": {
+              "GET page": 66,
+              "GET revision": 242,
+              "GET root": 1
+            },
+            "statuses": {
+              "200": 308,
+              "304": 1
+            },
+            "request_seconds": 1.063812,
+            "latency_ms": {
+              "GET page": {
+                "mean": 3.44,
+                "max": 6.558
+              },
+              "GET revision": {
+                "mean": 3.447,
+                "max": 8.351
+              },
+              "GET root": {
+                "mean": 2.701,
+                "max": 2.701
+              }
+            },
+            "detail": {
+              "GET page 200": 66,
+              "GET revision 200": 242,
+              "GET root 304": 1
+            },
+            "root_put_attempts": 0,
+            "root_put_applied": 0,
+            "root_put_conflicts": 0,
+            "by_client": {
+              "0": {
+                "requests": 309,
+                "root_conflicts": 0
+              }
+            },
+            "response_bytes": 1687547,
+            "upload_bytes": 0,
+            "upload_bytes_by_category": {}
+          }
+        },
+        {
+          "phase": "namespace_delete",
+          "start_us": 1796836754988299,
+          "end_us": 1796836755697480,
+          "seconds": 0.709181523,
+          "operations": 750,
+          "s3": {
+            "requests": 48,
+            "methods": {
+              "GET root": 12,
+              "PUT page": 24,
+              "PUT root": 12
+            },
+            "statuses": {
+              "200": 36,
+              "304": 12
+            },
+            "request_seconds": 0.20997,
+            "latency_ms": {
+              "GET root": {
+                "mean": 2.5,
+                "max": 2.905
+              },
+              "PUT page": {
+                "mean": 5.292,
+                "max": 11.68
+              },
+              "PUT root": {
+                "mean": 4.415,
+                "max": 7.471
+              }
+            },
+            "detail": {
+              "GET root 304": 12,
+              "PUT page 200": 24,
+              "PUT root 200": 12
+            },
+            "root_put_attempts": 12,
+            "root_put_applied": 12,
+            "root_put_conflicts": 0,
+            "by_client": {
+              "0": {
+                "requests": 48,
+                "root_conflicts": 0
+              }
+            },
+            "response_bytes": 0,
+            "upload_bytes": 151596,
+            "upload_bytes_by_category": {
+              "page": 139944,
+              "root": 11652
+            }
+          }
+        }
+      ],
+      "verified": true,
+      "peak_rss_bytes": 113750016
+    }
+  ],
+  "sources": {
+    "before_commit": "6e54c93c7a1bbb90ad28eda7b61f524cda730b9b",
+    "shared": "working tree: src/btree.rs and three domain adapters"
+  },
+  "validation": {
+    "all_targets_all_features": {
+      "passed": 310,
+      "ignored": 15
+    },
+    "clippy_warnings_denied": true,
+    "rustfmt": true,
+    "minio_integration": {
+      "passed": 13,
+      "failed": 0,
+      "skipped_manual_test": "gc_reclaims_over_100k_retired_objects_with_more_than_4096_live_inodes"
+    },
+    "fuse": {
+      "label": "shared-btree-fuse-validation",
+      "measured_at": "2026-12-09T17:20:49.555024+00:00",
+      "backend": "isolated local MinIO",
+      "filesystem": "tmpfs",
+      "minio_version": "minio version DEVELOPMENT.GOGET (commit-id=DEVELOPMENT.GOGET)",
+      "minio_sha256": "190b95f074b747902c178f27b73a94a05aec9cf8f2c20872b0e23de6b12a5edd",
+      "binary_sha256": "7f50b49484c831bb2e0ae61e8d926b6602f138c557f6f8c9a9b5bddc0a7c3e6f",
+      "seed_helper_sha256": null,
+      "added_round_trip_ms": 0,
+      "settings": {
+        "clients": [
+          1
+        ],
+        "rounds": 1,
+        "parallelism": 2,
+        "s3_requests": 8,
+        "proxy_connection": "close",
+        "copy_only": false,
+        "metadata_cache_seconds": 20,
+        "directory_entries": 300,
+        "background_entries": 0,
+        "directory_file_bytes": 0,
+        "metadata_updates": 20,
+        "atomic_seed": false,
+        "file_updates": 0,
+        "seed_fsync": false,
+        "update_files": 1
+      },
+      "verified": true,
+      "cleanup_errors": [],
+      "phases": [
+        {
+          "name": "format",
+          "wall_seconds": 4.628192186355591,
+          "s3": {
+            "requests": 10,
+            "methods": {
+              "GET other": 1,
+              "GET root": 2,
+              "PUT other": 2,
+              "PUT page": 2,
+              "PUT root": 3
+            },
+            "statuses": {
+              "200": 7,
+              "304": 2,
+              "404": 1
+            },
+            "request_seconds": 0.039329,
+            "latency_ms": {
+              "GET other": {
+                "mean": 3.206,
+                "max": 3.206
+              },
+              "GET root": {
+                "mean": 3.085,
+                "max": 3.377
+              },
+              "PUT other": {
+                "mean": 4.296,
+                "max": 4.9
+              },
+              "PUT page": {
+                "mean": 3.894,
+                "max": 4.174
+              },
+              "PUT root": {
+                "mean": 4.524,
+                "max": 5.259
+              }
+            },
+            "detail": {
+              "GET other 404": 1,
+              "GET root 304": 2,
+              "PUT other 200": 2,
+              "PUT page 200": 2,
+              "PUT root 200": 3
+            },
+            "root_put_attempts": 3,
+            "root_put_applied": 3,
+            "root_put_conflicts": 0,
+            "by_client": {
+              "0": {
+                "requests": 10,
+                "root_conflicts": 0
+              }
+            },
+            "response_bytes": 455,
+            "upload_bytes": 1599,
+            "upload_bytes_by_category": {
+              "other": 265,
+              "page": 1010,
+              "root": 324
+            }
+          },
+          "setup": true
+        },
+        {
+          "name": "mount",
+          "wall_seconds": 4.256857872009277,
+          "s3": {
+            "requests": 4,
+            "methods": {
+              "GET other": 1,
+              "GET page": 1,
+              "GET root": 2
+            },
+            "statuses": {
+              "200": 3,
+              "304": 1
+            },
+            "request_seconds": 0.021867,
+            "latency_ms": {
+              "GET other": {
+                "mean": 7.315,
+                "max": 7.315
+              },
+              "GET page": {
+                "mean": 5.243,
+                "max": 5.243
+              },
+              "GET root": {
+                "mean": 4.655,
+                "max": 6.321
+              }
+            },
+            "detail": {
+              "GET other 200": 1,
+              "GET page 200": 1,
+              "GET root 200": 1,
+              "GET root 304": 1
+            },
+            "root_put_attempts": 0,
+            "root_put_applied": 0,
+            "root_put_conflicts": 0,
+            "by_client": {
+              "0": {
+                "requests": 4,
+                "root_conflicts": 0
+              }
+            },
+            "response_bytes": 958,
+            "upload_bytes": 0,
+            "upload_bytes_by_category": {}
+          },
+          "setup": true
+        },
+        {
+          "name": "seed_directory",
+          "wall_seconds": 56.86122488975525,
+          "s3": {
+            "requests": 1315,
+            "methods": {
+              "PUT page": 774,
+              "PUT revision": 241,
+              "PUT root": 300
+            },
+            "statuses": {
+              "200": 1315
+            },
+            "request_seconds": 7.275657,
+            "latency_ms": {
+              "PUT page": {
+                "mean": 6.054,
+                "max": 29.839
+              },
+              "PUT revision": {
+                "mean": 5.089,
+                "max": 23.924
+              },
+              "PUT root": {
+                "mean": 4.545,
+                "max": 12.958
+              }
+            },
+            "detail": {
+              "PUT page 200": 774,
+              "PUT revision 200": 241,
+              "PUT root 200": 300
+            },
+            "root_put_attempts": 300,
+            "root_put_applied": 300,
+            "root_put_conflicts": 0,
+            "by_client": {
+              "0": {
+                "requests": 1315,
+                "root_conflicts": 0
+              }
+            },
+            "response_bytes": 0,
+            "upload_bytes": 7565776,
+            "upload_bytes_by_category": {
+              "page": 6074061,
+              "revision": 738877,
+              "root": 752838
+            }
+          },
+          "setup": true
+        },
+        {
+          "name": "list_attributes_cold",
+          "wall_seconds": 0.5169391632080078,
+          "s3": {
+            "requests": 12,
+            "methods": {
+              "GET page": 8,
+              "GET revision": 4
+            },
+            "statuses": {
+              "200": 12
+            },
+            "request_seconds": 0.056284,
+            "latency_ms": {
+              "GET page": {
+                "mean": 5.167,
+                "max": 9.329
+              },
+              "GET revision": {
+                "mean": 3.737,
+                "max": 3.785
+              }
+            },
+            "detail": {
+              "GET page 200": 8,
+              "GET revision 200": 4
+            },
+            "root_put_attempts": 0,
+            "root_put_applied": 0,
+            "root_put_conflicts": 0,
+            "by_client": {
+              "0": {
+                "requests": 12,
+                "root_conflicts": 0
+              }
+            },
+            "response_bytes": 93874,
+            "upload_bytes": 0,
+            "upload_bytes_by_category": {}
+          }
+        },
+        {
+          "name": "list_attributes_repeat",
+          "wall_seconds": 0.31741976737976074,
+          "s3": {
+            "requests": 0,
+            "methods": {},
+            "statuses": {},
+            "request_seconds": 0,
+            "latency_ms": {},
+            "detail": {},
+            "root_put_attempts": 0,
+            "root_put_applied": 0,
+            "root_put_conflicts": 0,
+            "by_client": {},
+            "response_bytes": 0,
+            "upload_bytes": 0,
+            "upload_bytes_by_category": {}
+          }
+        },
+        {
+          "name": "metadata_updates",
+          "wall_seconds": 1.0568170547485352,
+          "s3": {
+            "requests": 60,
+            "methods": {
+              "PUT page": 40,
+              "PUT root": 20
+            },
+            "statuses": {
+              "200": 60
+            },
+            "request_seconds": 0.254585,
+            "latency_ms": {
+              "PUT page": {
+                "mean": 4.247,
+                "max": 5.945
+              },
+              "PUT root": {
+                "mean": 4.236,
+                "max": 4.733
+              }
+            },
+            "detail": {
+              "PUT page 200": 40,
+              "PUT root 200": 20
+            },
+            "root_put_attempts": 20,
+            "root_put_applied": 20,
+            "root_put_conflicts": 0,
+            "by_client": {
+              "0": {
+                "requests": 60,
+                "root_conflicts": 0
+              }
+            },
+            "response_bytes": 0,
+            "upload_bytes": 348494,
+            "upload_bytes_by_category": {
+              "page": 264554,
+              "root": 83940
+            }
+          },
+          "updates": 20,
+          "update_files": 1,
+          "added_round_trip_ms": 0,
+          "inventory_before": {
+            "Current listed objects": 1021,
+            "Current listed bytes": 6820699
+          },
+          "inventory_after": {
+            "Current listed objects": 1061,
+            "Current listed bytes": 7085253
+          }
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,11 @@
+--- a/src/btree.rs
++++ b/src/btree.rs
+@@ -16,7 +16,7 @@
+ use zeroize::Zeroizing;
+ 
+ pub(crate) const MAX_ITEMS: usize = 128;
+-pub(crate) const TARGET_BYTES: usize = 16 * 1024;
++pub(crate) const TARGET_BYTES: usize = 20 * 1024;
+ pub(crate) const MAX_BYTES: usize = 64 * 1024;
+ const MAX_HEIGHT: u8 = 64;
+ const FRAME_RESERVE: usize = 32;

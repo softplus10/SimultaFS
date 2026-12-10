@@ -462,11 +462,7 @@ async fn a_concurrent_commit_rebases_capture_without_changing_its_t0_tree() {
     let catalog = v.read_snapshot_catalog().await.unwrap();
     v.publish_snapshot_catalog(
         &catalog.catalog,
-        &[crate::format::header::Extension {
-            kind: 0x8ffe,
-            required: false,
-            value: vec![42; 3072],
-        }],
+        &external_extensions(),
         Some(&catalog.etag),
     )
     .await

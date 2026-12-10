@@ -1,12 +1,13 @@
 //! Encrypted file-index pages and batched COW path edits.
 use super::{Error, Loaded, Piece, Result, Volume};
 use crate::{
+    btree::{Address, Change, Engine, Input, Node, Packing, Prepared, Spec, Store, View},
     crypto::{self, objects},
     format::{
-        file_index::{Child, FANOUT, FileRoot, MAX_ENTRIES, MAX_HEIGHT, Page, Record, Root, Value},
+        file_index::{Child, FileRoot, MAX_ENTRIES, MAX_HEIGHT, Page, Record, Root, Value},
         inode::{self, ChunkedContent, InodeContent, Mutation},
     },
-    storage::s3::PutResult,
+    storage::{BoxFuture, s3::PutResult},
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -17,6 +18,109 @@ pub(super) struct IndexState {
     pub root: FileRoot,
     pub pages: BTreeMap<[u8; 16], Page>,
     _memory: Arc<super::resources::Memory>,
+}
+#[derive(Clone)]
+struct FileTree;
+impl Spec for FileTree {
+    const PACKING: Packing = Packing::new(crate::btree::MAX_ITEMS, 16 * 1024);
+    type Key = u64;
+    type Entry = Record;
+    type Child = Child;
+    type Page = Page;
+    fn key(entry: &Record) -> &u64 {
+        &entry.start
+    }
+    fn first(child: &Child) -> &u64 {
+        &child.first
+    }
+    fn address(child: &Child) -> Address {
+        Address {
+            id: child.id,
+            len: child.len,
+        }
+    }
+    fn view(page: &Page) -> View<'_, Record, Child> {
+        match page {
+            Page::Leaf(v) => View::Leaf(v),
+            Page::Branch(v) => View::Branch(v),
+        }
+    }
+    fn leaf(entries: Vec<Record>) -> Page {
+        Page::Leaf(entries)
+    }
+    fn branch(children: Vec<Child>) -> Page {
+        Page::Branch(children)
+    }
+    fn encode(page: &Page) -> std::result::Result<Vec<u8>, crate::format::header::FormatError> {
+        page.encode()
+    }
+    fn summarize(
+        page: &Page,
+        address: Address,
+        _height: u8,
+    ) -> std::result::Result<Child, crate::format::header::FormatError> {
+        let (first, end, count) = page.bounds();
+        let child = Child {
+            first,
+            end,
+            count,
+            id: address.id,
+            len: address.len,
+        };
+        child.validate()?;
+        Ok(child)
+    }
+}
+struct FileStore<'a> {
+    volume: &'a Volume,
+    loaded: &'a Loaded,
+    cache: tokio::sync::Mutex<&'a mut BTreeMap<[u8; 16], Page>>,
+}
+impl Store<FileTree> for FileStore<'_> {
+    type Error = Error;
+    type Writes = ();
+    fn invalid(&self, _: &'static str) -> Error {
+        Error::Invalid
+    }
+    fn too_large(&self) -> Error {
+        Error::TooLarge
+    }
+    fn conflict(&self) -> Error {
+        Error::Conflict
+    }
+    fn load<'a>(&'a self, input: &'a Input<FileTree>) -> BoxFuture<'a, Result<(Arc<Page>, u8)>> {
+        Box::pin(async move {
+            let (child, height) = input.expected.as_ref().ok_or(Error::Invalid)?;
+            let mut cache = self.cache.lock().await;
+            let page = self
+                .volume
+                .index_page(self.loaded, child, *height, &mut cache)
+                .await?;
+            Ok((Arc::new(page), *height))
+        })
+    }
+    fn stage<'a>(&'a self, node: &'a Node<FileTree>, _: &'a mut ()) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let name = self.volume.file_page_name(self.loaded, &node.child)?;
+            let bytes = objects::seal_chunk(
+                &self.loaded.key,
+                &self.volume.fs_id,
+                &name,
+                &self.loaded.suite,
+                node.plain.as_ref().ok_or(Error::Invalid)?,
+            )?;
+            match self.volume.store.put(&name, bytes, None).await? {
+                PutResult::Applied(_) => {}
+                PutResult::Conflict => return Err(Error::Conflict),
+            }
+            let page = node.page.as_ref().ok_or(Error::Invalid)?;
+            self.cache
+                .lock()
+                .await
+                .insert(node.child.id, (**page).clone());
+            Ok(())
+        })
+    }
 }
 impl Volume {
     pub(super) fn file_page_name(&self, l: &Loaded, c: &Child) -> Result<String> {
@@ -293,93 +397,6 @@ impl Volume {
         l._reader = None; // the complete private index is now in the bounded page cache
         Ok(())
     }
-    async fn write_index_page(
-        &self,
-        l: &Loaded,
-        page: Page,
-        cache: &mut BTreeMap<[u8; 16], Page>,
-    ) -> Result<Child> {
-        let plain = zeroize::Zeroizing::new(page.encode()?);
-        let (first, end, count) = page.bounds();
-        let id = crypto::random_array()?;
-        let child = Child {
-            first,
-            end,
-            count,
-            id,
-            len: plain.len() as u32,
-        };
-        child.validate()?;
-        let name = self.file_page_name(l, &child)?;
-        let bytes = objects::seal_chunk(&l.key, &self.fs_id, &name, &l.suite, &plain)?;
-        match self.store.put(&name, bytes, None).await? {
-            PutResult::Applied(_) => {}
-            PutResult::Conflict => return Err(Error::Conflict),
-        }
-        cache.insert(id, page);
-        Ok(child)
-    }
-    fn edit_index<'a>(
-        &'a self,
-        l: &'a Loaded,
-        c: Child,
-        height: u8,
-        changes: BTreeMap<u64, Option<Record>>,
-        cache: &'a mut BTreeMap<[u8; 16], Page>,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<Child>>> + Send + 'a>> {
-        Box::pin(async move {
-            if changes.is_empty() {
-                return Ok(vec![c]);
-            }
-            let original = self.index_page(l, &c, height, cache).await?;
-            let pages = match &original {
-                Page::Leaf(records) => {
-                    let mut map: BTreeMap<_, _> =
-                        records.iter().map(|r| (r.start, r.clone())).collect();
-                    for (k, v) in changes {
-                        if let Some(v) = v {
-                            map.insert(k, v);
-                        } else {
-                            map.remove(&k);
-                        }
-                    }
-                    let records: Vec<_> = map.into_values().collect();
-                    records
-                        .chunks(FANOUT)
-                        .map(|v| Page::Leaf(v.to_vec()))
-                        .collect::<Vec<_>>()
-                }
-                Page::Branch(children) => {
-                    let mut edits: Vec<BTreeMap<u64, Option<Record>>> =
-                        vec![BTreeMap::new(); children.len()];
-                    for (key, value) in changes {
-                        let i = children
-                            .partition_point(|c| c.first <= key)
-                            .saturating_sub(1);
-                        edits[i].insert(key, value);
-                    }
-                    let mut next = vec![];
-                    for (child, edits) in children.iter().zip(edits) {
-                        next.extend(
-                            self.edit_index(l, child.clone(), height - 1, edits, cache)
-                                .await?,
-                        );
-                    }
-                    next.chunks(FANOUT)
-                        .map(|v| Page::Branch(v.to_vec()))
-                        .collect()
-                }
-            };
-            if pages.len() == 1 && pages[0] == original {
-                return Ok(vec![c]);
-            }
-            let mut result = vec![];
-            for p in pages {
-                result.push(self.write_index_page(l, p, cache).await?);
-            }
-            Ok(result)
-        })
-    }
     async fn reconcile_index(
         &self,
         l: &Loaded,
@@ -390,75 +407,54 @@ impl Volume {
         if records.len() as u64 > MAX_ENTRIES {
             return Err(Error::TooLarge);
         }
-        if let Some(root) = old {
+        let store = FileStore {
+            volume: self,
+            loaded: l,
+            cache: tokio::sync::Mutex::new(cache),
+        };
+        let engine = Engine::<FileTree, _>::new(&store);
+        let tree = if let Some(root) = old {
+            let mut cache = store.cache.lock().await;
             let previous = self
-                .index_records(l, &Some(root.clone()), cache, None)
+                .index_records(l, &Some(root.clone()), &mut cache, None)
                 .await?;
+            drop(cache);
             let next: BTreeMap<_, _> = records.into_iter().map(|r| (r.start, r)).collect();
             let previous: BTreeMap<_, _> = previous.into_iter().map(|r| (r.start, r)).collect();
             let mut changes = BTreeMap::new();
-            for (&k, r) in &previous {
-                if next.get(&k) != Some(r) {
-                    changes.insert(k, next.get(&k).cloned());
+            for (&key, record) in &previous {
+                if next.get(&key) != Some(record) {
+                    changes.insert(key, Change::any(next.get(&key).cloned()));
                 }
             }
-            for (&k, r) in &next {
-                if !previous.contains_key(&k) {
-                    changes.insert(k, Some(r.clone()));
+            for (&key, record) in &next {
+                if !previous.contains_key(&key) {
+                    changes.insert(key, Change::any(Some(record.clone())));
                 }
             }
-            let mut children = self
-                .edit_index(l, root.child, root.height, changes, cache)
+            let edit = engine
+                .apply(
+                    Some(Input::child(root.child, root.height)),
+                    changes,
+                    &mut Prepared::new(),
+                    &mut (),
+                )
                 .await?;
-            let mut height = root.height;
-            while children.len() > 1 {
-                let mut parents = vec![];
-                for group in children.chunks(FANOUT) {
-                    parents.push(
-                        self.write_index_page(l, Page::Branch(group.to_vec()), cache)
-                            .await?,
-                    );
-                }
-                children = parents;
-                height += 1;
-            }
-            let Some(mut child) = children.pop() else {
-                return Ok(None);
-            };
-            while height > 0 {
-                match self.index_page(l, &child, height, cache).await? {
-                    Page::Branch(v) if v.len() == 1 => {
-                        child = v[0].clone();
-                        height -= 1;
-                    }
-                    _ => break,
-                }
-            }
-            if height > MAX_HEIGHT {
-                return Err(Error::TooLarge);
-            }
-            Ok(Some(Root { child, height }))
+            engine.finish(edit, &mut ()).await?
         } else {
-            let mut children = vec![];
-            for group in records.chunks(FANOUT) {
-                children.push(
-                    self.write_index_page(l, Page::Leaf(group.to_vec()), cache)
-                        .await?,
-                );
-            }
-            let mut height = 0;
-            while children.len() > 1 {
-                let mut parents = vec![];
-                for group in children.chunks(FANOUT) {
-                    parents.push(
-                        self.write_index_page(l, Page::Branch(group.to_vec()), cache)
-                            .await?,
-                    );
+            engine.build(records, &mut ()).await?
+        };
+        match tree.root {
+            None => Ok(None),
+            Some(root) => {
+                if root.height > MAX_HEIGHT {
+                    return Err(Error::TooLarge);
                 }
-                children = parents;
-                height += 1;
+                Ok(Some(Root {
+                    child: root.child,
+                    height: root.height,
+                }))
             }
-            Ok(children.pop().map(|child| Root { child, height }))
         }
     }
     pub(super) async fn publish_file(&self, l: &Loaded, body: inode::InodeBody) -> Result<Loaded> {

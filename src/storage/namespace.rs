@@ -12,7 +12,6 @@ use crate::{
         namespace::{self as wire, Child, Entry, Page, Reference, Root},
     },
 };
-use sha2::Digest;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{
@@ -58,17 +57,7 @@ impl PageCache {
         self.entries.push_back((key, page));
     }
 }
-type PreparedKey = ([u8; 16], u32, [u8; 32]);
-#[derive(Default)]
-struct Prepared {
-    entries: BTreeMap<PreparedKey, (Vec<u8>, tree::Nodes)>,
-    bytes: usize,
-}
-impl Prepared {
-    fn new() -> Self {
-        Self::default()
-    }
-}
+type Prepared = crate::btree::Prepared<tree::Metadata>;
 #[path = "online_gc.rs"]
 mod online_gc;
 #[path = "metadata_tree.rs"]

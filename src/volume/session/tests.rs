@@ -29,7 +29,7 @@ use crate::{
     storage::s3::{Connection, PutResult},
     volume::WriterPolicy,
 };
-use fixture::{Server, chunk_names, collect_old_packs, wait_for};
+use fixture::{Server, chunk_names, collect_old_packs, external_extensions, wait_for};
 use std::{
     collections::BTreeSet,
     sync::{Mutex, atomic::Ordering},

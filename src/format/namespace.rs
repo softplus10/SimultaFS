@@ -1,17 +1,17 @@
-//! Atomic namespace v5: COW metadata, retained roots and online GC fences.
+//! Atomic namespace v6: shared COW metadata, retained roots and online GC fences.
 use super::{
     codec,
     header::{Algorithm, FormatError, SealedRegion},
 };
 use serde::{Deserialize, Serialize};
 
-pub const VERSION: u16 = 5;
-pub const MAX_INLINE: usize = 2048;
+pub const VERSION: u16 = 6;
+pub const MAX_INLINE: usize = 4096;
 pub const MAX_PAGE: usize = 64 * 1024;
 pub const MAX_ROOT: usize = 16 * 1024;
-pub const LEAF_ENTRIES: usize = 128;
-pub const FANOUT: usize = 32;
-pub const TARGET_PAGE: usize = 16 * 1024;
+pub const LEAF_ENTRIES: usize = crate::btree::MAX_ITEMS;
+pub const FANOUT: usize = crate::btree::MAX_ITEMS;
+pub const TARGET_PAGE: usize = crate::btree::TARGET_BYTES;
 pub const RECENT_COMMITS: usize = 256;
 pub const MAX_DEPTH: usize = 64;
 
@@ -44,7 +44,10 @@ pub struct Entry {
     pub key: String,
     pub value: Reference,
     /// Canonical embedded ciphertext for a small revision. Empty means external.
-    #[serde(deserialize_with = "codec::bounded::<_, _, MAX_INLINE>")]
+    #[serde(
+        serialize_with = "codec::serialize_bytes",
+        deserialize_with = "codec::bounded_bytes::<_, MAX_INLINE>"
+    )]
     pub inline: Vec<u8>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
