@@ -2,10 +2,7 @@
 use super::super::{
     Error, Loaded, Piece, Result, Volume, intervals::IntervalSet, pieces, resources,
 };
-use crate::{
-    crypto::objects,
-    format::inode::{self, InodeContent},
-};
+use crate::format::inode::{self, InodeContent};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::File,
@@ -284,37 +281,14 @@ impl SpoolStore {
         self.accounting.charge_many(&reservation)?;
         let mut tasks = JoinSet::new();
         for group in groups.into_values() {
-            let piece = &group[0];
-            let chunk_len = piece.chunk_len;
-            let name = volume.data_name(&piece.object);
-            let record_offset = piece.record_offset;
-            let data = piece.data.clone();
             let suite = base.suite.clone();
             let task_volume = volume.clone();
             tasks.spawn(async move {
+                let piece = &group[0];
                 let memory = task_volume
                     .resources
-                    .work_memory(resources::record_buffer_bytes(chunk_len))?;
-                let bytes = task_volume
-                    .store
-                    .get_data_range(
-                        &name,
-                        u64::from(record_offset),
-                        chunk_len as usize
-                            + crate::crypto::encryption::nonce_size(&suite)?
-                            + crate::crypto::encryption::TAG_SIZE,
-                    )
-                    .await?
-                    .ok_or(Error::ChunkMissing)?
-                    .bytes;
-                let context = crate::format::data_chunk::RecordContext {
-                    filesystem_id: &task_volume.fs_id,
-                    data_id: &data.id,
-                    object_key: &name,
-                    offset: record_offset,
-                };
-                let key = crate::crypto::SecretKey::from_bytes(data.key);
-                let plaintext = objects::open_record(&key, &context, &suite, chunk_len, &bytes)?;
+                    .work_memory(resources::record_buffer_bytes(piece.chunk_len))?;
+                let plaintext = task_volume.read_data_record(piece, &suite, None).await?;
                 Ok::<_, Error>((group, plaintext, memory))
             });
             if tasks.len() >= volume.writer.parallelism {

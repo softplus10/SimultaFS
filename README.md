@@ -33,7 +33,8 @@ the background every five minutes; the interval and retention are configurable. 
 still require exclusive offline GC. New clean opens validate the latest inode.
 Numeric uid/gid/mode/timestamps are persisted. Full POSIX semantics remain future work. Offline namespace checking
 and repair use [fsck](docs/fsck.md); offline inspection and collection use
-[gc](docs/garbage-collection.md). See the [policy contract](docs/concurrency-and-metadata.md).
+[gc](docs/garbage-collection.md). Use [scrub](docs/scrub.md) to authenticate
+live and snapshot data records. See the [policy contract](docs/concurrency-and-metadata.md).
 Large directories promote to an [encrypted B+tree](docs/directory-index.md), with
 path-copy updates published by the same directory inode CAS.
 Large file references and last-writer ranges use an [encrypted file index](docs/file-index.md).
