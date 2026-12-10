@@ -65,11 +65,25 @@ impl FileSession {
         };
         // Dirty ranges describe all accepted local bytes, including writes
         // already staged for upload. Cached reads never add a data range.
-        let mut visit_stored = |start: u64, end: u64| {
+        let mut visit_present = |start, end| {
             while let Some((a, b)) = dirty.next_if(|&(a, _)| a <= start) {
                 consider(a, b)?;
             }
-            consider(start, end.min(limit))
+            consider(start, end)
+        };
+        let mut visit_stored = |start: u64, end: u64| {
+            let end = end.min(limit);
+            let mut next = start;
+            for &(a, b) in self.edits.holes.overlapping(start, end) {
+                if next < a {
+                    visit_present(next, a)?;
+                }
+                next = b;
+            }
+            if next < end {
+                visit_present(next, end)?;
+            }
+            Continue(())
         };
         let found = match &self.base.body.content {
             _ if offset >= limit => Continue(()),

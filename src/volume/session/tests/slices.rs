@@ -1,6 +1,55 @@
 use super::*;
 
 #[tokio::test]
+async fn hole_punch_removes_committed_and_staged_bytes_at_exact_offsets() {
+    let server = Server::new();
+    let chunk = 128 * 1024;
+    let (volume, mut file) = server.file_with_single_record_packs(chunk).await;
+    use SparseSeek::{Data, Hole};
+
+    file.write(0, &vec![7; chunk]).await.unwrap();
+    file.commit().await.unwrap();
+    let puts = server.state.pack_puts.load(Ordering::SeqCst);
+    assert_eq!(file.read(1022, 6).await.unwrap(), vec![7; 6]);
+    file.punch_hole(1023, 4, false).await.unwrap();
+    assert_eq!(file.read(1022, 6).await.unwrap(), [7, 0, 0, 0, 0, 7]);
+    assert_eq!(file.seek_sparse(0, Hole).await.unwrap(), Some(1023));
+    assert_eq!(file.seek_sparse(1023, Data).await.unwrap(), Some(1027));
+    file.commit().await.unwrap();
+    assert_eq!(server.state.pack_puts.load(Ordering::SeqCst), puts);
+
+    let append = (chunk * 2) as u64;
+    file.write(append, &vec![8; chunk]).await.unwrap();
+    assert_eq!(file.uploads.staged_len(), 1);
+    file.punch_hole(append + 1, (chunk * 2) as u64, false)
+        .await
+        .unwrap();
+    file.write(append + 2, b"x").await.unwrap();
+    assert_eq!(file.read(append, 6).await.unwrap(), [8, 0, b'x', 0, 0, 0]);
+    assert_eq!(
+        file.seek_sparse(append + 1, Data).await.unwrap(),
+        Some(append + 2)
+    );
+    assert_eq!(
+        file.seek_sparse(append + 2, Hole).await.unwrap(),
+        Some(append + 3)
+    );
+    file.commit().await.unwrap();
+    let mut reopened = volume
+        .file(volume.load(file.base.body.id).await.unwrap(), &server.cache)
+        .unwrap();
+    assert_eq!(reopened.size, append + chunk as u64);
+    assert_eq!(
+        reopened.read(append, 6).await.unwrap(),
+        [8, 0, b'x', 0, 0, 0]
+    );
+    assert_eq!(
+        reopened.seek_sparse(append + 2, Hole).await.unwrap(),
+        Some(append + 3)
+    );
+}
+
+#[tokio::test]
 async fn sparse_seek_observes_inline_truncation_and_staged_zero_writes() {
     let server = Server::new();
     let chunk = 128 * 1024;

@@ -144,9 +144,13 @@ S3 request and inode-registry limits.
   unlink (including open files), rename/replacement, rmdir, hard links, symlinks,
   directory listing, explicit fsync, asynchronous close and remount persistence.
 - `SEEK_DATA` and `SEEK_HOLE` use the open file's working view, including pending
-  writes and truncates. Inline bytes and explicit zero writes count as data.
+  writes, truncates and hole punches. Explicit zero writes and stored inline bytes
+  in a newly opened session count as data.
   `SEEK_HOLE` can return EOF as the first hole after data. A search starting at
   or beyond EOF returns `ENXIO`.
+- `fallocate(PUNCH_HOLE | KEEP_SIZE)` clears the requested range through EOF
+  while preserving file size. It uses the same writeback and conflict rules as
+  writes and truncation. Packs remain live while a surviving extent references them.
 - Small files inline in inodes, larger files stored as independently encrypted
   records in immutable shared [UUID packs](data-packs.md). Separate derived keys
   for inode bodies and data.
@@ -229,7 +233,7 @@ append, polling and DAC rules. `--inode-poll-seconds` defaults to five seconds;
 `--allow-root` permits only root and the mount owner and conflicts with `--allow-other`.
 Rename, rmdir, hard links and symlinks are supported as described in
 [atomic namespace transactions](atomic-namespace.md). ACLs, xattrs, application locks and
-fallocate are unsupported. Cross-directory rename uses the namespace-root transaction.
+other fallocate modes remain unsupported. Cross-directory rename uses the namespace-root transaction.
 Successful inode commits retain data packs, which may be shared by other inodes.
 Excluded private metadata remains physically immutable until exclusive offline GC.
 That metadata cleanup requires S3 DeleteObject permission; failures are logged

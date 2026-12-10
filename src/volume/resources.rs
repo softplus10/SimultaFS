@@ -158,6 +158,14 @@ impl Spool {
     pub fn truncate(&mut self, size: u64) {
         let end = size.saturating_add(4095) / 4096 * 4096;
         self.ranges.truncate(end);
+        self.release_unused();
+    }
+    pub fn discard_range(&mut self, start: u64, end: u64) {
+        self.ranges
+            .remove(start.div_ceil(4096) * 4096, end / 4096 * 4096);
+        self.release_unused();
+    }
+    fn release_unused(&mut self) {
         let bytes = self.ranges.total_len();
         let mut s = self
             .resources

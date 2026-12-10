@@ -12,6 +12,7 @@ pub(super) struct PendingEdits {
     pub attributes_actor: Option<(u32, u32)>,
     pub ranges: IntervalSet,
     pub holes: IntervalSet,
+    pub punches: IntervalSet,
     pub resize_ranges: Vec<(u64, u64)>,
     pub append_generation: bool,
     pub resized: bool,
@@ -43,6 +44,7 @@ impl PendingEdits {
             attributes_actor: None,
             ranges: IntervalSet::new(),
             holes,
+            punches: IntervalSet::new(),
             resize_ranges: Vec::new(),
             append_generation: false,
             resized: false,
@@ -53,7 +55,7 @@ impl PendingEdits {
     }
 
     pub fn metadata_count(&self) -> usize {
-        self.holes.len() + self.ranges.len() + self.resize_ranges.len()
+        self.holes.len() + self.ranges.len() + self.resize_ranges.len() + self.punches.len()
     }
 
     pub fn extend_base_holes(&mut self, base: &Loaded, limit: u64) {
@@ -95,6 +97,7 @@ impl PendingEdits {
         let local: Vec<_> = self
             .ranges
             .iter()
+            .chain(self.punches.iter())
             .chain(&self.resize_ranges)
             .copied()
             .collect();
@@ -115,7 +118,11 @@ impl PendingEdits {
             }
         }
         if !self.resized
-            && self.ranges.iter().any(|&(_, b)| b > latest_size)
+            && self
+                .ranges
+                .iter()
+                .chain(self.punches.iter())
+                .any(|&(_, b)| b > latest_size)
             && !self.append_generation
         {
             return Err(Error::Conflict);
@@ -131,6 +138,7 @@ impl PendingEdits {
             self.holes.insert(prev_size, offset);
         }
         self.holes.remove(offset, end);
+        self.punches.remove(offset, end);
         self.append_generation |= end > base_size;
         self.ranges.insert(offset, end);
         self.attributes.mtime = None;
@@ -145,8 +153,17 @@ impl PendingEdits {
         } else {
             self.holes.truncate(next_size);
             self.ranges.truncate(next_size);
+            self.punches.truncate(next_size);
         }
         self.resized = true;
+        self.attributes.mtime = None;
+        self.changed = true;
+    }
+
+    pub fn record_punch(&mut self, offset: u64, end: u64) {
+        self.ranges.remove(offset, end);
+        self.holes.insert(offset, end);
+        self.punches.insert(offset, end);
         self.attributes.mtime = None;
         self.changed = true;
     }
@@ -154,6 +171,7 @@ impl PendingEdits {
     pub fn build_mutation(&self, next_generation: u64) -> Option<Mutation> {
         let mut ranges = self.ranges.as_slice().to_vec();
         ranges.extend(self.resize_ranges.iter().copied());
+        ranges.extend(self.punches.iter().copied());
         if ranges.is_empty() && self.attributes.is_empty() {
             return None;
         }
@@ -180,6 +198,7 @@ impl PendingEdits {
         self.prune_local_generations(base);
         self.changed = false;
         self.ranges.clear();
+        self.punches.clear();
         self.attributes = MetadataUpdate::default();
         self.attributes_actor = None;
         self.append_generation = false;

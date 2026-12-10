@@ -137,8 +137,8 @@ impl FileSession {
             .ensure_range(
                 &self.volume,
                 &self.base,
-                start,
-                end,
+                start..end,
+                &self.edits.holes,
                 &mut self.working_memory,
                 other_meta,
             )
@@ -151,8 +151,8 @@ impl FileSession {
                     .ensure_range(
                         &self.volume,
                         &self.base,
-                        start,
-                        end,
+                        start..end,
+                        &self.edits.holes,
                         &mut self.working_memory,
                         other_meta,
                     )
@@ -188,9 +188,13 @@ impl FileSession {
         if len == 0 {
             return Ok(Vec::new());
         }
-        self.ensure(offset, offset + len as u64).await?;
+        let end = offset + len as u64;
+        self.ensure(offset, end).await?;
         let mut bytes = vec![0; len];
         self.spool.read_exact_at(&mut bytes, offset)?;
+        for &(a, b) in self.edits.holes.overlapping(offset, end) {
+            bytes[(a.max(offset) - offset) as usize..(b.min(end) - offset) as usize].fill(0);
+        }
         Ok(bytes)
     }
 
@@ -343,6 +347,48 @@ impl FileSession {
         self.checkpoint_local()
     }
 
+    /// Deallocate a byte range while preserving the current logical size.
+    pub async fn punch_hole(&mut self, offset: u64, length: u64, clear_setid: bool) -> Result<()> {
+        if length == 0 {
+            return Err(Error::Invalid);
+        }
+        let end = offset.checked_add(length).ok_or(Error::TooLarge)?;
+        self.check_size(end)?;
+        self.volume.ensure_usable(self.base.body.id)?;
+        for _ in 0..CAS_ATTEMPTS {
+            let end = end.min(self.size);
+            if offset >= end {
+                return Ok(());
+            }
+            match self.prepare().await {
+                Err(Error::ChunkMissing) => self.refresh(true).await?,
+                result => {
+                    result?;
+                    self.punch_range(offset, end)?;
+                    if clear_setid {
+                        self.clear_setid_metadata();
+                    }
+                    return self.checkpoint_local_async().await;
+                }
+            }
+        }
+        Err(Error::Conflict)
+    }
+
+    fn punch_range(&mut self, offset: u64, end: u64) -> Result<()> {
+        if self.edits.punches.len() >= 65_536 {
+            return Err(Error::TooLarge);
+        }
+        self.account_metadata(8)?;
+        self.spool.discard_range(offset, end);
+        self.uploads.invalidate_range(offset, end);
+        self.edits.record_punch(offset, end);
+        self.metadata.mtime = Timestamp::now();
+        self.metadata.ctime = self.metadata.mtime;
+        self.persistent_dirty = true;
+        Ok(())
+    }
+
     fn reusable(&self) -> Vec<Piece> {
         let limit = self.spool.visible_size().min(self.size);
         let mut result = Vec::new();
@@ -353,6 +399,7 @@ impl FileSession {
             let mut retained =
                 IntervalSet::from_ranges([(piece.offset, piece.offset + u64::from(piece.len))]);
             retained.subtract(&self.edits.ranges);
+            retained.subtract(&self.edits.punches);
             result.extend(retained.iter().filter_map(|&(a, b)| piece.clip(a, b)));
         }
         result.extend(self.uploads.staged_pieces().cloned());
@@ -484,15 +531,22 @@ impl FileSession {
     /// session mutex through publication: later writes enter the next generation.
     pub fn clear_setid(&mut self) -> Result<()> {
         self.volume.ensure_usable(self.base.body.id)?;
-        let mode = self.metadata.mode & !0o6000;
-        if mode != self.metadata.mode {
-            self.metadata.mode = mode;
-            self.edits.attributes.mode = Some(mode);
-            self.edits.changed = true;
-            self.persistent_dirty = true;
+        if self.clear_setid_metadata() {
             self.checkpoint_local()?;
         }
         Ok(())
+    }
+
+    fn clear_setid_metadata(&mut self) -> bool {
+        let mode = self.metadata.mode & !0o6000;
+        if mode == self.metadata.mode {
+            return false;
+        }
+        self.metadata.mode = mode;
+        self.edits.attributes.mode = Some(mode);
+        self.edits.changed = true;
+        self.persistent_dirty = true;
+        true
     }
 
     pub fn allocated_size(&self) -> u64 {
@@ -663,6 +717,18 @@ impl FileSession {
                 candidate.resize(self.spool.visible_size())?;
             }
             candidate.resize(self.size)?;
+        } else if !self.edits.punches.is_empty()
+            && self.edits.append_generation
+            && self.size > candidate.size
+        {
+            // A punch can remove the write that originally extended EOF.
+            candidate.resize(self.size)?;
+        }
+        for &(offset, end) in self.edits.punches.iter() {
+            if end > candidate.size {
+                return Err(Error::Conflict);
+            }
+            candidate.punch_range(offset, end)?;
         }
         for &(start, end) in self.edits.ranges.iter() {
             if end > candidate.size && !self.edits.append_generation && !self.edits.resized {
@@ -678,7 +744,9 @@ impl FileSession {
             }
         }
         candidate.metadata = next_metadata;
-        if !self.edits.ranges.is_empty() && self.edits.attributes.mtime.is_none() {
+        if (!self.edits.ranges.is_empty() || !self.edits.punches.is_empty())
+            && self.edits.attributes.mtime.is_none()
+        {
             candidate.metadata.mtime = Timestamp::now();
         }
         candidate.metadata.ctime = Timestamp::now();
@@ -775,7 +843,9 @@ impl FileSession {
                 .iter()
                 .map(|m| m.ranges.len())
                 .sum::<usize>()
-                + 2 * (self.edits.ranges.len() + self.edits.resize_ranges.len())
+                + 2 * (self.edits.ranges.len()
+                    + self.edits.resize_ranges.len()
+                    + self.edits.punches.len())
                 <= 2048
             && self.uploads.is_idle()
     }

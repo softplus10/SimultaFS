@@ -131,6 +131,30 @@ impl Filesystem for S3Filesystem {
         let _trace = simultafs::request_trace::operation("lseek");
         self.handle_lseek(fh, offset, whence, reply)
     }
+    fn fallocate(
+        &self,
+        req: &Request,
+        _ino: INodeNo,
+        fh: FileHandle,
+        offset: u64,
+        length: u64,
+        mode: i32,
+        reply: ReplyEmpty,
+    ) {
+        let _trace = simultafs::request_trace::operation("fallocate");
+        if mode != (libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE) {
+            reply.error(Errno::EOPNOTSUPP);
+            return;
+        }
+        state::reply_empty(reply, || {
+            let session = self.handle(fh)?;
+            self.runtime.block_on(session.lock().unwrap().punch_hole(
+                offset,
+                length,
+                req.uid() != Some(0),
+            ))
+        });
+    }
     fn write(
         &self,
         _req: &Request,

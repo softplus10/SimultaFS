@@ -22,6 +22,9 @@ libc.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_i
 libc.mmap.restype = ctypes.c_void_p
 libc.munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
 libc.munmap.restype = ctypes.c_int
+libc.fallocate.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int64, ctypes.c_int64]
+libc.fallocate.restype = ctypes.c_int
+FALLOC_FL_KEEP_SIZE, FALLOC_FL_PUNCH_HOLE = 1, 2
 MS_ASYNC, MS_SYNC = 1, 4
 roots = [p / "mmap-tests" for p in mounts]
 roots[0].mkdir()
@@ -192,6 +195,30 @@ try:
 finally:
     os.close(fd)
 passed("partial-final-page-keeps-eof")
+
+# A hole in a dirty shared mapping preserves bytes on both sides.
+path, expected = fresh("punch-hole", 3 * page + 123)
+fd = os.open(path, os.O_RDWR)
+try:
+    with mmap.mmap(fd, len(expected), access=mmap.ACCESS_WRITE) as view:
+        view[page - 40:page + 40] = b"P" * 80
+        expected[page - 40:page + 40] = b"P" * 80
+        start, end = page - 17, 2 * page + 61
+        mode = FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE
+        if libc.fallocate(fd, mode, start, end - start) != 0:
+            error = ctypes.get_errno()
+            raise OSError(error, os.strerror(error))
+        expected[start:end] = bytes(end - start)
+        assert view[:] == expected
+        assert os.pread(fd, len(expected), 0) == expected
+        assert os.lseek(fd, 0, os.SEEK_HOLE) == start
+        assert os.lseek(fd, start, os.SEEK_DATA) == end
+        os.fsync(fd)
+    assert os.fstat(fd).st_size == len(expected)
+    assert (roots[1] / path.name).read_bytes() == expected
+finally:
+    os.close(fd)
+passed("hole-punch-invalidates-mapped-range")
 
 # Truncating another FD of the same inode invalidates pages beyond the new EOF.
 path, expected = fresh("truncate", 3 * page)

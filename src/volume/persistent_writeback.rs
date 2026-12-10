@@ -33,6 +33,9 @@ const MAX_ENVELOPE: usize = 128 * 1024 * 1024;
 const MARKER: u16 = 0xb001;
 const MAGIC: &[u8; 8] = b"SMTFSWJ1";
 const MARKER_MAGIC: &[u8; 8] = b"SMTFSWB1";
+// The first sixteen bytes of a legacy body were its nonzero inode ID.
+// Older readers reject this tag rather than replaying an incomplete intent.
+const PUNCH_INTENT_TAG: &[u8] = b"\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0SMTFSWJ2";
 type Id = [u8; 16];
 
 #[derive(Clone, Debug)]
@@ -83,8 +86,51 @@ pub(super) struct Intent {
     pub append: bool,
     pub fields: u8,
     pub actor: Option<(u32, u32)>,
+    #[serde(skip)]
+    pub punches: Vec<(u64, u64)>,
 }
 impl Intent {
+    fn encode(&self) -> Result<Zeroizing<Vec<u8>>> {
+        if self.punches.is_empty() {
+            return Ok(Zeroizing::new(
+                postcard::to_allocvec(self).map_err(|e| Error::Other(e.into()))?,
+            ));
+        }
+        let mut bytes = Zeroizing::new(PUNCH_INTENT_TAG.to_vec());
+        let payload = Zeroizing::new(
+            postcard::to_allocvec(&(self, &self.punches)).map_err(|e| Error::Other(e.into()))?,
+        );
+        bytes.extend_from_slice(&payload);
+        Ok(bytes)
+    }
+
+    fn decode(plain: &[u8]) -> Result<Self> {
+        let intent = if let Some(payload) = plain.strip_prefix(PUNCH_INTENT_TAG) {
+            #[derive(Deserialize)]
+            struct PunchedIntent(
+                Intent,
+                #[serde(deserialize_with = "crate::format::codec::bounded::<_, _, 4096>")]
+                Vec<(u64, u64)>,
+            );
+            let (PunchedIntent(mut intent, punches), rest) =
+                postcard::take_from_bytes(payload).map_err(|e| Error::Other(e.into()))?;
+            if !rest.is_empty() || punches.is_empty() {
+                return Err(Error::Invalid);
+            }
+            intent.punches = punches;
+            intent
+        } else {
+            let (intent, rest) =
+                postcard::take_from_bytes(plain).map_err(|e| Error::Other(e.into()))?;
+            if !rest.is_empty() {
+                return Err(Error::Invalid);
+            }
+            intent
+        };
+        intent.validate()?;
+        Ok(intent)
+    }
+
     pub fn validate(&self) -> Result<()> {
         self.metadata.validate()?;
         if self.inode == [0; 16]
@@ -97,6 +143,7 @@ impl Intent {
             || self.fields & !31 != 0
             || self.patches.len() > SMALL_FILE_LIMIT
             || self.resize_ranges.len() > 65536
+            || self.punches.len() > 4096
         {
             return Err(Error::Invalid);
         }
@@ -115,6 +162,11 @@ impl Intent {
             .resize_ranges
             .iter()
             .any(|(a, b)| a >= b || *b > i64::MAX as u64)
+        {
+            return Err(Error::Invalid);
+        }
+        if self.punches.iter().any(|&(a, b)| a >= b || b > self.size)
+            || self.punches.windows(2).any(|pair| pair[0].1 >= pair[1].0)
         {
             return Err(Error::Invalid);
         }
@@ -417,9 +469,7 @@ impl Journal {
                 .into_bytes();
             let bytes = read_private(&entry.path())?;
             let plain = journal.cipher.open(name, &bytes)?;
-            let intent: Intent =
-                postcard::from_bytes(&plain).map_err(|e| Error::Other(e.into()))?;
-            intent.validate()?;
+            let intent = Intent::decode(&plain)?;
             if intent.intent != id {
                 return Err(Error::Invalid);
             }
@@ -492,9 +542,7 @@ impl Journal {
                 let bytes: Vec<u8> = row.get(3)?;
                 let plain = j.open_record(kind, &key, &bytes)?;
                 if kind == DATA {
-                    let intent: Intent =
-                        postcard::from_bytes(&plain).map_err(|e| Error::Other(e.into()))?;
-                    intent.validate()?;
+                    let intent = Intent::decode(&plain)?;
                     if id_string(intent.intent) != key {
                         return Err(Error::Invalid);
                     }
@@ -593,13 +641,22 @@ impl Journal {
     ) -> Result<()> {
         let plain =
             Zeroizing::new(postcard::to_allocvec(value).map_err(|e| Error::Other(e.into()))?);
+        self.put_plain_record(tx, kind, key, &plain)
+    }
+    fn put_plain_record(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        kind: i64,
+        key: &str,
+        plain: &[u8],
+    ) -> Result<()> {
         let cipher = self.cipher.seal(
             &if kind == DATA {
                 format!("{key}.pending")
             } else {
                 format!("row/{kind}/{key}")
             },
-            &plain,
+            plain,
         )?;
         put(tx, kind, key, &cipher)
     }
@@ -633,7 +690,7 @@ impl Journal {
             let mut stmt=tx.prepare("SELECT id FROM intents WHERE inode=? AND pinned=0")?;
             let obsolete=stmt.query_map([intent.inode.as_slice()],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
             for key in obsolete{delete(tx,DATA,&key)?;tx.execute("DELETE FROM intents WHERE id=?",[key])?;}
-            let key=id_string(intent.intent);j.put_record(tx,DATA,&key,&intent)?;
+            let key=id_string(intent.intent);j.put_plain_record(tx,DATA,&key,&intent.encode()?)?;
             tx.execute("INSERT INTO intents(id,inode,sequence,owner) VALUES(?,?,?,?)",params![key,intent.inode.as_slice(),intent.sequence,owner.id.as_slice()])?;
             j.producers.lock().unwrap().insert(intent.inode,(receipt,Arc::downgrade(&owner)));
             Ok(receipt)
@@ -674,8 +731,7 @@ impl Journal {
                 return Err(std::io::Error::from_raw_os_error(libc::EBUSY).into());
             }
             let cipher = get(tx, DATA, &key)?.ok_or(Error::Invalid)?;
-            let intent: Intent = j.decode(DATA, &key, &cipher)?;
-            intent.validate()?;
+            let intent = Intent::decode(&j.open_record(DATA, &key, &cipher)?)?;
             tx.execute(
                 "UPDATE intents SET owner=? WHERE id=?",
                 params![owner.id.as_slice(), key],
@@ -726,8 +782,7 @@ impl Journal {
         self.with_db(move |j, tx| {
             let key = id_string(receipt.intent);
             let bytes = get(tx, DATA, &key)?.ok_or(Error::Missing)?;
-            let intent: Intent = j.decode(DATA, &key, &bytes)?;
-            intent.validate()?;
+            let intent = Intent::decode(&j.open_record(DATA, &key, &bytes)?)?;
             if intent.receipt() != receipt {
                 return Err(Error::Invalid);
             }

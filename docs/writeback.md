@@ -22,6 +22,10 @@ wait for the shared batch/barrier rather than uploading per file during write.
 Startup recovers the local queue before mounting. The fsync publication boundary
 below remains the same; files outside this opt-in scope keep the default behavior.
 
+Hole punches on eligible files are included in encrypted checkpoints. Recover a
+pending hole punch with a build that supports it before reusing the local cache
+with an older build.
+
 The per-file upload window is bounded by `--parallelism`; a full window applies
 backpressure before taking another chunk snapshot. Snapshot data is owned by the
 upload task, so a later overwrite cannot mutate bytes already being encrypted or

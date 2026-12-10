@@ -9,6 +9,7 @@ use crate::{
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::File,
+    ops::Range,
     os::{fd::AsRawFd, unix::fs::FileExt},
     sync::Arc,
 };
@@ -175,6 +176,28 @@ impl SpoolStore {
         self.cached.truncate(size);
     }
 
+    pub fn discard_range(&mut self, start: u64, end: u64) {
+        if let Some((bytes, _)) = &mut self.memory {
+            let start = (start as usize).min(bytes.len());
+            let end = (end as usize).min(bytes.len());
+            bytes[start..end].fill(0);
+        } else if unsafe {
+            libc::fallocate(
+                self.file.as_raw_fd(),
+                libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+                start as i64,
+                (end - start) as i64,
+            )
+        } != 0
+        {
+            // The working hole map also masks stale spool bytes when the
+            // cache directory's backing filesystem cannot release a range.
+            return;
+        }
+        self.cached.remove(start, end);
+        self.accounting.discard_range(start, end);
+    }
+
     /// Punch holes in the local spool when the session is clean.
     /// Returns true if holes were actually punched and cache entries evicted.
     pub fn evict_clean(&mut self, size: u64) -> bool {
@@ -211,12 +234,14 @@ impl SpoolStore {
         &mut self,
         volume: &Arc<Volume>,
         base: &Loaded,
-        start: u64,
-        end: u64,
+        range: Range<u64>,
+        holes: &IntervalSet,
         working_memory: &mut resources::Memory,
         other_meta_count: usize,
     ) -> Result<()> {
+        let Range { start, end } = range;
         let mut needed = IntervalSet::from_ranges([(start, end.min(self.visible_size))]);
+        needed.subtract(holes);
         needed.subtract(&self.cached);
         if needed.is_empty() {
             return Ok(());
@@ -251,6 +276,7 @@ impl SpoolStore {
                     (p.offset + u64::from(p.len)).min(self.visible_size),
                 )]);
                 missing.subtract(&self.cached);
+                missing.subtract(holes);
                 if !missing.is_empty() {
                     wanted.insert((p.object, p.record_offset));
                 }
@@ -271,17 +297,14 @@ impl SpoolStore {
                 group.push(p);
             }
         }
-        let reservation: Vec<_> = groups
-            .values()
-            .flatten()
-            .map(|p| {
-                (
-                    p.offset,
-                    (p.offset + u64::from(p.len)).min(self.visible_size),
-                )
-            })
-            .collect();
-        self.accounting.charge_many(&reservation)?;
+        let mut reservation = IntervalSet::from_ranges(groups.values().flatten().map(|p| {
+            (
+                p.offset,
+                (p.offset + u64::from(p.len)).min(self.visible_size),
+            )
+        }));
+        reservation.subtract(holes);
+        self.accounting.charge_many(reservation.as_slice())?;
         let mut tasks = JoinSet::new();
         for group in groups.into_values() {
             let piece = &group[0];
@@ -318,12 +341,12 @@ impl SpoolStore {
                 Ok::<_, Error>((group, plaintext, memory))
             });
             if tasks.len() >= volume.writer.parallelism {
-                self.receive_read(&mut tasks, working_memory, other_meta_count)
+                self.receive_read(&mut tasks, holes, working_memory, other_meta_count)
                     .await?;
             }
         }
         while !tasks.is_empty() {
-            self.receive_read(&mut tasks, working_memory, other_meta_count)
+            self.receive_read(&mut tasks, holes, working_memory, other_meta_count)
                 .await?;
         }
         Ok(())
@@ -332,6 +355,7 @@ impl SpoolStore {
     async fn receive_read(
         &mut self,
         tasks: &mut ReadTasks,
+        holes: &IntervalSet,
         working_memory: &mut resources::Memory,
         other_meta_count: usize,
     ) -> Result<()> {
@@ -342,6 +366,7 @@ impl SpoolStore {
                 (piece.offset + u64::from(piece.len)).min(self.visible_size),
             )]);
             missing.subtract(&self.cached);
+            missing.subtract(holes);
             for &(start, end) in missing.iter() {
                 let source = (u64::from(piece.chunk_offset) + start - piece.offset) as usize;
                 let count = self.cached.len() + other_meta_count + 2;
