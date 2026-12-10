@@ -558,6 +558,9 @@ impl Volume {
         mut body: inode::InodeBody,
         expected: Option<&str>,
     ) -> Result<Loaded> {
+        if l.body.metadata.mode & 0o777 != body.metadata.mode & 0o777 {
+            crate::format::xattrs::sync_acl_mode(&mut body)?;
+        }
         if let InodeContent::Chunks(chunks) = &mut body.content {
             let birth = self
                 .store

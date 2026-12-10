@@ -17,7 +17,7 @@ fn create(parent: [u8; 16], name: &str, kind: u8) -> Operation {
         name: name.into(),
         kind,
         metadata: Default::default(),
-        inherit: false,
+        inherit: None,
     }
 }
 async fn finish(queue: &Arc<CommitQueue>, worker: tokio::task::JoinHandle<()>) {

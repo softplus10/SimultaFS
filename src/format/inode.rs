@@ -293,6 +293,11 @@ impl InodeObject {
     }
 }
 impl InodeBody {
+    /// A stored access ACL changes how the mode's group class is interpreted.
+    pub fn has_access_acl(&self) -> Result<bool> {
+        Ok(super::xattrs::decode(self)?.contains_key(super::acl::ACCESS))
+    }
+
     fn validate(&self) -> Result<()> {
         if !matches!(self.kind, FILE | DIRECTORY | SYMLINK) {
             return Err(FormatError::Invalid("inode kind"));
@@ -360,7 +365,8 @@ impl InodeBody {
         }
         self.content.size()?;
         self.metadata.validate()?;
-        validate_extensions(&self.extensions)
+        super::common::validate_inode_body_extensions(&self.extensions)?;
+        super::xattrs::validate_acl_extension(self)
     }
     pub fn size(&self) -> Result<u64> {
         self.content.size()

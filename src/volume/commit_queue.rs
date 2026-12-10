@@ -19,7 +19,7 @@ pub(crate) enum Mutation {
         name: String,
         kind: u8,
         metadata: Metadata,
-        inherit: bool,
+        inherit: Option<u16>,
     },
     Symlink {
         parent: Id,
@@ -633,8 +633,8 @@ async fn apply(
             kind,
             metadata,
             inherit,
-        } => Reply::inode(if *inherit {
-            view.create_inheriting_metadata_inner(*parent, name, *kind, metadata.clone())
+        } => Reply::inode(if let Some(umask) = inherit {
+            view.create_inheriting_metadata_inner(*parent, name, *kind, metadata.clone(), *umask)
                 .await?
         } else {
             view.create_with_metadata_inner(*parent, name, *kind, metadata.clone())

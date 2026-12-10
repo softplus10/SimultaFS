@@ -57,62 +57,170 @@ async fn user_xattrs_survive_local_journal_publication_and_file_commit() {
         .body
         .id;
     let file = v.create(directory, "file", FILE).await.unwrap().body.id;
-    v.set_user_xattr(directory, b"user.info", b"dir", Set)
+    v.set_xattr(directory, b"user.info", b"dir", Set)
         .await
         .unwrap();
-    v.set_user_xattr(file, b"user.\xff", &[0, 255], Create)
+    v.set_xattr(file, b"user.\xff", &[0, 255], Create)
         .await
         .unwrap();
     assert!(matches!(
-        v.set_user_xattr(file, b"user.\xff", b"other", Create).await,
+        v.set_xattr(file, b"user.\xff", b"other", Create).await,
         Err(Error::Exists)
     ));
     assert!(
-        matches!(v.set_user_xattr(file, b"user.missing", b"", Replace).await,
+        matches!(v.set_xattr(file, b"user.missing", b"", Replace).await,
         Err(Error::Other(error)) if error.downcast_ref::<std::io::Error>().and_then(std::io::Error::raw_os_error) == Some(libc::ENODATA))
     );
-    assert_eq!(
-        v.list_user_xattrs(file).await.unwrap(),
-        [b"user.\xff".to_vec()]
-    );
-    assert_eq!(
-        v.get_user_xattr(file, b"user.\xff").await.unwrap(),
-        [0, 255]
-    );
+    assert_eq!(v.list_xattrs(file).await.unwrap(), [b"user.\xff".to_vec()]);
+    assert_eq!(v.get_xattr(file, b"user.\xff").await.unwrap(), [0, 255]);
     let worker = tokio::spawn(q.clone().run());
     q.barrier().await.unwrap();
 
     let observer = remote(&server).await;
     assert_eq!(
-        observer
-            .get_user_xattr(directory, b"user.info")
-            .await
-            .unwrap(),
+        observer.get_xattr(directory, b"user.info").await.unwrap(),
         b"dir"
     );
     assert_eq!(
-        observer.get_user_xattr(file, b"user.\xff").await.unwrap(),
+        observer.get_xattr(file, b"user.\xff").await.unwrap(),
         [0, 255]
     );
     let mut writer = observer
         .file(observer.load(file).await.unwrap(), &server.cache)
         .unwrap();
-    v.set_user_xattr(file, b"user.\xff", b"new", Replace)
+    v.set_xattr(file, b"user.\xff", b"new", Replace)
         .await
         .unwrap();
     q.barrier().await.unwrap();
     writer.write(4096, &[3; 64]).await.unwrap();
     writer.commit().await.unwrap();
     assert_eq!(
-        observer.get_user_xattr(file, b"user.\xff").await.unwrap(),
+        observer.get_xattr(file, b"user.\xff").await.unwrap(),
         b"new"
     );
 
-    observer
-        .remove_user_xattr(file, b"user.\xff")
+    observer.remove_xattr(file, b"user.\xff").await.unwrap();
+    assert!(observer.list_xattrs(file).await.unwrap().is_empty());
+    finish(&q, worker).await;
+}
+
+#[tokio::test]
+async fn posix_acl_create_and_chmod_survive_local_journal_publication() {
+    use crate::{
+        format::{acl, header::FormatError},
+        volume::XattrSetMode,
+    };
+
+    let mut default = 2_u32.to_le_bytes().to_vec();
+    for (tag, permissions, id) in [
+        (1_u16, 7_u16, u32::MAX),
+        (2, 6, 12345),
+        (4, 0, u32::MAX),
+        (16, 7, u32::MAX),
+        (32, 0, u32::MAX),
+    ] {
+        default.extend(tag.to_le_bytes());
+        default.extend(permissions.to_le_bytes());
+        default.extend(id.to_le_bytes());
+    }
+    assert!(matches!(
+        acl::Acl::decode(&default[..default.len() - 1]),
+        Err(FormatError::Invalid(_))
+    ));
+
+    let server = Server::new();
+    let v = configured(&server).await;
+    let q = v.enable_commit_queue().unwrap();
+    let parent = v
+        .create(v.root, "secured", inode::DIRECTORY)
+        .await
+        .unwrap()
+        .body
+        .id;
+    v.set_acl(parent, acl::DEFAULT, &default, XattrSetMode::Set, (0, 0))
         .await
         .unwrap();
-    assert!(observer.list_user_xattrs(file).await.unwrap().is_empty());
+    let file = v
+        .create_with_umask(
+            parent,
+            "child",
+            FILE,
+            crate::format::metadata::Metadata::new(0, 0, 0o664),
+            0o077,
+        )
+        .await
+        .unwrap();
+    assert_eq!(file.body.metadata.mode, 0o660);
+    assert!(file.body.has_access_acl().unwrap());
+    let worker = tokio::spawn(q.clone().run());
+    q.barrier().await.unwrap();
+
+    let observer = remote(&server).await;
+    let before = observer.load(file.body.id).await.unwrap();
+    assert_eq!(before.body.metadata.mode, 0o660);
+    let mode = MetadataUpdate {
+        mode: Some(0o640),
+        ..Default::default()
+    };
+    observer
+        .update_metadata(file.body.id, &mode, (0, 0))
+        .await
+        .unwrap();
+    let bytes = observer.get_xattr(file.body.id, acl::ACCESS).await.unwrap();
+    assert_eq!(acl::Acl::decode(&bytes).unwrap().changes_mode(0), 0o640);
+    assert!(matches!(
+        observer.remove_acl(file.body.id, acl::ACCESS, 12345).await,
+        Err(Error::Permission)
+    ));
+    finish(&q, worker).await;
+}
+
+#[tokio::test]
+async fn local_create_does_not_publish_under_a_changed_parent_acl() {
+    use crate::{format::acl, volume::XattrSetMode};
+
+    let server = Server::new();
+    let base = Volume::format(
+        Connection::test_client(&server.endpoint),
+        "unit/".into(),
+        b"local WAL",
+        WriterPolicy::default(),
+    )
+    .await
+    .unwrap();
+    let parent = base
+        .create(base.root, "secured", inode::DIRECTORY)
+        .await
+        .unwrap()
+        .body
+        .id;
+    let local = attach(&server, base).await;
+    let q = local.enable_commit_queue().unwrap();
+    let child = local
+        .create_with_umask(
+            parent,
+            "pending",
+            FILE,
+            crate::format::metadata::Metadata::new(0, 0, 0o666),
+            0,
+        )
+        .await
+        .unwrap();
+    let mut default = 2_u32.to_le_bytes().to_vec();
+    for tag in [1_u16, 4, 32] {
+        default.extend(tag.to_le_bytes());
+        default.extend(0_u16.to_le_bytes());
+        default.extend(u32::MAX.to_le_bytes());
+    }
+    let observer = remote(&server).await;
+    observer
+        .set_acl(parent, acl::DEFAULT, &default, XattrSetMode::Set, (0, 0))
+        .await
+        .unwrap();
+    let worker = tokio::spawn(q.clone().run());
+    q.barrier().await.unwrap();
+    assert!(observer.lookup(parent, "pending").await.unwrap().is_none());
+    assert!(local.check_file_usable(child.body.id).is_err());
     finish(&q, worker).await;
 }
 #[tokio::test]

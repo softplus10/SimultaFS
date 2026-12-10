@@ -289,12 +289,19 @@ impl ProtectedConfig {
     }
 }
 pub(super) fn validate_extensions(extensions: &[Extension]) -> Result<()> {
+    validate_extensions_with(extensions, |_| false)
+}
+
+pub(super) fn validate_extensions_with(
+    extensions: &[Extension],
+    supported: impl Fn(u16) -> bool,
+) -> Result<()> {
     if extensions.len() > MAX_EXTENSIONS {
         return Err(FormatError::TooLarge);
     }
     let mut previous = 0x7fff;
     for extension in extensions {
-        if extension.required {
+        if extension.required && !supported(extension.kind) {
             return Err(FormatError::RequiredExtension(extension.kind));
         }
         if extension.kind <= previous {

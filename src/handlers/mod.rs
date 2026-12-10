@@ -43,6 +43,9 @@ impl Filesystem for S3Filesystem {
                 log::error!("S3 mounts require Linux FUSE DIRECT_IO_ALLOW_MMAP support");
                 std::io::Error::from_raw_os_error(libc::EOPNOTSUPP)
             })?;
+        config
+            .add_capabilities(InitFlags::FUSE_POSIX_ACL | InitFlags::FUSE_DONT_MASK)
+            .map_err(|_| std::io::Error::from_raw_os_error(libc::EOPNOTSUPP))?;
         Ok(())
     }
     fn forget(&self, _req: &Request, ino: INodeNo, nlookup: u64) {
@@ -67,7 +70,7 @@ impl Filesystem for S3Filesystem {
     }
     fn setxattr(
         &self,
-        _req: &Request,
+        req: &Request,
         ino: INodeNo,
         name: &OsStr,
         value: &[u8],
@@ -79,11 +82,11 @@ impl Filesystem for S3Filesystem {
         if position != 0 {
             return reply.error(Errno::EINVAL);
         }
-        self.handle_setxattr(ino, name, value, flags, reply);
+        self.handle_setxattr(req, ino, name, value, flags, reply);
     }
-    fn removexattr(&self, _req: &Request, ino: INodeNo, name: &OsStr, reply: ReplyEmpty) {
+    fn removexattr(&self, req: &Request, ino: INodeNo, name: &OsStr, reply: ReplyEmpty) {
         let _trace = simultafs::request_trace::operation("removexattr");
-        self.handle_removexattr(ino, name, reply);
+        self.handle_removexattr(req, ino, name, reply);
     }
     fn create(
         &self,
