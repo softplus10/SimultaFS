@@ -24,6 +24,7 @@ simultafs snapshot --prefix test/ --password-file /private/password delete befor
 
 # Stop ALL mounts, snapshot readers, mappings, uploaders and administrators first.
 simultafs snapshot --prefix test/ --password-file /private/password restore before-update recovered --offline
+simultafs snapshot --prefix test/ --password-file /private/password rollback before-update --offline
 simultafs gc --prefix test/ --password-file /private/password --offline --delete
 ```
 
@@ -121,12 +122,21 @@ The inventory budget applies to the complete scan.
 An unrelated metadata commit aborts the restore, including between batches.
 A failed or interrupted restore can leave detached metadata for exclusive
 offline GC. The destination appears only when the final attachment commits.
-Whole-volume rollback remains unimplemented.
 
-Whole-volume rollback must preserve current catalog semantics, monotonic generation
-and commit receipts, and fence stale writers before resurrecting old revision IDs.
-Simply publishing an old root blob is unsafe. Physical GC also remains offline:
-there is no distributed writer epoch or maintenance fence in this implementation.
+Whole-volume rollback uses the same detached batches. The final guarded commit
+replaces the contents and metadata of the live root directory, keeps the root
+inode ID, and installs fresh inode IDs for the restored descendants. It preserves
+the current snapshot catalog, advances the namespace generation and retains
+recent commit receipts. The former live tree is eligible for exclusive offline
+GC when its objects are no longer referenced by snapshots.
+
+Rollback clears existing reader and writer registrations and creates a new
+writeback epoch in the same commit. Reopen clients after rollback. The required
+root extension prevents older clients from opening a rolled-back volume.
+Encrypted writeback caches from before rollback remain on disk but cannot be
+replayed into the rolled-back volume. Use a fresh writeback cache directory to
+mount after rollback. The exclusive offline requirement includes all mounts,
+mappings, upload workers and other administrators.
 
 Snapshots provide committed/crash-consistent state, not application quiescence.
 With asynchronous rclone writeback, root acknowledgement may precede Drive flush;

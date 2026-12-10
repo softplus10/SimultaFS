@@ -237,7 +237,7 @@ mod tests {
     }
 
     #[test]
-    fn only_snapshot_restore_requires_explicit_offline() {
+    fn snapshot_restore_and_rollback_require_explicit_offline() {
         let args = [
             "simultafs",
             "snapshot",
@@ -253,6 +253,20 @@ mod tests {
         assert_eq!(error.kind(), ErrorKind::MissingRequiredArgument);
         assert!(error.to_string().contains("--offline"));
         assert!(Cli::try_parse_from(args.into_iter().chain(["--offline"])).is_ok());
+        let rollback = [
+            "simultafs",
+            "snapshot",
+            "--bucket",
+            "b",
+            "rollback",
+            "saved",
+        ];
+        let error = Cli::try_parse_from(rollback)
+            .err()
+            .expect("rollback must require offline assertion");
+        assert_eq!(error.kind(), ErrorKind::MissingRequiredArgument);
+        assert!(error.to_string().contains("--offline"));
+        assert!(Cli::try_parse_from(rollback.into_iter().chain(["--offline"])).is_ok());
         for operation in [
             vec!["create", "saved"],
             vec!["delete", "saved"],

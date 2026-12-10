@@ -162,6 +162,7 @@ pub use writer_policy::{DEFAULT_CHUNK_SIZE, DEFAULT_PACK_SIZE, WriterPolicy};
 pub struct Volume {
     pub fs_id: [u8; 16],
     pub root: [u8; 16],
+    rollback_epoch: Option<[u8; 16]>,
     store: Arc<dyn ObjectStore>,
     prefix: String,
     // Snapshot metadata has a private prefix; data AAD retains the live pack key.
@@ -322,6 +323,7 @@ impl Volume {
         Self {
             fs_id: self.fs_id,
             root: self.root,
+            rollback_epoch: self.rollback_epoch,
             store,
             prefix: self.prefix.clone(),
             data_prefix: self.data_prefix.clone(),
@@ -457,6 +459,7 @@ impl Volume {
         let volume = Arc::new(Self {
             fs_id: header.filesystem_id,
             root,
+            rollback_epoch: None,
             store,
             data_prefix: prefix.clone(),
             prefix,
@@ -533,9 +536,10 @@ impl Volume {
         );
 
         let store: Arc<dyn ObjectStore> = Arc::new(namespace);
-        let volume = Arc::new(Self {
+        let mut volume = Self {
             fs_id: header.filesystem_id,
             root: unlocked.config.root_inode,
+            rollback_epoch: None,
             store,
             data_prefix: prefix.clone(),
             prefix,
@@ -548,10 +552,10 @@ impl Volume {
             commits: Arc::default(),
             journal: Arc::default(),
             local: None,
-        });
-        volume.load(volume.root).await?;
+        };
+        volume.rollback_epoch = volume.load(volume.root).await?.body.rollback_epoch()?;
         volume.read_snapshot_catalog().await?;
-        Ok(volume)
+        Ok(Arc::new(volume))
     }
     /// Ordered storage route. Kept separate from the per-inode encryption AAD.
     pub fn inode_name(&self, id: &[u8; 16]) -> Result<String> {
