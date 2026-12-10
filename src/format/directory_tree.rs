@@ -7,7 +7,7 @@ use super::{
 };
 use serde::{Deserialize, Serialize};
 
-pub const FANOUT: usize = 64;
+pub const FANOUT: usize = crate::btree::MAX_ITEMS;
 pub const MAX_HEIGHT: u8 = 6;
 pub const MAX_ENTRIES: u64 = 1_000_000;
 type Result<T> = std::result::Result<T, FormatError>;
@@ -103,10 +103,10 @@ impl Page {
     }
     pub fn encode(&self) -> Result<Vec<u8>> {
         self.validate()?;
-        codec::frame(b"SMTFSDPG", 1, MAX_INLINE_SIZE, self)
+        codec::frame(b"SMTFSDPG", 2, MAX_INLINE_SIZE, self)
     }
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        let page: Self = codec::unframe(b"SMTFSDPG", 1, MAX_INLINE_SIZE, bytes)?;
+        let page: Self = codec::unframe(b"SMTFSDPG", 2, MAX_INLINE_SIZE, bytes)?;
         page.validate()?;
         Ok(page)
     }

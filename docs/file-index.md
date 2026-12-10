@@ -1,7 +1,7 @@
 # File extent and last-writer indexes
 
 Inode v14 uses `Indexed(FileRoot)` (enum tag 2), Inline (tag 0) and flat
-slice extents (tag 1). Header v10 requires the [clustered atomic namespace](atomic-namespace.md); directory payloads and metadata chunk v2 keep their encodings.
+slice extents (tag 1). Header v11 requires the [clustered atomic namespace](atomic-namespace.md); directory payloads and metadata chunk v2 keep their encodings.
 Earlier inode v1–v13 and file-index page v1–v4 are rejected.
 
 Small files retain the flat representation. Publication promotes a file when it
@@ -58,7 +58,7 @@ bounded prefetch behavior; a cold indexed read does not prefetch the whole tree.
 The first write/merge in a session materializes the file's extent and version
 metadata into working maps. This metadata is charged to the mount's managed
 memory budget before loading it. Publication compares the resulting records and
-batches all changed keys into COW leaf/ancestor edits. Unchanged pages are reused;
+batches all changed keys into COW leaf/ancestor edits through the [shared B+Tree engine](shared-btree.md). Packing targets 16 KiB and deletion can merge changed-neighbor pages within the byte/count limits. Unchanged pages are reused;
 a point edit does not upload the entire index. Writers currently read/materialize
 the complete metadata index once per cold working state; writer-side lazy maps
 and streaming GC remain future performance improvements. The configured memory

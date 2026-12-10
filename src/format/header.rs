@@ -10,8 +10,8 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 const MAGIC: &[u8; 8] = b"SMTFSHDR";
 const CONFIG_MAGIC: &[u8; 8] = b"SMTFSCFG";
-/// Version 10 requires retained roots, reader fencing and online pack lifetimes.
-pub const VERSION: u16 = 10;
+/// Version 11 requires namespace v6, 4 KiB embedding and retained-root GC fences.
+pub const VERSION: u16 = 11;
 pub const MAX_SIZE: usize = 1024 * 1024;
 pub const MAX_KEYSLOTS: usize = 64;
 pub const MAX_PARAMETERS: usize = 4096;

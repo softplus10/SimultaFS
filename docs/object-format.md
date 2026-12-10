@@ -126,7 +126,7 @@ Data pack: independently encrypted records, each nonce | ciphertext | tag
 Directory payload: name -> child inode id/kind (inline or directory index)
 ```
 
-The v10 header requires namespace v5 with canonical embedded revisions and GC state;
+The v11 header requires namespace v6 with canonical embedded revisions and GC state;
 directory payload encodings are unchanged. Inode v1–v13 and file-index pages
 v1–v4 are rejected. Existing volumes require explicit offline conversion,
 recreation, or export/import using separate old and new clients. The filesystem

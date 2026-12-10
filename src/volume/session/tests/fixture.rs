@@ -1,4 +1,18 @@
 //! Loopback S3 server, upload gates, failure injection and session factories.
+
+/// Force an external envelope without exceeding any individual extension bound.
+pub(super) fn external_extensions() -> Vec<crate::format::header::Extension> {
+    let limit = crate::format::namespace::MAX_INLINE;
+    (0..limit)
+        .step_by(crate::format::MAX_OBJECT_EXTENSION)
+        .enumerate()
+        .map(|(index, start)| crate::format::header::Extension {
+            kind: 0x8ffe + index as u16,
+            required: false,
+            value: vec![42; (limit - start).min(crate::format::MAX_OBJECT_EXTENSION)],
+        })
+        .collect()
+}
 use crate::{
     crypto::{self, SecretKey, encryption, naming},
     format::{
@@ -152,11 +166,7 @@ impl Server {
     }
     pub(super) async fn externalize(&self, v: &Arc<Volume>, id: [u8; 16]) {
         let mut l = v.load(id).await.unwrap();
-        l.object_extensions.push(crate::format::header::Extension {
-            kind: 0x8ffe,
-            required: false,
-            value: vec![42; 3072],
-        });
+        l.object_extensions.extend(external_extensions());
         v.publish(&l, &l.body, Some(&l.etag)).await.unwrap();
     }
     pub(super) fn release(&self) {
@@ -243,11 +253,7 @@ impl Server {
                 extensions: vec![],
             },
             object_extensions: if external {
-                vec![crate::format::header::Extension {
-                    kind: 0x8ffe,
-                    required: false,
-                    value: vec![42; 3072],
-                }]
+                external_extensions()
             } else {
                 vec![]
             },

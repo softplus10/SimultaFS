@@ -1,15 +1,122 @@
 //! Immutable directory B+tree pages; only the directory inode CAS publishes them.
 use super::{Error, Loaded, Result, Volume};
 use crate::{
-    crypto::{self, objects},
+    btree::{Address, Change, Engine, Input, Node, Packing, Prepared, Spec, Store, View},
+    crypto::objects,
     format::{
         directory::{Directory, Entry, validate_entries},
-        directory_tree::{Child, FANOUT, MAX_ENTRIES, MAX_HEIGHT, Page, PageRef, Root},
+        directory_tree::{Child, MAX_ENTRIES, MAX_HEIGHT, Page, PageRef, Root},
         inode::{self, InodeContent},
     },
-    storage::s3::PutResult,
+    storage::{BoxFuture, s3::PutResult},
 };
-use std::collections::BTreeSet;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
+
+#[derive(Clone)]
+struct DirectoryTree;
+impl Spec for DirectoryTree {
+    // Shorter edits, with room for the encrypted chunk envelope below the
+    // namespace's embedded-revision limit. The wire format still allows 128.
+    const PACKING: Packing = Packing::new(96, crate::format::namespace::MAX_INLINE - 64);
+    type Key = String;
+    type Entry = Entry;
+    type Child = Child;
+    type Page = Page;
+    fn key(entry: &Entry) -> &String {
+        &entry.name
+    }
+    fn first(child: &Child) -> &String {
+        &child.first
+    }
+    fn address(child: &Child) -> Address {
+        Address {
+            id: child.page.id,
+            len: child.page.len,
+        }
+    }
+    fn view(page: &Page) -> View<'_, Entry, Child> {
+        match page {
+            Page::Leaf(v) => View::Leaf(v),
+            Page::Branch(v) => View::Branch(v),
+        }
+    }
+    fn leaf(entries: Vec<Entry>) -> Page {
+        Page::Leaf(entries)
+    }
+    fn branch(children: Vec<Child>) -> Page {
+        Page::Branch(children)
+    }
+    fn encode(page: &Page) -> std::result::Result<Vec<u8>, crate::format::header::FormatError> {
+        page.encode()
+    }
+    fn summarize(
+        page: &Page,
+        address: Address,
+        _height: u8,
+    ) -> std::result::Result<Child, crate::format::header::FormatError> {
+        Ok(Child {
+            first: page.first().into(),
+            page: PageRef {
+                id: address.id,
+                len: address.len,
+            },
+        })
+    }
+}
+struct DirectoryStore<'a> {
+    volume: &'a Volume,
+    loaded: &'a Loaded,
+}
+impl Store<DirectoryTree> for DirectoryStore<'_> {
+    type Error = Error;
+    type Writes = ();
+    fn invalid(&self, _: &'static str) -> Error {
+        Error::Invalid
+    }
+    fn too_large(&self) -> Error {
+        Error::TooLarge
+    }
+    fn conflict(&self) -> Error {
+        Error::Conflict
+    }
+    fn load<'a>(
+        &'a self,
+        input: &'a Input<DirectoryTree>,
+    ) -> BoxFuture<'a, Result<(Arc<Page>, u8)>> {
+        Box::pin(async move {
+            let (child, height) = input.expected.as_ref().ok_or(Error::Invalid)?;
+            Ok((
+                Arc::new(self.volume.read_page(self.loaded, child, *height).await?),
+                *height,
+            ))
+        })
+    }
+    fn stage<'a>(
+        &'a self,
+        node: &'a Node<DirectoryTree>,
+        _: &'a mut (),
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let name = self.volume.page_name(&node.child.page)?;
+            let bytes = objects::seal_chunk(
+                &self.loaded.key,
+                &self.volume.fs_id,
+                &name,
+                &self.loaded.suite,
+                node.plain.as_ref().ok_or(Error::Invalid)?,
+            )?;
+            match self.volume.store.put(&name, bytes, None).await? {
+                PutResult::Applied(_) => Ok(()),
+                PutResult::Conflict => Err(Error::Other(
+                    "immutable directory page name collision".into(),
+                )),
+            }
+        })
+    }
+}
 
 fn payload(loaded: &Loaded) -> Result<&[u8]> {
     if loaded.body.deleted {
@@ -69,11 +176,12 @@ impl Volume {
         }
         Ok(page)
     }
+    #[cfg(test)]
     pub(super) async fn write_page(&self, loaded: &Loaded, page: Page) -> Result<Child> {
         let plain = zeroize::Zeroizing::new(page.encode()?);
-        let mut id = crypto::random_array()?;
+        let mut id = crate::crypto::random_array()?;
         while id == [0; 16] {
-            id = crypto::random_array()?;
+            id = crate::crypto::random_array()?;
         }
         let reference = PageRef {
             id,
@@ -90,25 +198,6 @@ impl Volume {
                 "immutable directory page name collision".into(),
             )),
         }
-    }
-    async fn split_page(&self, loaded: &Loaded, page: Page) -> Result<Vec<Child>> {
-        let (left, right) = match page {
-            Page::Leaf(mut entries) => {
-                let right = (entries.len() > FANOUT)
-                    .then(|| Page::Leaf(entries.split_off(entries.len() / 2)));
-                (Page::Leaf(entries), right)
-            }
-            Page::Branch(mut children) => {
-                let right = (children.len() > FANOUT)
-                    .then(|| Page::Branch(children.split_off(children.len() / 2)));
-                (Page::Branch(children), right)
-            }
-        };
-        let mut result = vec![self.write_page(loaded, left).await?];
-        if let Some(right) = right {
-            result.push(self.write_page(loaded, right).await?);
-        }
-        Ok(result)
     }
     pub(super) async fn lookup_loaded(&self, loaded: &Loaded, name: &str) -> Result<Option<Entry>> {
         let bytes = payload(loaded)?;
@@ -210,35 +299,27 @@ impl Volume {
             Err(crate::format::header::FormatError::TooLarge) => {}
             Err(error) => return Err(error.into()),
         }
-        let mut children = Vec::new();
-        for entries in directory.entries.chunks(FANOUT) {
-            children.push(
-                self.write_page(loaded, Page::Leaf(entries.to_vec()))
-                    .await?,
-            );
-        }
-        let mut height = 0;
-        while children.len() > 1 {
-            let mut parents = Vec::new();
-            for group in children.chunks(FANOUT) {
-                parents.push(
-                    self.write_page(loaded, Page::Branch(group.to_vec()))
-                        .await?,
-                );
-            }
-            children = parents;
-            height += 1;
+        let store = DirectoryStore {
+            volume: self,
+            loaded,
+        };
+        let tree = Engine::<DirectoryTree, _>::new(&store)
+            .build(directory.entries.clone(), &mut ())
+            .await?;
+        let root = tree.root.ok_or(Error::Invalid)?;
+        if root.height > MAX_HEIGHT {
+            return Err(Error::TooLarge);
         }
         Ok(InodeContent::Inline(
             Root {
-                child: children.remove(0),
-                height,
+                child: root.child,
+                height: root.height,
                 entries: directory.entries.len() as u64,
             }
             .encode()?,
         ))
     }
-    /// Copy only the leaf and its ancestor path. No old page is overwritten.
+    /// Copy the affected path and compatible neighbors. Old pages stay immutable.
     pub(super) async fn prepare_directory_edit(
         &self,
         loaded: &Loaded,
@@ -257,65 +338,47 @@ impl Volume {
         if count > MAX_ENTRIES {
             return Err(Error::TooLarge);
         }
-        let mut child = root.child;
-        let mut height = root.height;
-        let mut path = Vec::new();
-        let mut retired = Vec::new();
-        let mut promoted;
-        loop {
-            let page = self.read_page(loaded, &child, height).await?;
-            retired.push(self.page_name(&child.page)?);
-            match page {
-                Page::Leaf(mut entries) => {
-                    edit(&mut entries, name, expected, next)?;
-                    promoted = if entries.is_empty() {
-                        vec![]
-                    } else {
-                        self.split_page(loaded, Page::Leaf(entries)).await?
-                    };
-                    break;
-                }
-                Page::Branch(children) => {
-                    let index = children
-                        .partition_point(|c| c.first.as_str() <= name)
-                        .saturating_sub(1);
-                    child = children[index].clone();
-                    path.push((children, index));
-                    height -= 1;
-                }
-            }
-        }
-        let mut root_height = root.height;
-        while let Some((mut children, index)) = path.pop() {
-            children.splice(index..=index, promoted);
-            promoted = if children.is_empty() {
-                vec![]
-            } else if path.is_empty() && children.len() == 1 {
-                root_height -= 1;
-                children
-            } else {
-                self.split_page(loaded, Page::Branch(children)).await?
-            };
-        }
-        let content = if promoted.is_empty() {
-            InodeContent::Inline(Directory::default().encode()?)
-        } else {
-            if promoted.len() > 1 {
-                promoted = vec![self.write_page(loaded, Page::Branch(promoted)).await?];
-                root_height += 1;
-            }
-            if root_height > MAX_HEIGHT {
-                return Err(Error::TooLarge);
-            }
-            InodeContent::Inline(
-                Root {
-                    child: promoted.remove(0),
-                    height: root_height,
-                    entries: count,
-                }
-                .encode()?,
-            )
+        let store = DirectoryStore {
+            volume: self,
+            loaded,
         };
+        let engine = Engine::<DirectoryTree, _>::new(&store);
+        let changes = BTreeMap::from([(name.to_owned(), Change::exact(expected.clone(), next))]);
+        let edit = engine
+            .apply(
+                Some(Input::child(root.child, root.height)),
+                changes,
+                &mut Prepared::new(),
+                &mut (),
+            )
+            .await?;
+        let tree = engine.finish(edit, &mut ()).await?;
+        let content = match tree.root {
+            None => InodeContent::Inline(Directory::default().encode()?),
+            Some(root) => {
+                if root.height > MAX_HEIGHT {
+                    return Err(Error::TooLarge);
+                }
+                InodeContent::Inline(
+                    Root {
+                        child: root.child,
+                        height: root.height,
+                        entries: count,
+                    }
+                    .encode()?,
+                )
+            }
+        };
+        let retired = tree
+            .retired
+            .into_iter()
+            .map(|r| {
+                self.page_name(&PageRef {
+                    id: r.id,
+                    len: r.len,
+                })
+            })
+            .collect::<Result<_>>()?;
         Ok((content, retired))
     }
 }

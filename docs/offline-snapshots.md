@@ -56,7 +56,7 @@ snapshot readers, writers and upload workers.
 
 ## Format and retention
 
-Header v10 requires snapshot catalog v4; earlier headers/catalogs are rejected.
+Header v11 requires snapshot catalog v4; earlier headers/catalogs are rejected.
 There is no in-place migration. Export using the old client and import to a fresh
 volume. Never point old and new clients at the same volume.
 

@@ -1,5 +1,7 @@
 //! Building blocks for SimultaFS.
 
+mod btree;
+
 pub mod format;
 pub mod storage;
 

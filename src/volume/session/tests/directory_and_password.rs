@@ -36,7 +36,7 @@ async fn indexed_directory_uses_bounded_lookup_and_cow_path_splits() {
         panic!()
     };
     let root = Root::decode(bytes).unwrap();
-    assert_eq!(root.height, 2);
+    assert_eq!(root.height, 1);
     let gets = server.state.payload_gets.load(Ordering::SeqCst);
     assert_eq!(
         v.lookup(v.root, "item-002000").await.unwrap(),
@@ -61,6 +61,35 @@ async fn indexed_directory_uses_bounded_lookup_and_cow_path_splits() {
     let objects = server.state.objects.lock().unwrap();
     let old_root_name = v.chunk_name(&v.names, &root.child.page.id, 0).unwrap();
     assert!(!objects.contains_key(&old_root_name));
+}
+
+#[tokio::test]
+async fn long_directory_names_keep_encrypted_pages_within_the_embedded_limit() {
+    let server = Server::new();
+    let (v, _) = indexed(&server, 0).await;
+    let directory = Directory {
+        entries: (0..180)
+            .map(|i| Entry {
+                name: format!("{i:04}{}", "x".repeat(251)),
+                id: (i as u128 + 128).to_le_bytes(),
+                kind: inode::FILE,
+            })
+            .collect(),
+    };
+    v.replace_directory(v.root, &directory).await.unwrap();
+    let loaded = v.load(v.root).await.unwrap();
+    let (decoded, pages) = v.directory_pages(&loaded).await.unwrap();
+    assert_eq!(decoded, directory);
+    assert!(pages.len() > 1);
+    for name in pages {
+        let object = v
+            .store
+            .get(&name, crate::format::namespace::MAX_INLINE)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(object.bytes.len() <= crate::format::namespace::MAX_INLINE);
+    }
 }
 
 #[tokio::test]

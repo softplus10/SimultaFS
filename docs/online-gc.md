@@ -1,6 +1,6 @@
 # Online garbage collection
 
-Header v10, inode v14, namespace v5, file-index page v5 and snapshot catalog v4
+Header v11, inode v14, namespace v6, file-index page v5 and snapshot catalog v4
 form a breaking protocol change. All clients of a volume must use this version.
 Old headers are rejected before opening metadata. This PR does not convert an
 existing volume or change the local-only migration tool.

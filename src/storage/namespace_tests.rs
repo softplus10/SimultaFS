@@ -3,7 +3,10 @@ use super::{
     BoxFuture, ObjectStore,
     s3::{ConnectionError, ListedObject, ObjectPage, PutResult, StoredObject},
 };
-use crate::crypto::{SecretKey, encryption};
+use crate::{
+    crypto::{SecretKey, encryption},
+    format::namespace as wire,
+};
 use std::{
     collections::BTreeMap,
     sync::{
@@ -268,7 +271,11 @@ async fn setup() -> (Arc<Memory>, NamespaceStore) {
     (m, n)
 }
 async fn bytes(store: &dyn ObjectStore, key: &str) -> Option<Vec<u8>> {
-    store.get(key, 1024).await.unwrap().map(|o| o.bytes)
+    store
+        .get(key, wire::MAX_PAGE)
+        .await
+        .unwrap()
+        .map(|o| o.bytes)
 }
 
 #[tokio::test]
@@ -682,7 +689,6 @@ async fn staged_replacements_apply_deletions_before_checking_the_inventory_budge
 
 #[tokio::test]
 async fn sweep_rejects_a_shared_page_before_listing_or_deleting_candidates() {
-    use crate::format::namespace as wire;
     let (m, n) = setup().await;
     let key = "a".to_owned();
     let leaf = wire::Page::Leaf(vec![wire::Entry {
@@ -983,7 +989,7 @@ async fn revision_and_page_uploads_overlap_before_root_publication() {
     let (m, n) = setup().await;
     let transaction = n.begin().await.unwrap();
     transaction
-        .put("unit/small", vec![7; 4096], None)
+        .put("unit/small", vec![7; wire::MAX_INLINE + 1], None)
         .await
         .unwrap();
     let root_before = m.objects.lock().unwrap()["unit/namespace/root"]
@@ -1013,8 +1019,12 @@ async fn revision_and_page_uploads_overlap_before_root_publication() {
     gate.wait().await;
     assert!(commit.await.unwrap().unwrap());
     assert_eq!(
-        n.get("unit/small", 4096).await.unwrap().unwrap().bytes,
-        vec![7; 4096]
+        n.get("unit/small", wire::MAX_INLINE + 1)
+            .await
+            .unwrap()
+            .unwrap()
+            .bytes,
+        vec![7; wire::MAX_INLINE + 1]
     );
 }
 
@@ -1023,7 +1033,7 @@ async fn failed_revision_upload_never_publishes_a_dangling_root() {
     let (m, n) = setup().await;
     let transaction = n.begin().await.unwrap();
     transaction
-        .put("unit/failure", vec![1; 4096], None)
+        .put("unit/failure", vec![1; wire::MAX_INLINE + 1], None)
         .await
         .unwrap();
     let root_before = m.objects.lock().unwrap()["unit/namespace/root"]
@@ -1051,7 +1061,6 @@ async fn uncontended_commit_uses_no_preflight_get() {
 
 #[tokio::test]
 async fn bundled_leaf_reads_small_revisions_and_external_spills_without_changing_etags() {
-    use crate::format::namespace as wire;
     let (m, n) = setup().await;
     let tx = n.begin().await.unwrap();
     for i in 0..24 {
@@ -1091,6 +1100,84 @@ async fn bundled_leaf_reads_small_revisions_and_external_spills_without_changing
         m.gets.load(Ordering::SeqCst) - before,
         1,
         "large value spills externally"
+    );
+}
+
+#[tokio::test]
+async fn embedded_limit_survives_cold_reads_replacement_and_snapshot_sweep() {
+    let (m, n) = setup().await;
+    let t = n.begin().await.unwrap();
+    let embedded = vec![7; wire::MAX_INLINE];
+    let spill = vec![8; wire::MAX_INLINE + 1];
+    t.put("unit/boundary", embedded.clone(), None)
+        .await
+        .unwrap();
+    t.put("unit/spill", spill.clone(), None).await.unwrap();
+    t.put("unit/empty", Vec::new(), None).await.unwrap();
+    assert!(n.commit(&t).await.unwrap());
+    let external = || {
+        m.objects
+            .lock()
+            .unwrap()
+            .keys()
+            .filter(|key| key.contains("/namespace/objects/"))
+            .count()
+    };
+    assert_eq!(external(), 2, "only the spill and empty value are external");
+    let tree = n.committed_tree().await.unwrap().unwrap();
+    let cold = n.with_empty_caches();
+    let old = cold.read_view().await.unwrap();
+    let saved = old
+        .get("unit/boundary", wire::MAX_INLINE)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.bytes, embedded);
+    assert_eq!(
+        old.get("unit/spill", spill.len())
+            .await
+            .unwrap()
+            .unwrap()
+            .bytes,
+        spill
+    );
+    assert!(
+        old.get("unit/empty", 0)
+            .await
+            .unwrap()
+            .unwrap()
+            .bytes
+            .is_empty()
+    );
+    n.put(
+        "unit/boundary",
+        vec![9; wire::MAX_INLINE],
+        Some(&saved.etag),
+    )
+    .await
+    .unwrap();
+    assert_eq!(external(), 2, "replacement has no duplicate external copy");
+    n.sweep_versions(std::slice::from_ref(&tree), None, 10000)
+        .await
+        .unwrap();
+    let pinned = n.with_empty_caches().frozen(tree);
+    assert_eq!(
+        pinned
+            .get("unit/boundary", wire::MAX_INLINE)
+            .await
+            .unwrap()
+            .unwrap()
+            .bytes,
+        embedded
+    );
+    assert_eq!(
+        n.with_empty_caches()
+            .get("unit/boundary", wire::MAX_INLINE)
+            .await
+            .unwrap()
+            .unwrap()
+            .bytes,
+        vec![9; wire::MAX_INLINE]
     );
 }
 
@@ -1313,7 +1400,6 @@ async fn prepared_embedded_replacements_publish_only_the_final_value() {
     );
 }
 async fn sparse_tree(groups: &[(usize, usize)]) -> (Arc<Memory>, NamespaceStore, Vec<String>) {
-    use crate::format::namespace as wire;
     let (m, n) = setup().await;
     let mut children = Vec::new();
     let mut keys = Vec::new();

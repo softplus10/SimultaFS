@@ -103,13 +103,7 @@ async fn one_inode_cas_failure_does_not_delete_data_or_fail_the_other_inode() {
         .unwrap();
     a.write(0, &vec![3; 96 * 1024]).await.unwrap();
     b.write(0, &vec![4; 96 * 1024]).await.unwrap();
-    b.base
-        .object_extensions
-        .push(crate::format::header::Extension {
-            kind: 0x8ffe,
-            required: false,
-            value: vec![42; 3072],
-        });
+    b.base.object_extensions.extend(external_extensions());
     *server.state.deny_put_once.lock().unwrap() = Some((v.inode_name(&b.base.body.id).unwrap(), 1));
     let puts = server.state.pack_puts.load(Ordering::SeqCst);
     let (x, y) = tokio::join!(a.commit(), b.commit());

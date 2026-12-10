@@ -1,0 +1,200 @@
+--- a/src/btree.rs
++++ b/src/btree.rs
+@@ -16,10 +16,27 @@
+ use zeroize::Zeroizing;
+ 
+ pub(crate) const MAX_ITEMS: usize = 128;
+-pub(crate) const TARGET_BYTES: usize = 16 * 1024;
++pub(crate) const TARGET_BYTES: usize = 24 * 1024;
+ pub(crate) const MAX_BYTES: usize = 64 * 1024;
+ const MAX_HEIGHT: u8 = 64;
+ const FRAME_RESERVE: usize = 32;
++
++#[derive(Clone, Copy)]
++pub(crate) struct Packing {
++    max_items: usize,
++    target_bytes: usize,
++}
++impl Packing {
++    pub const fn new(max_items: usize, target_bytes: usize) -> Self {
++        assert!(max_items >= 2 && max_items <= MAX_ITEMS);
++        assert!(target_bytes > FRAME_RESERVE && target_bytes <= MAX_BYTES);
++        Self {
++            max_items,
++            target_bytes,
++        }
++    }
++}
++const DEFAULT_PACKING: Packing = Packing::new(MAX_ITEMS, TARGET_BYTES);
+ 
+ #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+ pub(crate) struct Address {
+@@ -56,6 +73,7 @@
+ }
+ 
+ pub(crate) trait Spec: Clone + Send + Sync + 'static {
++    const PACKING: Packing = DEFAULT_PACKING;
+     type Key: Ord + Clone + Serialize + Send + Sync;
+     type Entry: Clone + PartialEq + Serialize + Send + Sync;
+     type Child: Clone + PartialEq + Serialize + Send + Sync;
+@@ -189,13 +207,14 @@
+     )?)
+ }
+ /// Dense bulk construction; incremental edits additionally balance the final
+-/// two groups. Every adapter uses the same byte and item limits.
++/// two groups. Adapters select sizes within the common format limits.
+ fn groups<T>(
+     items: Vec<T>,
++    packing: Packing,
+     balance: bool,
+     size: impl Fn(&T) -> Result<usize, FormatError>,
+ ) -> Result<Vec<Vec<T>>, FormatError> {
+-    let cap = TARGET_BYTES - FRAME_RESERVE;
++    let cap = packing.target_bytes - FRAME_RESERVE;
+     let mut result = Vec::new();
+     let mut current = Vec::new();
+     let mut bytes = 0;
+@@ -204,7 +223,7 @@
+         if weight > MAX_BYTES - FRAME_RESERVE {
+             return Err(FormatError::TooLarge);
+         }
+-        if !current.is_empty() && (bytes + weight > cap || current.len() >= MAX_ITEMS) {
++        if !current.is_empty() && (bytes + weight > cap || current.len() >= packing.max_items) {
+             result.push(std::mem::take(&mut current));
+             bytes = 0;
+         }
+@@ -224,8 +243,8 @@
+         let mut best = (usize::MAX, original);
+         for index in 1..both.len() {
+             left += both[index - 1].1;
+-            if index <= MAX_ITEMS
+-                && both.len() - index <= MAX_ITEMS
++            if index <= packing.max_items
++                && both.len() - index <= packing.max_items
+                 && left <= cap
+                 && total - left <= cap
+             {
+@@ -311,7 +330,7 @@
+         })
+     }
+     fn leaves(&self, entries: Vec<S::Entry>, balance: bool) -> Result<Nodes<S>, B::Error> {
+-        groups(entries, balance, encoded_size)?
++        groups(entries, S::PACKING, balance, encoded_size)?
+             .into_iter()
+             .map(|group| self.draft(S::leaf(group), 0, None))
+             .collect()
+@@ -323,7 +342,9 @@
+         balance: bool,
+     ) -> Result<Nodes<S>, B::Error> {
+         let mut result = Vec::new();
+-        for group in groups(children, balance, |node| encoded_size(&node.child))? {
++        for group in groups(children, S::PACKING, balance, |node| {
++            encoded_size(&node.child)
++        })? {
+             let height = group[0]
+                 .height
+                 .checked_add(1)
+@@ -558,15 +579,17 @@
+                 && previous.height == child.height
+                 && (previous.page.is_some() || child.page.is_some())
+                 && S::address(&previous.child).len as usize + S::address(&child.child).len as usize
+-                    <= TARGET_BYTES
++                    <= S::PACKING.target_bytes
+             {
+                 let left = self.page(previous).await?;
+                 let right = self.page(&child).await?;
+                 let merged = match (S::view(&left), S::view(&right)) {
+-                    (View::Leaf(a), View::Leaf(b)) if a.len() + b.len() <= MAX_ITEMS => {
++                    (View::Leaf(a), View::Leaf(b)) if a.len() + b.len() <= S::PACKING.max_items => {
+                         Some(S::leaf(a.iter().chain(b).cloned().collect()))
+                     }
+-                    (View::Branch(a), View::Branch(b)) if a.len() + b.len() <= MAX_ITEMS => {
++                    (View::Branch(a), View::Branch(b))
++                        if a.len() + b.len() <= S::PACKING.max_items =>
++                    {
+                         for node in [previous, &child] {
+                             if let Some(sole) = &node.sole {
+                                 self.upload(sole, writes).await?;
+--- a/src/format/header.rs
++++ b/src/format/header.rs
+@@ -10,8 +10,8 @@
+ 
+ const MAGIC: &[u8; 8] = b"SMTFSHDR";
+ const CONFIG_MAGIC: &[u8; 8] = b"SMTFSCFG";
+-/// Version 10 requires shared-tree directory pages and namespace v5.
+-pub const VERSION: u16 = 10;
++/// Version 11 requires namespace v6 with embedded revisions up to 4 KiB.
++pub const VERSION: u16 = 11;
+ pub const MAX_SIZE: usize = 1024 * 1024;
+ pub const MAX_KEYSLOTS: usize = 64;
+ pub const MAX_PARAMETERS: usize = 4096;
+--- a/src/format/namespace.rs
++++ b/src/format/namespace.rs
+@@ -1,12 +1,12 @@
+-//! Atomic namespace v5: encrypted root and ordered COW metadata B+Tree.
++//! Atomic namespace v6: encrypted root and ordered COW metadata B+Tree.
+ use super::{
+     codec,
+     header::{Algorithm, FormatError, SealedRegion},
+ };
+ use serde::{Deserialize, Serialize};
+ 
+-pub const VERSION: u16 = 5;
+-pub const MAX_INLINE: usize = 2048;
++pub const VERSION: u16 = 6;
++pub const MAX_INLINE: usize = 4096;
+ pub const MAX_PAGE: usize = 64 * 1024;
+ pub const MAX_ROOT: usize = 16 * 1024;
+ pub const LEAF_ENTRIES: usize = crate::btree::MAX_ITEMS;
+@@ -43,7 +43,10 @@
+     pub key: String,
+     pub value: Reference,
+     /// Canonical embedded ciphertext for a small revision. Empty means external.
+-    #[serde(deserialize_with = "codec::bounded::<_, _, MAX_INLINE>")]
++    #[serde(
++        serialize_with = "codec::serialize_bytes",
++        deserialize_with = "codec::bounded_bytes::<_, MAX_INLINE>"
++    )]
+     pub inline: Vec<u8>,
+ }
+ #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+--- a/src/volume/directory_index.rs
++++ b/src/volume/directory_index.rs
+@@ -1,7 +1,7 @@
+ //! Immutable directory B+tree pages; only the directory inode CAS publishes them.
+ use super::{Error, Loaded, Result, Volume};
+ use crate::{
+-    btree::{Address, Change, Engine, Input, Node, Prepared, Spec, Store, View},
++    btree::{Address, Change, Engine, Input, Node, Packing, Prepared, Spec, Store, View},
+     crypto::objects,
+     format::{
+         directory::{Directory, Entry, validate_entries},
+@@ -18,6 +18,9 @@
+ #[derive(Clone)]
+ struct DirectoryTree;
+ impl Spec for DirectoryTree {
++    // Shorter edits, with room for the encrypted chunk envelope below the
++    // namespace's embedded-revision limit. The wire format still allows 128.
++    const PACKING: Packing = Packing::new(96, crate::format::namespace::MAX_INLINE - 64);
+     type Key = String;
+     type Entry = Entry;
+     type Child = Child;
+--- a/src/volume/file_index.rs
++++ b/src/volume/file_index.rs
+@@ -1,7 +1,7 @@
+ //! Encrypted file-index pages and batched COW path edits.
+ use super::{Error, Loaded, Piece, Result, Volume};
+ use crate::{
+-    btree::{Address, Change, Engine, Input, Node, Prepared, Spec, Store, View},
++    btree::{Address, Change, Engine, Input, Node, Packing, Prepared, Spec, Store, View},
+     crypto::{self, objects},
+     format::{
+         file_index::{Child, FileRoot, MAX_ENTRIES, MAX_HEIGHT, Page, Record, Root, Value},
+@@ -22,6 +22,7 @@
+ #[derive(Clone)]
+ struct FileTree;
+ impl Spec for FileTree {
++    const PACKING: Packing = Packing::new(crate::btree::MAX_ITEMS, 16 * 1024);
+     type Key = u64;
+     type Entry = Record;
+     type Child = Child;

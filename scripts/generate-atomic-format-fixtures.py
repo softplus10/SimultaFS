@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Derive synthetic header-v10/inode-v14 serialization fixtures independently.
+"""Derive synthetic header-v11/inode-v14 serialization fixtures independently.
 
 These are serialization test vectors, not encrypted volumes or a migration tool.
 The envelopes retain their fields; the body removes its zero-valued lease option.
@@ -34,4 +34,11 @@ for old, new, version in [('header-v9', 'header-v10', 10),
         assert encoded.count(context) == 2
         encoded = encoded.replace(context, context + bytes(17))  # zero owner + birth=0
         encoded[12:16] = (len(encoded)-16).to_bytes(4, 'little')
+    (fixtures/(new+'.hex')).write_text(encoded.hex(' ')+'\n')
+
+# Shared-tree clients require the larger canonical embedding bound.
+for old, new in [('header-v10', 'header-v11'),
+                 ('header-config-v10', 'header-config-v11')]:
+    encoded = bytearray.fromhex((fixtures/(old+'.hex')).read_text())
+    encoded[8:10] = (11).to_bytes(2, 'little')
     (fixtures/(new+'.hex')).write_text(encoded.hex(' ')+'\n')
