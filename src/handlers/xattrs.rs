@@ -2,7 +2,7 @@ use super::{
     S3Filesystem,
     state::{errno, reply_empty},
 };
-use fuser::{Errno, INodeNo, ReplyEmpty, ReplyXattr};
+use fuser::{Errno, INodeNo, ReplyEmpty, ReplyXattr, Request};
 use simultafs::{
     format::metadata::Timestamp,
     volume::{Error, XattrSetMode},
@@ -32,16 +32,14 @@ impl S3Filesystem {
     pub(super) fn handle_getxattr(&self, ino: INodeNo, name: &OsStr, size: u32, reply: ReplyXattr) {
         let result = self.node(ino).and_then(|node| {
             self.runtime
-                .block_on(self.volume.get_user_xattr(node.id, name.as_bytes()))
+                .block_on(self.volume.get_xattr(node.id, name.as_bytes()))
         });
         reply_xattr(reply, size, result);
     }
 
     pub(super) fn handle_listxattr(&self, ino: INodeNo, size: u32, reply: ReplyXattr) {
         let result = self.node(ino).and_then(|node| {
-            let names = self
-                .runtime
-                .block_on(self.volume.list_user_xattrs(node.id))?;
+            let names = self.runtime.block_on(self.volume.list_xattrs(node.id))?;
             let mut bytes = Vec::new();
             for name in names {
                 bytes.extend(name);
@@ -54,6 +52,7 @@ impl S3Filesystem {
 
     pub(super) fn handle_setxattr(
         &self,
+        req: &Request,
         ino: INodeNo,
         name: &OsStr,
         value: &[u8],
@@ -68,23 +67,45 @@ impl S3Filesystem {
         };
         reply_empty(reply, || {
             let node = self.node(ino)?;
-            let changed = self.runtime.block_on(self.volume.set_user_xattr(
-                node.id,
-                name.as_bytes(),
-                value,
-                mode,
-            ))?;
+            let name = name.as_bytes();
+            let changed = if matches!(
+                name,
+                b"system.posix_acl_access" | b"system.posix_acl_default"
+            ) {
+                let loaded = self.runtime.block_on(self.volume.load(node.id))?;
+                let actor = super::permissions::actor(req, Some(loaded.body.metadata.gid))?;
+                self.runtime
+                    .block_on(self.volume.set_acl(node.id, name, value, mode, actor))?
+            } else {
+                self.runtime
+                    .block_on(self.volume.set_xattr(node.id, name, value, mode))?
+            };
             self.note_xattr_change(node.id, changed);
             Ok(())
         });
     }
 
-    pub(super) fn handle_removexattr(&self, ino: INodeNo, name: &OsStr, reply: ReplyEmpty) {
+    pub(super) fn handle_removexattr(
+        &self,
+        req: &Request,
+        ino: INodeNo,
+        name: &OsStr,
+        reply: ReplyEmpty,
+    ) {
         reply_empty(reply, || {
             let node = self.node(ino)?;
-            let changed = self
-                .runtime
-                .block_on(self.volume.remove_user_xattr(node.id, name.as_bytes()))?;
+            let name = name.as_bytes();
+            let changed = if matches!(
+                name,
+                b"system.posix_acl_access" | b"system.posix_acl_default"
+            ) {
+                let uid = req.uid().ok_or(Error::Permission)?;
+                self.runtime
+                    .block_on(self.volume.remove_acl(node.id, name, uid))?
+            } else {
+                self.runtime
+                    .block_on(self.volume.remove_xattr(node.id, name))?
+            };
             self.note_xattr_change(node.id, changed);
             Ok(())
         });

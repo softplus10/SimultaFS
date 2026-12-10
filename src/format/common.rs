@@ -26,6 +26,15 @@ pub(super) fn object_aad<T: Serialize>(
 
 pub(super) fn validate_extensions(extensions: &[Extension]) -> Result<()> {
     validate_base_extensions(extensions)?;
+    validate_extension_sizes(extensions)
+}
+
+pub(super) fn validate_inode_body_extensions(extensions: &[Extension]) -> Result<()> {
+    super::header::validate_extensions_with(extensions, |kind| kind == super::xattrs::KIND)?;
+    validate_extension_sizes(extensions)
+}
+
+fn validate_extension_sizes(extensions: &[Extension]) -> Result<()> {
     if extensions
         .iter()
         .any(|extension| extension.value.len() > MAX_OBJECT_EXTENSION)

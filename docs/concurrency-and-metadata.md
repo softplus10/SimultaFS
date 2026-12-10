@@ -138,7 +138,8 @@ mapping, identity service, per-user key isolation or server-side numeric DAC.
 
 Linux `user.*` attributes on regular files and directories follow the inode.
 The encrypted representation has a 4 KiB aggregate limit per inode.
-ACLs, other xattr namespaces, application file locks, fallocate, fixed-capacity statfs reporting,
+POSIX access and default ACLs use the same encrypted inode storage and share that
+limit. Other xattr namespaces, application file locks, fallocate, fixed-capacity statfs reporting,
 rollback protection and online orphan/inode reclamation are unsupported. An
 [offline collector](garbage-collection.md) inspects and sweeps unreachable objects. Superseded
 committed data packs are reclaimed by exclusive volume-wide offline GC. Namespace operations are

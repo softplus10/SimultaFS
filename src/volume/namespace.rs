@@ -122,27 +122,35 @@ impl Volume {
         self.create_entry(parent, name, kind, metadata, None, None)
             .await
     }
-    /// Apply POSIX setgid inheritance and reuse that parent read for lookup.
-    /// The caller supplies the requested metadata after applying its umask.
+    /// Apply POSIX setgid, default ACL and umask using one parent read.
     pub(super) async fn create_inheriting_metadata_inner(
         &self,
         parent: [u8; 16],
         name: &str,
         kind: u8,
         mut metadata: Metadata,
+        umask: u16,
     ) -> Result<Loaded> {
         if !matches!(kind, inode::FILE | inode::DIRECTORY) {
             return Err(Error::Invalid);
         }
         let loaded = self.load(parent).await?;
+        let inherited =
+            crate::format::xattrs::inherited_acl(&loaded.body, &mut metadata, kind, umask)?;
         if loaded.body.metadata.mode & 0o2000 != 0 {
             metadata.gid = loaded.body.metadata.gid;
             if kind == inode::DIRECTORY {
                 metadata.mode |= 0o2000;
             }
         }
-        self.create_entry(parent, name, kind, metadata, None, Some(loaded))
-            .await
+        let mut child = self
+            .create_entry(parent, name, kind, metadata, None, Some(loaded))
+            .await?;
+        if !inherited.is_empty() {
+            crate::format::xattrs::store(&mut child.body, &inherited)?;
+            child.etag = self.publish(&child, &child.body, Some(&child.etag)).await?;
+        }
+        Ok(child)
     }
     async fn create_entry(
         &self,
@@ -427,7 +435,7 @@ impl Volume {
                     name: name.into(),
                     kind,
                     metadata,
-                    inherit: false,
+                    inherit: None,
                 })
                 .await?
                 .loaded();
@@ -451,6 +459,18 @@ impl Volume {
         kind: u8,
         metadata: Metadata,
     ) -> Result<Loaded> {
+        self.create_with_umask(parent, name, kind, metadata, 0)
+            .await
+    }
+
+    pub async fn create_with_umask(
+        &self,
+        parent: [u8; 16],
+        name: &str,
+        kind: u8,
+        metadata: Metadata,
+        umask: u16,
+    ) -> Result<Loaded> {
         if let Some(queue) = self.commit_queue() {
             return queue
                 .submit(super::commit_queue::Mutation::Create {
@@ -458,7 +478,7 @@ impl Volume {
                     name: name.into(),
                     kind,
                     metadata,
-                    inherit: true,
+                    inherit: Some(umask),
                 })
                 .await?
                 .loaded();
@@ -466,7 +486,7 @@ impl Volume {
         self.transaction(|v| {
             let metadata = metadata.clone();
             async move {
-                v.create_inheriting_metadata_inner(parent, name, kind, metadata.clone())
+                v.create_inheriting_metadata_inner(parent, name, kind, metadata.clone(), umask)
                     .await
             }
         })

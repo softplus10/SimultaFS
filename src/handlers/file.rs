@@ -43,18 +43,17 @@ impl S3Filesystem {
         let result = (|| {
             let p = self.node(parent)?;
             let name = name.to_str().ok_or(Error::Invalid)?;
-            let loaded = self
-                .runtime
-                .block_on(self.volume.create_inheriting_metadata(
-                    p.id,
-                    name,
-                    inode::FILE,
-                    simultafs::format::metadata::Metadata::new(
-                        owner.uid,
-                        owner.gid,
-                        (mode & !umask & 0o7777) as u16,
-                    ),
-                ))?;
+            let loaded = self.runtime.block_on(self.volume.create_with_umask(
+                p.id,
+                name,
+                inode::FILE,
+                simultafs::format::metadata::Metadata::new(
+                    owner.uid,
+                    owner.gid,
+                    (mode & 0o7777) as u16,
+                ),
+                (umask & 0o777) as u16,
+            ))?;
             let ino = self.register(
                 parent,
                 &Entry {
@@ -322,11 +321,13 @@ impl S3Filesystem {
             )?;
             drop(session);
             if barrier {
-                if was_dirty {
+                if was_dirty && mode.is_none() {
                     // Copy tools commonly set timestamps before close. Keep
                     // those changes with the pending data without forcing fsync.
                     self.writeback.submit(node.id, &s)?;
                 } else {
+                    // Publish chmod and the ACL mask together, including when
+                    // another client installed an ACL after this file opened.
                     self.runtime.block_on(self.writeback.sync(node.id))?;
                 }
             }

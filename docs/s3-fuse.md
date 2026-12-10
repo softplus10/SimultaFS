@@ -227,8 +227,12 @@ Rename, rmdir, hard links and symlinks are supported as described in
 [atomic namespace transactions](atomic-namespace.md). Linux `user.*` extended
 attributes on regular files and directories are stored in the encrypted inode.
 All encoded user attributes for an inode share a 4 KiB limit. Attributes follow
-hard links and survive snapshots and remounts. ACLs, other xattr namespaces,
-application locks and fallocate are unsupported. Cross-directory rename uses
+hard links and survive snapshots and remounts. Linux POSIX access ACLs participate
+in kernel permission checks, and directory default ACLs are inherited on create.
+Access ACL masks are updated by chmod. Older clients cannot open inodes carrying
+an ACL, since those inodes require ACL-aware permission checks.
+Publish pending local writeback before rolling back to an older client version.
+Other xattr namespaces, application locks and fallocate are unsupported. Cross-directory rename uses
 the namespace-root transaction.
 Successful inode commits retain data packs, which may be shared by other inodes.
 Excluded private metadata remains physically immutable until exclusive offline GC.

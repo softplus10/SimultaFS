@@ -3,7 +3,7 @@
 Requires a disposable S3 bucket, Linux FUSE, provider S3_* env and a password file.
 Creates a unique prefix and leaves it behind; file commits retire excluded chunks.
 """
-import argparse, concurrent.futures, ctypes, errno, hashlib, json, os, pathlib, random, stat, subprocess, sys, threading, time, uuid
+import argparse, concurrent.futures, ctypes, errno, hashlib, json, os, pathlib, random, stat, struct, subprocess, sys, threading, time, uuid
 
 p=argparse.ArgumentParser(description=__doc__)
 p.add_argument('--binary',default='target/release/simultafs')
@@ -270,6 +270,21 @@ try:
         subprocess.run([sys.executable,'-c',groups,str(owned)],check=True)
         assert (mounts[1]/'permissions'/'owned').stat().st_gid==3000
         os.chown(owned,2345,3000);st=(mounts[2]/'permissions'/'owned').stat();assert (st.st_uid,st.st_gid)==(2345,3000)
+        acl_path = permissions / 'named-acl'
+        write_committed(acl_path, b'secret')
+        os.chmod(acl_path, 0o600)
+        acl_name = 'system.posix_acl_access'
+        entries = [(1, 6, 0xFFFFFFFF), (2, 4, 1235), (4, 0, 0xFFFFFFFF),
+                   (16, 4, 0xFFFFFFFF), (32, 0, 0xFFFFFFFF)]
+        acl = struct.pack('<I', 2) + b''.join(struct.pack('<HHI', *entry) for entry in entries)
+        os.setxattr(acl_path, acl_name, acl)
+        assert os.getxattr(acl_path, acl_name) == acl
+        assert stat.S_IMODE(acl_path.stat().st_mode) == 0o640
+        as_user(1235, 2001, 'assert open(sys.argv[3], "rb").read() == b"secret"', acl_path)
+        denied = '\ntry: open(sys.argv[3], "rb"); raise AssertionError("ACL allowed access")\nexcept PermissionError: pass'
+        as_user(1236, os.getgid(), denied, acl_path)
+        os.chmod(acl_path, 0o600)
+        as_user(1235, 2001, denied, acl_path)
     # Open snapshots: stale writer must report EAGAIN and leave the winner intact.
     expected_shutdown_errors.add(1)
     f0=os.open(mounts[0]/'check',os.O_RDWR);f1=os.open(mounts[1]/'check',os.O_RDWR)

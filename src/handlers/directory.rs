@@ -46,18 +46,17 @@ impl S3Filesystem {
         reply_entry(reply, Some(&TTL), || {
             let p = self.node(parent)?;
             let name = name.to_str().ok_or(Error::Invalid)?;
-            let loaded = self
-                .runtime
-                .block_on(self.volume.create_inheriting_metadata(
-                    p.id,
-                    name,
-                    inode::DIRECTORY,
-                    simultafs::format::metadata::Metadata::new(
-                        owner.uid,
-                        owner.gid,
-                        (mode & !umask & 0o7777) as u16,
-                    ),
-                ))?;
+            let loaded = self.runtime.block_on(self.volume.create_with_umask(
+                p.id,
+                name,
+                inode::DIRECTORY,
+                simultafs::format::metadata::Metadata::new(
+                    owner.uid,
+                    owner.gid,
+                    (mode & 0o7777) as u16,
+                ),
+                (umask & 0o777) as u16,
+            ))?;
             let ino = self.register(
                 parent,
                 &Entry {
