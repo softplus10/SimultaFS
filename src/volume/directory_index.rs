@@ -15,6 +15,8 @@ use std::{
     sync::Arc,
 };
 
+pub(super) type DirectoryEdits = BTreeMap<String, (Option<Entry>, Option<Entry>)>;
+
 #[derive(Clone)]
 struct DirectoryTree;
 impl Spec for DirectoryTree {
@@ -327,14 +329,33 @@ impl Volume {
         expected: &Option<Entry>,
         next: Option<Entry>,
     ) -> Result<(InodeContent, Vec<String>)> {
+        self.prepare_directory_edits(
+            loaded,
+            BTreeMap::from([(name.to_owned(), (expected.clone(), next))]),
+        )
+        .await
+    }
+    pub(super) async fn prepare_directory_edits(
+        &self,
+        loaded: &Loaded,
+        edits: DirectoryEdits,
+    ) -> Result<(InodeContent, Vec<String>)> {
         let bytes = payload(loaded)?;
         if !Root::is_tree(bytes) {
             let mut directory = Directory::decode(bytes)?;
-            edit(&mut directory.entries, name, expected, next)?;
+            for (name, (expected, next)) in edits {
+                edit(&mut directory.entries, &name, &expected, next)?;
+            }
             return Ok((self.build_directory(loaded, &directory).await?, vec![]));
         }
         let root = Root::decode(bytes)?;
-        let count = root.entries - u64::from(expected.is_some()) + u64::from(next.is_some());
+        let removed = edits.values().filter(|(e, _)| e.is_some()).count() as u64;
+        let added = edits.values().filter(|(_, n)| n.is_some()).count() as u64;
+        let count = root
+            .entries
+            .checked_sub(removed)
+            .and_then(|n| n.checked_add(added))
+            .ok_or(Error::TooLarge)?;
         if count > MAX_ENTRIES {
             return Err(Error::TooLarge);
         }
@@ -343,7 +364,10 @@ impl Volume {
             loaded,
         };
         let engine = Engine::<DirectoryTree, _>::new(&store);
-        let changes = BTreeMap::from([(name.to_owned(), Change::exact(expected.clone(), next))]);
+        let changes = edits
+            .into_iter()
+            .map(|(name, (expected, next))| (name, Change::exact(expected, next)))
+            .collect();
         let edit = engine
             .apply(
                 Some(Input::child(root.child, root.height)),

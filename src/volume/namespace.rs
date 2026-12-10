@@ -165,25 +165,9 @@ impl Volume {
         if existing.is_some() {
             return Err(Error::Exists);
         }
-        let mut allocated = None;
-        for _ in 0..8 {
-            let id = self.allocate_inode(&parent)?;
-            let result = if let Some(content) = &content {
-                self.create_inode_content(id, kind, metadata.clone(), content.clone())
-                    .await
-            } else {
-                self.create_inode(id, kind, metadata.clone()).await
-            };
-            match result {
-                Ok(loaded) => {
-                    allocated = Some(loaded);
-                    break;
-                }
-                Err(Error::Conflict) => continue, // create-only ID collision, never overwrite
-                Err(error) => return Err(error),
-            }
-        }
-        let loaded = allocated.ok_or(Error::Conflict)?;
+        let loaded = self
+            .create_child_inode(parent, kind, metadata, content.as_deref())
+            .await?;
         let e = Entry {
             name: name.into(),
             id: loaded.body.id,
@@ -191,6 +175,29 @@ impl Volume {
         };
         self.edit_entry(parent, name, None, Some(e)).await?;
         Ok(loaded)
+    }
+    pub(super) async fn create_child_inode(
+        &self,
+        parent: [u8; 16],
+        kind: u8,
+        metadata: Metadata,
+        content: Option<&[u8]>,
+    ) -> Result<Loaded> {
+        for _ in 0..8 {
+            let id = self.allocate_inode(&parent)?;
+            let result = if let Some(content) = content {
+                self.create_inode_content(id, kind, metadata.clone(), content.to_vec())
+                    .await
+            } else {
+                self.create_inode(id, kind, metadata.clone()).await
+            };
+            match result {
+                Ok(loaded) => return Ok(loaded),
+                Err(Error::Conflict) => continue, // create-only ID collision, never overwrite
+                Err(error) => return Err(error),
+            }
+        }
+        Err(Error::Conflict)
     }
     pub(super) async fn symlink_inner(
         &self,
