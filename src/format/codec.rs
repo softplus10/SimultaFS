@@ -71,7 +71,7 @@ pub(super) fn decode_value<T: DeserializeOwned + Serialize>(bytes: &[u8]) -> Res
     Ok(value)
 }
 
-pub(super) fn bounded<'de, D, T, const N: usize>(
+pub(crate) fn bounded<'de, D, T, const N: usize>(
     deserializer: D,
 ) -> std::result::Result<Vec<T>, D::Error>
 where

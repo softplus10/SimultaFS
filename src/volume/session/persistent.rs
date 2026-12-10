@@ -93,7 +93,10 @@ impl FileSession {
             return Ok(None);
         }
         disk::marker(&self.base.body)?;
-        if self.edits.ranges.len() > 4096 || self.edits.resize_ranges.len() > 4096 {
+        if self.edits.ranges.len() > 4096
+            || self.edits.resize_ranges.len() > 4096
+            || self.edits.punches.len() > 4096
+        {
             return Err(Error::TooLarge);
         }
         if self.base.body.extensions.len() >= crate::format::header::MAX_EXTENSIONS
@@ -128,6 +131,7 @@ impl FileSession {
             append: self.edits.append_generation,
             fields: self.edits.attributes.fields(),
             actor: self.edits.attributes_actor,
+            punches: self.edits.punches.as_slice().to_vec(),
         };
         let owner = match &self.persistent_owner {
             Some(owner) => owner.clone(),
@@ -177,6 +181,9 @@ impl FileSession {
         self.size = intent.size;
         self.edits = PendingEdits::new(&self.base);
         self.edits.holes.insert(intent.visible, intent.size);
+        for (start, end) in intent.punches.iter().copied() {
+            self.punch_range(start, end)?;
+        }
         for patch in &intent.patches {
             self.spool
                 .charge(patch.offset, patch.offset + patch.bytes.len() as u64)?;

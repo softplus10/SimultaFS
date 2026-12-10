@@ -36,6 +36,40 @@ async fn configured(server: &Server) -> (Arc<Volume>, FileSession) {
     (v, f)
 }
 #[tokio::test]
+async fn hole_punch_replays_with_pending_writes_after_restart() {
+    let server = Server::new();
+    let (volume, mut file) = configured(&server).await;
+    let id = file.base.body.id;
+    file.write(0, &vec![9; 8192]).await.unwrap();
+    file.commit().await.unwrap();
+    file.write(4096, b"old").await.unwrap();
+    file.punch_hole(1024, 5000, false).await.unwrap();
+    file.write(5000, b"new").await.unwrap();
+    drop(file);
+
+    let recovered = restart(&volume, options(&server));
+    assert_eq!(
+        recovered
+            .recover_persistent_writeback(&server.cache)
+            .await
+            .unwrap(),
+        1
+    );
+    let mut file = recovered
+        .file(recovered.load(id).await.unwrap(), &server.cache)
+        .unwrap();
+    let mut expected = vec![9; 8192];
+    expected[1024..6024].fill(0);
+    expected[5000..5003].copy_from_slice(b"new");
+    assert_eq!(file.read(0, 8192).await.unwrap(), expected);
+    assert_eq!(
+        file.seek_sparse(1024, SparseSeek::Data).await.unwrap(),
+        Some(5000)
+    );
+    assert_eq!(recovered.journal().unwrap().pending(), 0);
+}
+
+#[tokio::test]
 async fn acknowledged_small_writes_are_encrypted_on_disk_and_recovered_after_restart() {
     let server = Server::new();
     let (v, mut file) = configured(&server).await;

@@ -122,6 +122,12 @@ impl IntervalSet {
         &self.ranges
     }
 
+    pub fn overlapping(&self, start: u64, end: u64) -> &[(u64, u64)] {
+        let first = self.ranges.partition_point(|&(_, stop)| stop <= start);
+        let suffix = &self.ranges[first..];
+        &suffix[..suffix.partition_point(|&(begin, _)| begin < end)]
+    }
+
     pub fn into_vec(self) -> Vec<(u64, u64)> {
         self.ranges
     }

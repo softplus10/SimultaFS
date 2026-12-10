@@ -1,6 +1,38 @@
 use super::*;
 
 #[tokio::test]
+async fn hole_punch_merges_disjoint_writes_and_rejects_overlap() {
+    let server = Server::new();
+    let (volume, mut first) = server.file_with_single_record_packs(128 * 1024).await;
+    first.write(0, &vec![1; 4096]).await.unwrap();
+    first.commit().await.unwrap();
+    let id = first.base.body.id;
+    let mut second = volume
+        .file(volume.load(id).await.unwrap(), &server.cache)
+        .unwrap();
+    first.punch_hole(1024, 1024, false).await.unwrap();
+    first.write(8192, b"extend").await.unwrap();
+    first.punch_hole(8192, 6, false).await.unwrap();
+    second.write(600, b"other").await.unwrap();
+    second.commit().await.unwrap();
+    first.commit().await.unwrap();
+    assert_eq!(first.read(600, 5).await.unwrap(), b"other");
+    assert_eq!(first.read(1024, 1024).await.unwrap(), vec![0; 1024]);
+    assert_eq!(first.size, 8198);
+    assert_eq!(first.read(8192, 6).await.unwrap(), vec![0; 6]);
+
+    let mut remote = volume
+        .file(volume.load(id).await.unwrap(), &server.cache)
+        .unwrap();
+    first.punch_hole(600, 5, false).await.unwrap();
+    remote.write(601, b"new").await.unwrap();
+    remote.commit().await.unwrap();
+    assert!(matches!(first.commit().await, Err(Error::Conflict)));
+    assert_eq!(first.read(600, 5).await.unwrap(), vec![0; 5]);
+    assert_eq!(remote.read(600, 5).await.unwrap(), b"onewr");
+}
+
+#[tokio::test]
 async fn stale_write_merges_partial_references_at_commit() {
     let server = Server::new();
     let (volume, mut remote) = server.file_with_single_record_packs(128 * 1024).await;
