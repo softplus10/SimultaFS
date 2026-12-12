@@ -11,10 +11,11 @@ simultafs gc --prefix test/ --password-file /private/password --online --delete
 simultafs gc --prefix test/ --password-file /private/password --online --delete --retention-seconds 172800
 ```
 
-Mounts run an elected background collector every five minutes.
-`mount --gc-interval-seconds 0` disables it; `--gc-retention-seconds N`
-changes that mount's retention policy. `--gc-max-objects` adjusts the work budget. All mounts of a volume should use the same
-retention setting. The worker operates on committed state, independently of the
+Run `gc --online --delete` as needed. Automatic collection defaults to off.
+Set a positive `mount --gc-interval-seconds N` to run an elected background
+collector. `--gc-retention-seconds N` changes that mount's retention policy
+and `--gc-max-objects` adjusts its work budget. Collectors for a volume should
+use the same retention setting. The worker operates on committed state, independently of the
 foreground commit queue and the local encrypted WAL overlay. Dropping its task
 can interrupt preparation/deletion; the persisted checkpoint or manifest is resumed
 by the next worker. A worker registration shares the root CAS and reader lease, so
@@ -159,6 +160,9 @@ phases. History normalization preserves those current death IDs without retainin
 old metadata trees, including if a later phase fails. Deleting those snapshots can
 subsequently reclaim their packs online. Online GC adds no Drive-flush durability guarantee
 to a gateway which acknowledges its local durable cache before remote upload.
+
+The [epoch-based sweep proposal](design/heartbeat-free-online-sweep.md) describes
+the publication and reader changes needed to retire periodic reader renewals.
 
 ### Gateways with delayed writeback
 

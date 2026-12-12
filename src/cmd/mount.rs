@@ -57,8 +57,8 @@ pub(super) struct Args {
     /// Maximum small-file publications in one namespace commit.
     #[arg(long, default_value_t = 32, value_parser = clap::value_parser!(u32).range(1..=64))]
     writeback_batch_files: u32,
-    /// Run elected online GC every N seconds; 0 disables automatic collection.
-    #[arg(long, default_value_t = 300)]
+    /// Run elected online GC every N seconds. Set a positive interval to opt in.
+    #[arg(long, default_value_t = 0)]
     gc_interval_seconds: u64,
     /// Retain committed retired roots and packs for at least N seconds.
     #[arg(long, default_value_t = 86400)]
