@@ -60,7 +60,7 @@ impl FileSession {
         let Some(receipt) = self.persistent else {
             return Ok(None);
         };
-        if disk::marker(&self.base.body)? != Some(receipt.intent) {
+        if self.base.body.writeback_receipt != Some(receipt.intent) {
             return Err(Error::Conflict);
         }
         Ok(Some(Checkpoint {
@@ -92,13 +92,8 @@ impl FileSession {
         {
             return Ok(None);
         }
-        disk::marker(&self.base.body)?;
+
         if self.edits.ranges.len() > 4096 || self.edits.resize_ranges.len() > 4096 {
-            return Err(Error::TooLarge);
-        }
-        if self.base.body.extensions.len() >= crate::format::header::MAX_EXTENSIONS
-            && disk::marker(&self.base.body)?.is_none()
-        {
             return Err(Error::TooLarge);
         }
         let memory = self
@@ -156,7 +151,7 @@ impl FileSession {
         let Some(intent) = journal.adopt_pending(self.base.body.id, owner)? else {
             return Ok(());
         };
-        if disk::marker(&self.base.body)? == Some(intent.intent) {
+        if self.base.body.writeback_receipt == Some(intent.intent) {
             return journal.ack(intent.receipt());
         }
         if self.base.etag != intent.base_etag {

@@ -1,6 +1,6 @@
-# Inode v14 and data-chunk v2 formats
+# Inode v15 and data-chunk v2 formats
 
-Current inode and chunk schemas; previous inode v1–v13 are rejected. Inode v14 stores independent record
+Current inode and chunk schemas; previous inode v1–v14 are rejected. Inode v15 stores independent record
 IDs/keys in encrypted extent metadata so clones never retain a future-write key.
 It retains UUID packs, authenticated slice extents,
 encrypted file extent/version trees, sparse holes, link counts, symbolic links,
@@ -12,7 +12,7 @@ object publication and basic POSIX metadata. Multi-object metadata changes commi
 ## Inode envelope
 
 `SMTFSINO` + the 16-byte framing convention in [header format](header-format.md),
-version 14, followed by canonical Postcard:
+version 15, followed by canonical Postcard:
 
 ```
 InodeObject {
@@ -30,7 +30,7 @@ from that record key, never the inode key or a file-wide writer key. Wrapping
 and body profiles are independently described by the envelope. Creation currently
 uses the selected AEAD for both. Both supported AEADs are allowed for wrapping.
 
-Decrypted body has its own `SMTFSINB` frame, version 14:
+Decrypted body has its own `SMTFSINB` frame, version 15:
 
 ```
 InodeBody {
@@ -39,6 +39,7 @@ InodeBody {
   metadata: Metadata,
   deleted:bool, nlink:u32,
   mutations:Vec<Mutation>,
+  writeback_receipt:Option<[u8;16]>,
   extensions: Vec<Extension>,
 }
 DataContext { id:[u8;16], key:[u8;32] }
@@ -79,11 +80,9 @@ have at most 4,096 bytes each and otherwise follow the header extension rules;
 unknown optional extensions on both `InodeObject` and `InodeBody` are preserved
 across in-place updates and snapshot copies.
 
-Optional inode-body extension `0xb001` is the encrypted local-writeback publication
-receipt: ASCII `SMTFSWB1` followed by a 16-byte intent UUID, with `required=false`.
-The receipt commits atomically with the inode's data references through the root
-CAS. Clients preserving optional extensions can retain it across later changes;
-it proves an intent was published, not that its content is still the latest.
+The encrypted `writeback_receipt` field holds the optional 16-byte local
+writeback intent UUID on a file inode. The receipt commits atomically with the
+inode's data references through the root CAS and can survive later edits.
 See [encrypted persistent writeback](encrypted-writeback.md) for recovery rules.
 
 For an 8 MiB record A with a 4 KiB overwrite at 1 MiB, the next inode contains
@@ -105,7 +104,7 @@ logical range. Adjacent slices of one record with contiguous source offsets merg
 Volume header (v10)
 ├── filesystem_id, keyslots -> master key
 └── encrypted config -> root_inode, global naming config
-    └── immutable inode revision (v14; mapped through namespace root CAS)
+    └── immutable inode revision (v15; mapped through namespace root CAS)
         ├── wrapped_inode_key
         ├── protected (encrypted InodeBody)
         │   ├── id, kind, generation
@@ -127,7 +126,7 @@ Directory payload: name -> child inode id/kind (inline or directory index)
 ```
 
 The v11 header requires namespace v6 with canonical embedded revisions and GC state;
-directory payload encodings are unchanged. Inode v1–v13 and file-index pages
+directory payload encodings are unchanged. Inode v1–v14 and file-index pages
 v1–v4 are rejected. Existing volumes require explicit offline conversion,
 recreation, or export/import using separate old and new clients. The filesystem
 client has no compatibility reader or automatic migration.
@@ -158,9 +157,9 @@ AAD is raw domain then canonical Postcard tuple. Version is u16; expected chunk
 plaintext length is u32. `metadata` in these contexts excludes the region's own
 ciphertext. Every context binds the trusted filesystem ID and exact S3 key.
 
-- `SimultaFS/inode-key\0`: `(14, fs_id, object_key,
+- `SimultaFS/inode-key\0`: `(15, fs_id, object_key,
   (wrapping_algorithm, wrapping_nonce, extensions))`.
-- `SimultaFS/inode-body\0`: `(14, fs_id, object_key,
+- `SimultaFS/inode-body\0`: `(15, fs_id, object_key,
   (full_wrapped_key_region, body_algorithm, body_nonce, extensions))`.
 - `SimultaFS/pack-record\0`: `(2, fs_id, object_key,
   (data_id, record_offset, common_algorithm, record_nonce, plaintext_length))`.

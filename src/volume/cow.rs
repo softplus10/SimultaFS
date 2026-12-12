@@ -105,6 +105,7 @@ impl Volume {
         // These private build generations were never exposed as a file history.
         body.generation = 0;
         body.mutations.clear();
+        body.writeback_receipt = None;
         body.metadata = metadata;
         body.metadata.ctime = Timestamp::now();
         body.metadata.created = body.metadata.ctime;
@@ -167,6 +168,7 @@ impl Volume {
         body.id = self.allocate_inode(&parent)?;
         body.generation = 0;
         body.mutations.clear();
+        body.writeback_receipt = None;
         body.nlink = 1;
         body.metadata.ctime = Timestamp::now();
         body.metadata.created = body.metadata.ctime;

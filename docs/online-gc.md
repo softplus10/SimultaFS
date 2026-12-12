@@ -1,6 +1,6 @@
 # Online garbage collection
 
-Header v11, inode v14, namespace v6, file-index page v5 and snapshot catalog v4
+Header v12, inode v15, namespace v6, file-index page v5 and snapshot catalog v4
 form a breaking protocol change. All clients of a volume must use this version.
 Old headers are rejected before opening metadata. This PR does not convert an
 existing volume or change the local-only migration tool.
@@ -8,14 +8,17 @@ existing volume or change the local-only migration tool.
 ```
 simultafs gc --prefix test/ --password-file /private/password --online
 simultafs gc --prefix test/ --password-file /private/password --online --delete
-simultafs gc --prefix test/ --password-file /private/password --online --delete --retention-seconds 172800
 ```
 
-Run `gc --online --delete` as needed. Automatic collection defaults to off.
-Set a positive `mount --gc-interval-seconds N` to run an elected background
-collector. `--gc-retention-seconds N` changes that mount's retention policy
-and `--gc-max-objects` adjusts its work budget. Collectors for a volume should
-use the same retention setting. The worker operates on committed state, independently of the
+Run `gc --online --delete` as needed. All online collectors read their policy
+from the volume's authenticated, encrypted header. Set the policy with
+`format --gc-interval-seconds N --gc-retention-seconds N --gc-max-objects N`
+when creating a volume. The interval defaults to zero for manual collection.
+A positive interval enables an elected background collector on mounts.
+Use `inspect --verify` to read the stored policy. There is no per-run online
+override or in-place policy edit.
+
+The worker operates on committed state, independently of the
 foreground commit queue and the local encrypted WAL overlay. Dropping its task
 can interrupt preparation/deletion; the persisted checkpoint or manifest is resumed
 by the next worker. A worker registration shares the root CAS and reader lease, so
@@ -25,8 +28,7 @@ ownership even when ordinary open files keep that client's reader lease alive.
 An aborted task stops renewing worker ownership, allowing takeover after expiry.
 
 Online mode defaults to retaining retired roots for 24 hours. Readers, open files
-and snapshots can retain objects longer. `--max-objects` bounds history records,
-mark sets and the deletion plan. Limit or validation failures stop planning;
+and snapshots can retain objects longer. The stored object budget bounds history records, mark sets and the deletion plan. Limit or validation failures stop planning;
 no physical deletion starts without a durable fenced plan. Root-CAS contention can exhaust a short publication attempt; automatic collection
 retries on its next interval. Content writes during marking no longer invalidate
 the scan or force its history uploads to repeat.

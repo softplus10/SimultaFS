@@ -1,6 +1,6 @@
 # Atomic namespace (breaking format)
 
-Header v11 and inode v14 replace directory leases and independent inode publication.
+Header v12 and inode v15 replace directory leases and independent inode publication.
 Older volumes and clients are rejected. There is no compatibility mode or in-place
 migration. Export a volume with its old client and import into a separately created
 new volume; keep the original until the copy is verified. Never format over an
@@ -76,7 +76,7 @@ Larger values and zero-length generic records use external revisions. Cache miss
 resolve embedded bytes from the exact pinned tree; they never assume a duplicate
 object exists. Preupload records compact values locally and uploads only spills.
 GC marks external objects only for external entries, while retaining all referenced
-pages from live/snapshot roots. Header v11/namespace v6 reject copy-based readers.
+pages from live/snapshot roots. Header v12/namespace v6 reject copy-based readers.
 Pages are sorted leaves of logical-key/revision pairs
 or sorted branches of first/last key bounds, child height and page references.
 Inode routes sort by stable birth-group/ID rather than hashed keys. Child ranges,

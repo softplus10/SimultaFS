@@ -233,6 +233,7 @@ impl Server {
             },
             suite: encryption::algorithm(1).unwrap(),
             writer,
+            gc_policy: Default::default(),
             resources: Arc::new(Resources::default()),
             packs: PackWriter::default().into(),
             commits: Arc::default(),
@@ -249,6 +250,7 @@ impl Server {
                 nlink: 1,
 
                 mutations: vec![],
+                writeback_receipt: None,
                 content: InodeContent::Inline(vec![]),
                 extensions: vec![],
             },

@@ -567,7 +567,7 @@ impl FileSession {
             };
             if let Some(receipt) = self.persistent
                 && !self.persistent_dirty
-                && super::persistent_writeback::marker(&latest.body)? == Some(receipt.intent)
+                && latest.body.writeback_receipt == Some(receipt.intent)
             {
                 // The receipt proves our generation was published, but another
                 // writer may since have changed size/data while preserving it.
@@ -728,7 +728,7 @@ impl FileSession {
             super::record_mutation(&mut body, mutation)?;
         }
         if let Some(receipt) = self.persistent {
-            super::persistent_writeback::mark(&mut body, receipt.intent)?;
+            body.writeback_receipt = Some(receipt.intent);
         }
         Ok(Some(body))
     }

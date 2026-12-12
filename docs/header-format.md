@@ -1,7 +1,7 @@
-# Header format v11
+# Header format v12
 
-Header v11 requires namespace v6 with up to 4 KiB canonical embedded revisions, directory page v2, retained roots/reader fencing, inode v14 pack lifetimes and immutable-root snapshots (catalog v4). See [online GC](online-gc.md).
-Earlier header versions v1–v10 are rejected before volume access.
+Header v12 requires namespace v6 with up to 4 KiB canonical embedded revisions, directory page v2, retained roots/reader fencing, inode v15 pack lifetimes and immutable-root snapshots (catalog v4). See [online GC](online-gc.md).
+Earlier header versions v1–v11 are rejected before volume access.
 The stable locator is the S3 object key `header` (under a caller-selected prefix).
 All integers in the 16-byte framing prefix are little endian:
 
@@ -31,8 +31,10 @@ Keyslot {
 ProtectedConfig {                       // encrypted, never stored in plaintext
   root_inode: [u8;16],
   naming: NamingConfig,                 // inode names only
+  gc: GcPolicy,
   extensions: Vec<Extension>,
 }
+GcPolicy { interval_seconds:u64, retention_seconds:u64, max_objects:u32 }
 NamingConfig { algorithm: Algorithm, key: [u8;32] }
 Algorithm { id: u16, parameters: Vec<u8> }
 SealedRegion { algorithm: Algorithm, nonce: Vec<u8>, ciphertext: Vec<u8> }
@@ -43,6 +45,12 @@ Ciphertext includes the AEAD tag. `parameters` encodes a Postcard tuple
 `(parameter_schema_version:u16, typed_parameters)`; it is not JSON. ID namespaces
 are separate for encryption, password KDF, and naming. See [crypto](crypto.md)
 for assigned IDs and schemas. Unknown descriptors can be parsed but never executed.
+The GC interval is 0 through 2³²−1 seconds. Zero selects manual collection.
+Retention is a minimum age in seconds, and the object budget must be positive.
+Fresh volumes default to a zero interval, 86,400 seconds of retention and a
+budget of 100,000 objects. Manual and scheduled online collection use this
+same policy.
+
 The global default inode/chunk encryption descriptors were removed in v4:
 each inode owns its common body/chunk encryption profile.
 
@@ -55,9 +63,9 @@ The root inode carries its own wrapped key; its key is not duplicated here.
 
 AAD is a raw domain prefix followed by the canonical Postcard tuple below:
 
-- `SimultaFS/keyslot\0`: `(4, filesystem_id, slot_id, kdf, wrapping_algorithm,
+- `SimultaFS/keyslot\0`: `(12, filesystem_id, slot_id, kdf, wrapping_algorithm,
   wrapping_nonce, slot_extensions)`.
-- `SimultaFS/header-config\0`: `(4, filesystem_id, keyslots, protected_algorithm,
+- `SimultaFS/header-config\0`: `(12, filesystem_id, keyslots, protected_algorithm,
   protected_nonce, header_extensions)`.
 
 Version is serialized as u16. Header AAD intentionally omits the S3 prefix/key so

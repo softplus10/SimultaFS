@@ -127,19 +127,22 @@ where
 mod bulk_create;
 mod directory_index;
 mod intervals;
+pub use crate::format::header::GcPolicy;
 mod keys;
 pub use keys::{HeaderSession, RestoreOptions};
 mod file_index;
 mod fsck;
 mod gc;
 mod online_gc;
-pub use online_gc::{OnlineGcOptions, OnlineGcReport};
+#[cfg(test)]
+use online_gc::OnlineGcOptions;
+pub use online_gc::OnlineGcReport;
 pub mod resources;
 pub use fsck::{FsckOptions, FsckReport};
 pub use gc::{GcOptions, GcReport};
 mod background_gc;
 pub mod commit_queue;
-pub use background_gc::{BackgroundGc, BackgroundGcOptions};
+pub use background_gc::BackgroundGc;
 mod cow;
 
 mod metadata;
@@ -170,6 +173,7 @@ pub struct Volume {
     names: NamingConfig,
     suite: Algorithm,
     pub writer: WriterPolicy,
+    gc_policy: GcPolicy,
     pub resources: Arc<resources::Resources>,
     packs: Arc<packs::PackWriter>,
     commits: Arc<Mutex<Option<Arc<commit_queue::CommitQueue>>>>,
@@ -329,6 +333,7 @@ impl Volume {
             names: self.names.clone(),
             suite: self.suite.clone(),
             writer: self.writer,
+            gc_policy: self.gc_policy,
             resources: self.resources.clone(),
             packs: self.packs.clone(),
             commits: self.commits.clone(),
@@ -424,6 +429,25 @@ impl Volume {
         writer: WriterPolicy,
         metadata: crate::format::metadata::Metadata,
     ) -> Result<Arc<Self>> {
+        Self::format_with_metadata_and_gc_policy(
+            store,
+            prefix,
+            password,
+            writer,
+            metadata,
+            GcPolicy::default(),
+        )
+        .await
+    }
+    pub async fn format_with_metadata_and_gc_policy(
+        store: impl Into<Arc<dyn ObjectStore>>,
+        prefix: String,
+        password: &[u8],
+        writer: WriterPolicy,
+        metadata: crate::format::metadata::Metadata,
+        gc_policy: GcPolicy,
+    ) -> Result<Arc<Self>> {
+        gc_policy.validate()?;
         let store = store.into();
         Self::validate_policy(&prefix, writer)?;
         if store
@@ -435,11 +459,12 @@ impl Volume {
         }
         let suite = encryption::algorithm(encryption::XCHACHA20_POLY1305)?;
         let root = crypto::random_array()?;
-        let (header, unlocked) = objects::create_header(
+        let (header, unlocked) = objects::create_header_with_gc_policy(
             password,
             root,
             &suite,
             &kdf::argon2id::Parameters::recommended()?,
+            gc_policy,
         )?;
         let namespace = crate::storage::namespace::NamespaceStore::new(
             store,
@@ -464,6 +489,7 @@ impl Volume {
             names: unlocked.config.naming.clone(),
             suite,
             writer,
+            gc_policy: unlocked.config.gc,
             resources: Arc::new(resources::Resources::default()),
             packs: Arc::default(),
             commits: Arc::default(),
@@ -543,6 +569,7 @@ impl Volume {
             names: unlocked.config.naming.clone(),
             suite: header.protected.algorithm,
             writer,
+            gc_policy: unlocked.config.gc,
             resources: Arc::new(resources::Resources::default()),
             packs: Arc::default(),
             commits: Arc::default(),
@@ -553,6 +580,10 @@ impl Volume {
         volume.read_snapshot_catalog().await?;
         Ok(volume)
     }
+    pub fn gc_policy(&self) -> GcPolicy {
+        self.gc_policy
+    }
+
     /// Ordered storage route. Kept separate from the per-inode encryption AAD.
     pub fn inode_name(&self, id: &[u8; 16]) -> Result<String> {
         Ok(format!(
@@ -712,6 +743,7 @@ impl Volume {
                 nlink: if kind == inode::DIRECTORY { 2 } else { 1 },
 
                 mutations: vec![],
+                writeback_receipt: None,
                 content: InodeContent::Inline(content),
                 extensions: vec![],
             },

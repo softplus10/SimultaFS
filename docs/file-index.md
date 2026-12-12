@@ -1,8 +1,8 @@
 # File extent and last-writer indexes
 
-Inode v14 uses `Indexed(FileRoot)` (enum tag 2), Inline (tag 0) and flat
-slice extents (tag 1). Header v11 requires the [clustered atomic namespace](atomic-namespace.md); directory payloads and metadata chunk v2 keep their encodings.
-Earlier inode v1–v13 and file-index page v1–v4 are rejected.
+Inode v15 uses `Indexed(FileRoot)` (enum tag 2), Inline (tag 0) and flat
+slice extents (tag 1). Header v12 requires the [clustered atomic namespace](atomic-namespace.md); directory payloads and metadata chunk v2 keep their encodings.
+Earlier inode v1–v14 and file-index page v1–v4 are rejected.
 
 Small files retain the flat representation. Publication promotes a file when it
 exceeds 1,024 chunk references, 512 mutation groups, 2,048 last-writer intervals,

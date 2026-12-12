@@ -390,7 +390,7 @@ impl LocalNamespace {
         let owner = if let Reply::Loaded(loaded) = &reply
             && matches!(kind, Kind::Publish { .. })
         {
-            match super::persistent_writeback::marker(&loaded.body)? {
+            match loaded.body.writeback_receipt {
                 Some(intent) => {
                     self.journal
                         .blocking(move |j| j.find_receipt(intent))

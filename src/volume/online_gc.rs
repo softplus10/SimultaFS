@@ -6,17 +6,18 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 type PackBaseline = ([u8; 16], Option<String>, BTreeMap<[u8; 16], PackStamp>);
 
 #[derive(Clone, Copy, Debug)]
-pub struct OnlineGcOptions {
+pub(super) struct OnlineGcOptions {
     pub delete: bool,
     pub retention: Duration,
     pub max_objects: usize,
 }
+#[cfg(test)]
 impl Default for OnlineGcOptions {
     fn default() -> Self {
         Self {
             delete: false,
-            retention: Duration::from_secs(86400),
-            max_objects: 100_000,
+            retention: Duration::from_secs(GcPolicy::DEFAULT.retention_seconds),
+            max_objects: GcPolicy::DEFAULT.max_objects as usize,
         }
     }
 }
@@ -479,7 +480,19 @@ impl Volume {
     }
     /// Collect only committed retirements. Failed/unpublished uploads require an
     /// exclusive offline orphan sweep; an age threshold cannot make those safe.
-    pub async fn collect_garbage_online(&self, options: OnlineGcOptions) -> Result<OnlineGcReport> {
+    pub async fn collect_garbage_online(&self, delete: bool) -> Result<OnlineGcReport> {
+        let policy = self.gc_policy();
+        self.collect_garbage_online_with_options(OnlineGcOptions {
+            delete,
+            retention: Duration::from_secs(policy.retention_seconds),
+            max_objects: policy.max_objects as usize,
+        })
+        .await
+    }
+    pub(super) async fn collect_garbage_online_with_options(
+        &self,
+        options: OnlineGcOptions,
+    ) -> Result<OnlineGcReport> {
         let namespace = self.store.namespace_store().ok_or(Error::Invalid)?;
         let _activity = namespace.gc_activity().await?;
         let result = self.collect_online_inner(options).await;

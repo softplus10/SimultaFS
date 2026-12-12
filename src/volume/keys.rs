@@ -1,5 +1,5 @@
 //! Authenticated keyslot edits and exact-CAS header administration.
-use super::{Error, Result, Volume, WriterPolicy};
+use super::{Error, GcPolicy, Result, Volume, WriterPolicy};
 use crate::{
     crypto::{kdf, objects},
     format::{
@@ -72,10 +72,11 @@ impl HeaderSession {
     pub fn etag(&self) -> &str {
         &self.etag
     }
-    pub fn verify(&self, slot: Option<[u8; 16]>, password: &[u8]) -> Result<()> {
+    pub fn verify(&self, slot: Option<[u8; 16]>, password: &[u8]) -> Result<GcPolicy> {
         let id = select_slot(&self.header, slot)?;
-        objects::unlock_header(&self.header, password, &id)?;
-        Ok(())
+        Ok(objects::unlock_header(&self.header, password, &id)?
+            .config
+            .gc)
     }
     async fn publish(&mut self, next: Header) -> Result<()> {
         let bytes = next.encode()?;

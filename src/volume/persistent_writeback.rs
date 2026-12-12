@@ -1,13 +1,9 @@
 //! Opt-in, encrypted, fsync-backed local intents. Shared remote schemas stay v9/v13/v4.
-//! An authenticated inode extension proves publication after a lost local ACK.
+//! An authenticated inode receipt proves publication after a lost local ACK.
 use super::{Error, Result, Volume};
 use crate::{
     crypto::{self, SecretKey, encryption, kdf},
-    format::{
-        header::{Extension, SealedRegion},
-        inode,
-        metadata::Metadata,
-    },
+    format::{header::SealedRegion, inode, metadata::Metadata},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -30,9 +26,7 @@ pub const SMALL_FILE_LIMIT: usize = 64 * 1024;
 const MAX_RECORD: usize = 256 * 1024;
 const MAX_ENTRIES: usize = 65_536;
 const MAX_ENVELOPE: usize = 128 * 1024 * 1024;
-const MARKER: u16 = 0xb001;
 const MAGIC: &[u8; 8] = b"SMTFSWJ1";
-const MARKER_MAGIC: &[u8; 8] = b"SMTFSWB1";
 type Id = [u8; 16];
 
 #[derive(Clone, Debug)]
@@ -1007,38 +1001,6 @@ fn is_temp(name: &str) -> bool {
         .is_some_and(|s| s.len() == 32 && uuid::Uuid::parse_str(s).is_ok())
 }
 
-pub(super) fn marker(body: &inode::InodeBody) -> Result<Option<Id>> {
-    let Some(extension) = body.extensions.iter().find(|e| e.kind == MARKER) else {
-        return Ok(None);
-    };
-    if extension.required
-        || extension.value.len() != 24
-        || !extension.value.starts_with(MARKER_MAGIC)
-    {
-        return Err(Error::Other(
-            "unsupported writeback receipt extension".into(),
-        ));
-    }
-    Ok(Some(extension.value[8..].try_into().unwrap()))
-}
-pub(super) fn mark(body: &mut inode::InodeBody, intent: Id) -> Result<()> {
-    marker(body)?;
-    let value = MARKER_MAGIC.iter().copied().chain(intent).collect();
-    if let Some(extension) = body.extensions.iter_mut().find(|e| e.kind == MARKER) {
-        extension.value = value;
-    } else {
-        if body.extensions.len() >= crate::format::header::MAX_EXTENSIONS {
-            return Err(Error::TooLarge);
-        }
-        body.extensions.push(Extension {
-            kind: MARKER,
-            required: false,
-            value,
-        });
-        body.extensions.sort_by_key(|e| e.kind);
-    }
-    Ok(())
-}
 impl Volume {
     pub fn persistent_writeback_enabled(&self) -> bool {
         self.journal.lock().unwrap().is_some()
@@ -1099,7 +1061,7 @@ impl Volume {
                     }
                     Err(error) => return Err(error),
                 };
-                if marker(&latest.body)? == Some(intent.intent) {
+                if latest.body.writeback_receipt == Some(intent.intent) {
                     journal.blocking(move |j| j.ack(receipt)).await?;
                     recovered += 1;
                     continue;

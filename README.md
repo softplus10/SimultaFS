@@ -1,4 +1,4 @@
-> Shared B+Tree test branch. See [the common engine](docs/shared-btree.md), [packing/embedding tuning](docs/benchmarks/btree-policy-tuning-2026-12-10.md), [16 KiB namespace comparison](docs/benchmarks/btree-namespace-16k-2026-12-10.md), [initial comparison](docs/benchmarks/shared-btree-2026-12-10.md) and [clustered inode architecture](docs/design/clustered-inode-table.md). Header v11 requires fresh experimental volumes. This format is not deployed to the existing Drive volume.
+> Shared B+Tree test branch. See [the common engine](docs/shared-btree.md), [packing/embedding tuning](docs/benchmarks/btree-policy-tuning-2026-12-10.md), [16 KiB namespace comparison](docs/benchmarks/btree-namespace-16k-2026-12-10.md), [initial comparison](docs/benchmarks/shared-btree-2026-12-10.md) and [clustered inode architecture](docs/design/clustered-inode-table.md). Header v12 requires fresh experimental volumes. This format is not deployed to the existing Drive volume.
 
 # SimultaFS
 
@@ -30,7 +30,8 @@ See [data packs](docs/data-packs.md) for packing limits and barrier/memory flush
 Committed retired versions and dead packs support [online GC](docs/online-gc.md)
 with retained roots, snapshot protection and reader fencing. Run
 `simultafs gc --online --delete` as needed, or opt in to scheduled collection
-with `mount --gc-interval-seconds N`. Unpublished orphans still require exclusive
+when creating a volume with `format --gc-interval-seconds N`. Manual and
+scheduled collection share the policy in the encrypted header. Unpublished orphans still require exclusive
 offline GC. New clean opens validate the latest inode.
 Numeric uid/gid/mode/timestamps are persisted. Full POSIX semantics remain future work. Offline namespace checking
 and repair use [fsck](docs/fsck.md); offline inspection and collection use
@@ -167,9 +168,9 @@ compatibility requires running `s3 check` with that provider's endpoint and cred
 
 ## Object formats and encryption
 
-- [Header v11](docs/header-format.md): password keyslots, protected root inode ID
+- [Header v12](docs/header-format.md): password keyslots, protected root inode ID
   and filesystem-wide inode naming configuration.
-- [Inode v14/UUID data packs](docs/object-format.md): wrapped per-inode key, common
+- [Inode v15/UUID data packs](docs/object-format.md): wrapped per-inode key, common
   inode/data encryption profile, inline data or partial-record slice extents.
   UUID-named packs contain independent nonce/ciphertext/tag records; private
   metadata pages retain keyed allocation/index names.
@@ -203,7 +204,7 @@ The current storage schema intentionally breaks compatibility with previous volu
 
 Filenames are fixed as UTF-8 (1–255 bytes) and inode kinds are fixed to regular
 files, directories and symlinks (no FIFO/socket/device `mknod` kinds). Earlier
-experimental versions (header v1–v10, inode v1–v13, namespace v1–v5,
+experimental versions (header v1–v11, inode v1–v14, namespace v1–v5,
 file-index v1–v4, snapshot catalog v1–v3) remain rejected. Future format additions should prefer
 forward-compatible `Extension` records, new algorithm IDs, versioned frames or
 separate reserved object namespaces, and any breaking version bump requires a
@@ -285,7 +286,7 @@ Rename, rmdir, hard links, symlinks and object-free sparse ranges are implemente
 Whole-file [COW clones](docs/copy-on-write.md) use `simultafs clone SOURCE DESTINATION`
 within one volume, reusing committed data records with private inode keys/index pages.
 Cross-directory rename, mkdir and link-count changes commit atomically through the
-[namespace root CAS](docs/atomic-namespace.md). Header v11/inode v14 are a breaking
+[namespace root CAS](docs/atomic-namespace.md). Header v12/inode v15 are a breaking
 format change: recreate a fresh volume or export/import with separate old/new clients.
 Online orphan reclamation remains separate work.
 
