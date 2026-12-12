@@ -10,13 +10,27 @@ simultafs gc --prefix test/ --password-file /private/password --online
 simultafs gc --prefix test/ --password-file /private/password --online --delete
 ```
 
-Run `gc --online --delete` as needed. All online collectors read their policy
-from the volume's authenticated, encrypted header. Set the policy with
-`format --gc-interval-seconds N --gc-retention-seconds N --gc-max-objects N`
-when creating a volume. The interval defaults to zero for manual collection.
-A positive interval enables an elected background collector on mounts.
-Use `inspect --verify` to read the stored policy. There is no per-run online
-override or in-place policy edit.
+Mounts elect a background collector. The default interval is 300 seconds.
+Run `gc --online --delete` to collect immediately. Both paths use the
+volume's authenticated, encrypted header. Set the initial policy using
+`format --gc-interval-seconds N --gc-retention-seconds N --gc-max-objects N`.
+Set the interval to zero for manual collection. Use `inspect --verify`
+to read the stored policy.
+
+To change the policy, stop the volume's mounts and GC jobs, then run:
+
+```sh
+simultafs set-gc-policy --prefix test/ --password-file /private/password \
+  --offline --max-objects 250000
+```
+
+Pass `--interval-seconds`, `--retention-seconds`, or `--max-objects` to update
+one or more fields. The command authenticates the header and publishes the
+updated policy with an exact ETag CAS. A conflicting header edit fails.
+`--offline` asserts that the mounts and collectors are stopped. Keep them
+stopped until the update finishes, then remount to load the new policy. The
+retention window applies to future deletion plans. An installed deletion
+manifest keeps its recorded keys and must fit the object budget when resumed.
 
 The worker operates on committed state, independently of the
 foreground commit queue and the local encrypted WAL overlay. Dropping its task

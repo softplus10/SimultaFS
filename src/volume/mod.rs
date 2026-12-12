@@ -129,7 +129,7 @@ mod directory_index;
 mod intervals;
 pub use crate::format::header::GcPolicy;
 mod keys;
-pub use keys::{HeaderSession, RestoreOptions};
+pub use keys::{GcPolicyUpdate, HeaderSession, RestoreOptions};
 mod file_index;
 mod fsck;
 mod gc;

@@ -126,7 +126,7 @@ pub fn change_key(
     reseal_header(next, &unlocked)
 }
 
-fn reseal_header(mut header: Header, unlocked: &UnlockedHeader) -> Result<Header> {
+pub(crate) fn reseal_header(mut header: Header, unlocked: &UnlockedHeader) -> Result<Header> {
     header.protected = enc::region(header.protected.algorithm.clone())?;
     let key = kdf::derive(
         &unlocked.master_key,

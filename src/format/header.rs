@@ -102,7 +102,7 @@ pub struct GcPolicy {
 }
 impl GcPolicy {
     pub const DEFAULT: Self = Self {
-        interval_seconds: 0,
+        interval_seconds: 300,
         retention_seconds: 86_400,
         max_objects: 100_000,
     };

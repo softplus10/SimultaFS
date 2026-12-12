@@ -1,4 +1,4 @@
-//! Opt-in, encrypted, fsync-backed local intents. Shared remote schemas stay v9/v13/v4.
+//! Opt-in, encrypted, fsync-backed local intents.
 //! An authenticated inode receipt proves publication after a lost local ACK.
 use super::{Error, Result, Volume};
 use crate::{

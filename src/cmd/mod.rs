@@ -15,6 +15,7 @@ mod mount_test;
 mod password_input;
 mod remove_key;
 mod s3;
+mod set_gc_policy;
 #[cfg(feature = "sharing")]
 mod share;
 mod snapshot;
@@ -65,6 +66,8 @@ enum Command {
     Fsck(fsck::Args),
     /// Inspect objects or collect them in online or exclusive offline mode.
     Gc(gc::Args),
+    /// Update the encrypted online GC policy while mounts and collectors are stopped.
+    SetGcPolicy(set_gc_policy::Args),
     /// Mount an encrypted S3 volume with experimental writable FUSE support.
     Mount(mount::Args),
     /// Inspect S3 connectivity without modifying the bucket.
@@ -92,6 +95,7 @@ pub(crate) fn run() -> Result<(), ConnectionError> {
         Command::HeaderRestore(args) => header_restore::run(args),
         Command::Fsck(args) => fsck::run(args),
         Command::Gc(args) => gc::run(args),
+        Command::SetGcPolicy(args) => set_gc_policy::run(args),
         Command::Mount(args) => mount::run(args),
         Command::S3 { command } => s3::run(command),
     }
@@ -332,7 +336,7 @@ mod tests {
     }
 
     #[test]
-    fn online_gc_policy_is_configured_only_at_format() {
+    fn online_gc_policy_flags_belong_to_volume_creation() {
         let gc_flags = [
             "--gc-interval-seconds",
             "600",
@@ -376,6 +380,31 @@ mod tests {
                 "50000",
             ])
             .is_err()
+        );
+    }
+
+    #[test]
+    fn gc_policy_edit_requires_offline_assertion_and_a_valid_update() {
+        let command = ["simultafs", "set-gc-policy", "--bucket", "b"];
+        for flags in [
+            vec!["--max-objects", "200000"],
+            vec!["--offline"],
+            vec!["--offline", "--max-objects", "0"],
+            vec!["--offline", "--interval-seconds", "4294967296"],
+        ] {
+            assert!(Cli::try_parse_from(command.into_iter().chain(flags)).is_err());
+        }
+        assert!(
+            Cli::try_parse_from(command.into_iter().chain([
+                "--offline",
+                "--max-objects",
+                "200000",
+                "--interval-seconds",
+                "0",
+                "--retention-seconds",
+                "172800",
+            ]))
+            .is_ok()
         );
     }
 

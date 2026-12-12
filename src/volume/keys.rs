@@ -26,6 +26,14 @@ pub struct RestoreOptions {
     pub slot: Option<[u8; 16]>,
 }
 
+/// Fields omitted from the update retain their authenticated values.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GcPolicyUpdate {
+    pub interval_seconds: Option<u64>,
+    pub retention_seconds: Option<u64>,
+    pub max_objects: Option<u32>,
+}
+
 pub(super) fn select_slot(header: &Header, slot: Option<[u8; 16]>) -> Result<[u8; 16]> {
     let id = match slot {
         Some(id) => id,
@@ -93,6 +101,29 @@ impl HeaderSession {
             }
             PutResult::Conflict => Err(Error::Conflict),
         }
+    }
+    /// Stop mounts and collectors before editing. They read the policy when opening the volume.
+    pub async fn set_gc_policy(
+        &mut self,
+        slot: Option<[u8; 16]>,
+        password: &[u8],
+        update: GcPolicyUpdate,
+    ) -> Result<GcPolicy> {
+        let id = select_slot(&self.header, slot)?;
+        let mut unlocked = objects::unlock_header(&self.header, password, &id)?;
+        let current = unlocked.config.gc;
+        let policy = GcPolicy {
+            interval_seconds: update.interval_seconds.unwrap_or(current.interval_seconds),
+            retention_seconds: update
+                .retention_seconds
+                .unwrap_or(current.retention_seconds),
+            max_objects: update.max_objects.unwrap_or(current.max_objects),
+        };
+        policy.validate()?;
+        unlocked.config.gc = policy;
+        let next = objects::reseal_header(self.header.clone(), &unlocked)?;
+        self.publish(next).await?;
+        Ok(policy)
     }
     pub async fn change_key(
         &mut self,

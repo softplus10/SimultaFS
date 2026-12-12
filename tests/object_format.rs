@@ -221,7 +221,7 @@ fn inode_aad_binds_filesystem_location_and_wrapped_key() {
 }
 
 #[test]
-fn v14_matches_independently_encoded_fixtures_and_rejects_old_versions() {
+fn v15_matches_independently_encoded_fixtures_and_rejects_old_versions() {
     fn hex(s: &str) -> Vec<u8> {
         s.split_whitespace()
             .map(|v| u8::from_str_radix(v, 16).unwrap())

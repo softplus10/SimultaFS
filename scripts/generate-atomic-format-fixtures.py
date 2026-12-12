@@ -53,9 +53,9 @@ for old, new, version in [
     encoded = bytearray.fromhex((fixtures/(old+'.hex')).read_text())
     encoded[8:10] = version.to_bytes(2, 'little')
     if old == 'header-config-v11':
-        # Postcard unsigned varints for interval=0, retention=86400, budget=100000.
+        # Postcard unsigned varints for interval=300, retention=86400, budget=100000.
         assert encoded[-1] == 0  # Empty extension list.
-        encoded[-1:-1] = bytes.fromhex('00 80 a3 05 a0 8d 06')
+        encoded[-1:-1] = bytes.fromhex('ac 02 80 a3 05 a0 8d 06')
     elif old in ('inode-inline-v14', 'inode-chunks-v14'):
         assert encoded[-1] == 0
         encoded[-1:-1] = bytes([0])  # No writeback receipt.

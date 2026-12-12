@@ -28,11 +28,11 @@ UUID packs with independent encrypted records. `--chunk-size` sets the record/re
 unit (default 8 MiB); `--pack-size` sets the S3 PUT plaintext target (default 32 MiB).
 See [data packs](docs/data-packs.md) for packing limits and barrier/memory flush policy.
 Committed retired versions and dead packs support [online GC](docs/online-gc.md)
-with retained roots, snapshot protection and reader fencing. Run
-`simultafs gc --online --delete` as needed, or opt in to scheduled collection
-when creating a volume with `format --gc-interval-seconds N`. Manual and
-scheduled collection share the policy in the encrypted header. Unpublished orphans still require exclusive
-offline GC. New clean opens validate the latest inode.
+with retained roots, snapshot protection and reader fencing. Mounted volumes
+run online GC every five minutes by default. Run `simultafs gc --online --delete`
+to collect immediately. Both paths read the encrypted header policy, which can
+be updated with `set-gc-policy --offline`. Unpublished orphans still require
+exclusive offline GC. New clean opens validate the latest inode.
 Numeric uid/gid/mode/timestamps are persisted. Full POSIX semantics remain future work. Offline namespace checking
 and repair use [fsck](docs/fsck.md); offline inspection and collection use
 [gc](docs/garbage-collection.md). See the [policy contract](docs/concurrency-and-metadata.md).
