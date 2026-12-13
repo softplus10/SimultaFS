@@ -32,6 +32,8 @@ pub struct S3Filesystem {
     poller: tokio::task::JoinHandle<()>,
     writer: tokio::task::JoinHandle<()>,
     committer: tokio::task::JoinHandle<()>,
+    pub(super) flock: Arc<super::flock::Flock>,
+    heartbeat: tokio::task::JoinHandle<()>,
     pub(super) commits: Arc<simultafs::volume::commit_queue::CommitQueue>,
     shutdown: Arc<crate::shutdown::Shutdown>,
 }
@@ -71,6 +73,11 @@ impl S3Filesystem {
                 "recovered {recovered} encrypted pending file generations; conflicts remain isolated"
             );
         }
+        let flock = Arc::new(super::flock::Flock::new(volume.clone()));
+        let heartbeat = runtime.spawn({
+            let flock = flock.clone();
+            async move { flock.heartbeat().await }
+        });
         Ok(Self {
             volume,
             runtime,
@@ -83,6 +90,8 @@ impl S3Filesystem {
             poller,
             writer,
             committer,
+            flock,
+            heartbeat,
             commits,
             shutdown,
         })
@@ -271,10 +280,23 @@ impl S3Filesystem {
         self.handles.lock().unwrap().cache_handle(fh)
     }
 
+    pub(super) fn lock_handle(
+        &self,
+        fh: FileHandle,
+    ) -> Result<([u8; 16], Session, super::flock::HandleLock), Error> {
+        self.handles.lock().unwrap().lock_handle(fh)
+    }
+
     pub(super) fn release_handle(&self, fh: FileHandle) {
         let Some((handle, last)) = self.handles.lock().unwrap().remove_file_handle(fh) else {
             return;
         };
+        self.runtime.block_on(self.flock.close(
+            &handle.lock,
+            &self.writeback,
+            &self.commits,
+            handle.id,
+        ));
         if last {
             // Mapped writes can arrive after the descriptor's earlier FLUSH.
             // Retain and enqueue without waiting on an in-flight inode commit.
@@ -452,6 +474,7 @@ impl S3Filesystem {
     }
 
     pub(super) fn shutdown(&self) {
+        self.flock.stop();
         self.shutdown.begin(crate::shutdown::Phase::Writeback);
         self.poller.abort();
         let drained = match self.runtime.block_on(self.writeback.shutdown()) {
@@ -462,6 +485,8 @@ impl S3Filesystem {
             }
         };
         self.runtime.block_on(self.commits.shutdown());
+        self.heartbeat.abort();
+        self.runtime.block_on(self.flock.release_session());
         if drained && let Err(error) = self.runtime.block_on(self.volume.retire_writeback_ledger())
         {
             log::warn!("could not retire empty writeback receipt; retained safely: {error}");
@@ -540,6 +565,7 @@ pub(super) fn errno(error: Error) -> Errno {
         Error::IsDirectory => Errno::EISDIR,
         Error::Permission => Errno::EPERM,
         Error::Conflict => Errno::EAGAIN,
+        Error::LockLost => Errno::from_i32(libc::ESTALE),
         Error::Exists => Errno::EEXIST,
         Error::Missing => Errno::ENOENT,
         Error::ChunkMissing => Errno::EIO,

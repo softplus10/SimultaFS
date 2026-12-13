@@ -1,4 +1,4 @@
-//! Open snapshot pins and a polled latest-inode cache. Never mutates pinned data.
+//! Per-inode metadata cache and open-handle accounting.
 use super::{Loaded, Volume};
 use std::{
     collections::HashMap,

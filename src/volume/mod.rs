@@ -23,6 +23,7 @@ use std::{
 pub enum Error {
     Other(ConnectionError),
     Conflict,
+    LockLost,
     Exists,
     Missing,
     ChunkMissing,
@@ -46,11 +47,21 @@ impl fmt::Display for Error {
 }
 impl std::error::Error for Error {}
 impl Error {
+    pub(super) fn is_stale(&self) -> bool {
+        matches!(self, Self::Other(e) if e.downcast_ref::<std::io::Error>()
+            .is_some_and(|e| e.raw_os_error() == Some(libc::ESTALE)))
+    }
+
+    pub(super) fn stale() -> Self {
+        std::io::Error::from_raw_os_error(libc::ESTALE).into()
+    }
+
     /// Clone errno-relevant variants for additional observers while preserving
     /// raw OS error codes inside `Error::Other`.
     pub(super) fn clone_preserving_errno(&self, context: &str) -> Self {
         match self {
             Self::Conflict => Self::Conflict,
+            Self::LockLost => Self::LockLost,
             Self::Exists => Self::Exists,
             Self::Missing => Self::Missing,
             Self::ChunkMissing => Self::ChunkMissing,
@@ -127,19 +138,23 @@ where
 mod bulk_create;
 mod directory_index;
 mod intervals;
+pub use crate::format::header::GcPolicy;
 mod keys;
-pub use keys::{HeaderSession, RestoreOptions};
+pub use keys::{GcPolicyUpdate, HeaderSession, RestoreOptions};
 mod file_index;
+pub mod flock;
 mod fsck;
 mod gc;
 mod online_gc;
-pub use online_gc::{OnlineGcOptions, OnlineGcReport};
+#[cfg(test)]
+use online_gc::OnlineGcOptions;
+pub use online_gc::OnlineGcReport;
 pub mod resources;
 pub use fsck::{FsckOptions, FsckReport};
 pub use gc::{GcOptions, GcReport};
 mod background_gc;
 pub mod commit_queue;
-pub use background_gc::{BackgroundGc, BackgroundGcOptions};
+pub use background_gc::BackgroundGc;
 mod cow;
 
 mod metadata;
@@ -170,6 +185,7 @@ pub struct Volume {
     names: NamingConfig,
     suite: Algorithm,
     pub writer: WriterPolicy,
+    gc_policy: GcPolicy,
     pub resources: Arc<resources::Resources>,
     packs: Arc<packs::PackWriter>,
     commits: Arc<Mutex<Option<Arc<commit_queue::CommitQueue>>>>,
@@ -185,7 +201,7 @@ pub struct Loaded {
     pub etag: String,
     index: Option<Arc<file_index::IndexState>>,
     _memory: Arc<resources::Memory>,
-    _pin: Option<Arc<crate::storage::namespace::ReaderPin>>,
+
     /// Resolve private index-page keys in the same generation as this inode.
     _reader: Option<Arc<dyn ObjectStore>>,
 }
@@ -259,13 +275,16 @@ impl Volume {
             let started = std::time::Instant::now();
             let transaction = namespace.begin().await?;
             let view = Arc::new(self.view(transaction.clone()));
-            let result = operation(view).await?;
+            let result = match operation(view).await {
+                Err(error) if error.is_stale() => continue,
+                result => result?,
+            };
             if namespace.commit(&transaction).await? {
                 return Ok(result);
             }
             retry_cost = retry_cost.max(started.elapsed());
             // Wait before acquiring the next snapshot. Waiting with a read set
-            // already pinned can starve this operation under continuous writers.
+            // already captured can starve this operation under continuous writers.
             // A single collision retries immediately, including EEXIST lookup.
             if attempt > 0 {
                 transaction.backoff(retry_cost).await;
@@ -289,19 +308,14 @@ impl Volume {
             .with_empty_caches();
         let transaction = namespace.begin().await?;
         transaction.require_unchanged_root();
-        let outcome = match operation(Arc::new(self.view(transaction.clone()))).await {
+        match operation(Arc::new(self.view(transaction.clone()))).await {
             Ok(result) => match namespace.commit(&transaction).await {
                 Ok(true) => Ok(result),
                 Ok(false) => Err(Error::Conflict),
                 Err(e) => Err(e.into()),
             },
             Err(e) => Err(e),
-        };
-        drop(transaction);
-        if let Err(e) = namespace.release_idle_reader_fence().await {
-            log::debug!("administrative reader cleanup deferred: {e}");
         }
-        outcome
     }
     #[cfg(test)]
     fn cold_view(&self) -> Self {
@@ -329,6 +343,7 @@ impl Volume {
             names: self.names.clone(),
             suite: self.suite.clone(),
             writer: self.writer,
+            gc_policy: self.gc_policy,
             resources: self.resources.clone(),
             packs: self.packs.clone(),
             commits: self.commits.clone(),
@@ -424,6 +439,25 @@ impl Volume {
         writer: WriterPolicy,
         metadata: crate::format::metadata::Metadata,
     ) -> Result<Arc<Self>> {
+        Self::format_with_metadata_and_gc_policy(
+            store,
+            prefix,
+            password,
+            writer,
+            metadata,
+            GcPolicy::default(),
+        )
+        .await
+    }
+    pub async fn format_with_metadata_and_gc_policy(
+        store: impl Into<Arc<dyn ObjectStore>>,
+        prefix: String,
+        password: &[u8],
+        writer: WriterPolicy,
+        metadata: crate::format::metadata::Metadata,
+        gc_policy: GcPolicy,
+    ) -> Result<Arc<Self>> {
+        gc_policy.validate()?;
         let store = store.into();
         Self::validate_policy(&prefix, writer)?;
         if store
@@ -435,11 +469,12 @@ impl Volume {
         }
         let suite = encryption::algorithm(encryption::XCHACHA20_POLY1305)?;
         let root = crypto::random_array()?;
-        let (header, unlocked) = objects::create_header(
+        let (header, unlocked) = objects::create_header_with_gc_policy(
             password,
             root,
             &suite,
             &kdf::argon2id::Parameters::recommended()?,
+            gc_policy,
         )?;
         let namespace = crate::storage::namespace::NamespaceStore::new(
             store,
@@ -464,6 +499,7 @@ impl Volume {
             names: unlocked.config.naming.clone(),
             suite,
             writer,
+            gc_policy: unlocked.config.gc,
             resources: Arc::new(resources::Resources::default()),
             packs: Arc::default(),
             commits: Arc::default(),
@@ -543,6 +579,7 @@ impl Volume {
             names: unlocked.config.naming.clone(),
             suite: header.protected.algorithm,
             writer,
+            gc_policy: unlocked.config.gc,
             resources: Arc::new(resources::Resources::default()),
             packs: Arc::default(),
             commits: Arc::default(),
@@ -553,6 +590,10 @@ impl Volume {
         volume.read_snapshot_catalog().await?;
         Ok(volume)
     }
+    pub fn gc_policy(&self) -> GcPolicy {
+        self.gc_policy
+    }
+
     /// Ordered storage route. Kept separate from the per-inode encryption AAD.
     pub fn inode_name(&self, id: &[u8; 16]) -> Result<String> {
         Ok(format!(
@@ -601,9 +642,6 @@ impl Volume {
         if !self.store.is_transaction_view() {
             return Box::pin(async { self.metadata_read_view().await?.load(id).await }).await;
         }
-        if let Some(pin) = self.store.reader_pin() {
-            pin.check()?;
-        }
         let name = self.inode_name(&id)?;
         let stored = self
             .store
@@ -630,7 +668,7 @@ impl Volume {
             etag: stored.etag,
             index: None,
             _memory: memory,
-            _pin: self.store.reader_pin(),
+
             _reader: None,
         };
         if let InodeContent::Indexed(root) = &loaded.body.content {
@@ -712,6 +750,7 @@ impl Volume {
                 nlink: if kind == inode::DIRECTORY { 2 } else { 1 },
 
                 mutations: vec![],
+                writeback_receipt: None,
                 content: InodeContent::Inline(content),
                 extensions: vec![],
             },
@@ -721,7 +760,7 @@ impl Volume {
             etag: String::new(),
             index: None,
             _memory: Arc::new(self.resources.memory(content_memory)?),
-            _pin: self.store.reader_pin(),
+
             _reader: None,
         };
         loaded.etag = self.publish(&loaded, &loaded.body, None).await?;

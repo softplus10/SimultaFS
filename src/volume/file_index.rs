@@ -465,11 +465,22 @@ impl Volume {
     /// before it joins the shared commit lane, so a slow revision PUT delays only
     /// its own file. The lane replays the references, repeats the expected-ETag
     /// check, and publishes them with the root CAS.
+    #[cfg(test)]
     pub(super) async fn prepare_publish(
         &self,
         l: &Loaded,
         body: inode::InodeBody,
         expected: Option<&str>,
+    ) -> Result<super::commit_queue::Mutation> {
+        self.prepare_publish_guarded(l, body, expected, None).await
+    }
+
+    pub(super) async fn prepare_publish_guarded(
+        &self,
+        l: &Loaded,
+        body: inode::InodeBody,
+        expected: Option<&str>,
+        fence: Option<super::flock::WriteFence>,
     ) -> Result<super::commit_queue::Mutation> {
         let namespace = self.store.namespace_store().ok_or(Error::Invalid)?;
         let recorder = if self.local_namespace().is_some()
@@ -528,6 +539,7 @@ impl Volume {
             super::commit_queue::PreparedPublish {
                 loaded,
                 writes,
+                fence,
                 before,
                 after,
                 release,
@@ -542,13 +554,28 @@ impl Volume {
         body: inode::InodeBody,
         expected: Option<&str>,
     ) -> Result<Loaded> {
+        self.publish_file_guarded(l, body, expected, None).await
+    }
+
+    pub(super) async fn publish_file_guarded(
+        &self,
+        l: &Loaded,
+        body: inode::InodeBody,
+        expected: Option<&str>,
+        fence: Option<super::flock::WriteFence>,
+    ) -> Result<Loaded> {
         if let Some(queue) = self.commit_queue() {
-            let publish = self.prepare_publish(l, body, expected).await?;
+            let publish = self
+                .prepare_publish_guarded(l, body, expected, fence)
+                .await?;
             return queue.submit(publish).await?.loaded();
         }
         self.transaction(|v| {
             let body = body.clone();
-            async move { v.publish_file_expected_inner(l, body, expected).await }
+            async move {
+                v.check_write_fence(l.body.id, fence).await?;
+                v.publish_file_expected_inner(l, body, expected).await
+            }
         })
         .await
     }

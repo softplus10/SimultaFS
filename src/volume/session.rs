@@ -31,7 +31,6 @@ pub struct FileSession {
     persistent_owner: Option<Arc<super::persistent_writeback::Producer>>,
     journal_suspended: bool,
     pub(super) recovering: bool,
-    open_pin: Option<Arc<crate::storage::namespace::ReaderPin>>,
 }
 
 impl FileSession {
@@ -45,6 +44,21 @@ impl FileSession {
                 let latest = view.load(self.base.body.id).await?;
                 self.refresh_from(false, Some(latest)).await?;
             }
+        }
+        Ok(())
+    }
+
+    pub async fn refresh_after_flock(&mut self) -> Result<()> {
+        if self.edits.changed || !self.uploads.is_idle() {
+            return Ok(());
+        }
+        if let Some(local) = self.volume.local_namespace() {
+            local.refresh_if_needed(&self.volume, true).await?;
+        }
+        let view = self.volume.fresh_read_view().await?;
+        let latest = view.load(self.base.body.id).await?;
+        if latest.etag != self.base.etag {
+            self.refresh_from(false, Some(latest)).await?;
         }
         Ok(())
     }
@@ -75,7 +89,6 @@ impl FileSession {
         let metadata = base.body.metadata.clone();
         let edits = PendingEdits::new(&base);
         let working_memory = volume.resources.memory(0)?;
-        let open_pin = base._pin.clone();
         Ok(Self {
             volume,
             base,
@@ -91,7 +104,6 @@ impl FileSession {
             persistent_owner: None,
             journal_suspended: false,
             recovering: false,
-            open_pin,
         })
     }
 
@@ -115,9 +127,6 @@ impl FileSession {
     }
 
     pub async fn prepare(&mut self) -> Result<()> {
-        if let Some(pin) = &self.open_pin {
-            pin.check()?;
-        }
         if !matches!(self.base.body.content, InodeContent::Indexed(_)) {
             return self.account_metadata(0);
         }
@@ -161,22 +170,56 @@ impl FileSession {
     }
 
     pub async fn read(&mut self, offset: u64, size: usize) -> Result<Vec<u8>> {
-        if let Some(pin) = &self.open_pin {
-            pin.check()?;
-        }
         self.volume.ensure_usable(self.base.body.id)?;
         for _ in 0..CAS_ATTEMPTS {
             match self.read_once(offset, size).await {
-                Err(Error::ChunkMissing) => self.refresh(true).await?,
-                result => {
-                    if let Some(pin) = &self.open_pin {
-                        pin.check()?;
-                    }
-                    return result;
+                Err(error) if matches!(error, Error::ChunkMissing) || error.is_stale() => {
+                    self.refresh(true).await?;
                 }
+                result => return result,
             }
         }
         Err(Error::Conflict)
+    }
+
+    pub async fn read_mapped(&mut self, offset: u64, size: usize) -> Result<Vec<u8>> {
+        if !self.spool.is_materialized() && size != 0 && offset < self.size {
+            self.volume.ensure_usable(self.base.body.id)?;
+            for _ in 0..CAS_ATTEMPTS {
+                match self.materialize_mapping().await {
+                    Ok(()) => break,
+                    Err(error) if matches!(error, Error::ChunkMissing) || error.is_stale() => {
+                        self.refresh(true).await?;
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            if !self.spool.is_materialized() {
+                return Err(Error::Conflict);
+            }
+        }
+        self.read(offset, size).await
+    }
+
+    async fn materialize_mapping(&mut self) -> Result<()> {
+        // Keep the authenticated index and mutation history local for writeback.
+        self.prepare().await?;
+        if let InodeContent::Chunks(content) = &self.base.body.content {
+            for batch in content.extents.chunks(32) {
+                self.spool
+                    .cache_pieces(
+                        &self.volume,
+                        &self.base,
+                        batch.iter().cloned(),
+                        &mut self.working_memory,
+                        self.uploads.staged_len() + self.edits.metadata_count(),
+                    )
+                    .await?;
+            }
+        }
+        self.spool.finish_materialization(self.size)?;
+        self.base._reader = None;
+        Ok(())
     }
 
     // Internal reads stay on one baseline. Publication must rebase the entire
@@ -195,16 +238,46 @@ impl FileSession {
     /// Buffer first, then snapshot complete append chunks for background upload.
     /// Waiting for a queue slot is bounded-memory backpressure, not publication.
     pub async fn write(&mut self, offset: u64, bytes: &[u8]) -> Result<usize> {
-        if let Some(pin) = &self.open_pin {
-            pin.check()?;
+        self.write_guarded(offset, bytes, None).await
+    }
+
+    pub async fn write_guarded(
+        &mut self,
+        offset: u64,
+        bytes: &[u8],
+        fence: Option<super::flock::WriteFence>,
+    ) -> Result<usize> {
+        self.write_guarded_at(offset, bytes, fence, false).await
+    }
+
+    pub async fn write_guarded_at(
+        &mut self,
+        offset: u64,
+        bytes: &[u8],
+        fence: Option<super::flock::WriteFence>,
+        append: bool,
+    ) -> Result<usize> {
+        // A dirty generation owns its original grant. Complete it before
+        // accepting bytes from a different open or ownership incarnation.
+        if !bytes.is_empty() && self.edits.changed && self.edits.fence != fence {
+            self.commit().await?;
+            if self.volume.local_namespace_enabled() {
+                self.volume
+                    .commit_queue()
+                    .ok_or(Error::Invalid)?
+                    .barrier()
+                    .await?;
+                self.volume.ensure_usable(self.base.body.id)?;
+            }
         }
-        self.write_from(offset, bytes, None).await
+        let position = if append { self.size } else { offset };
+        self.write_from(position, bytes, None, fence).await
     }
 
     /// Page cache dirties may predate a clean-open refresh. Check their oldest
     /// possible origin so writeback cannot silently replace a remote edit.
     pub async fn write_cached(&mut self, offset: u64, bytes: &[u8], origin: u64) -> Result<usize> {
-        let result = self.write_from(offset, bytes, Some(origin)).await;
+        let result = self.write_from(offset, bytes, Some(origin), None).await;
         match &result {
             Ok(n) if *n > 0 => self.edits.cached_pending = true,
             Err(_) => self.edits.failed_barrier = true,
@@ -236,10 +309,14 @@ impl FileSession {
         offset: u64,
         bytes: &[u8],
         origin: Option<u64>,
+        fence: Option<super::flock::WriteFence>,
     ) -> Result<usize> {
         self.volume.ensure_usable(self.base.body.id)?;
         if bytes.is_empty() {
             return Ok(0);
+        }
+        if origin.is_some() && self.edits.fence.is_some() {
+            return Err(Error::Conflict);
         }
         // Cached pages can originate before a remote edit even when partial
         // references keep their old backing object alive. Check the inode itself.
@@ -269,7 +346,7 @@ impl FileSession {
                 self.edits
                     .check_cached_origin_conflict(&self.base, offset, end, origin)?;
             }
-            match self.write_once(offset, bytes).await {
+            match self.write_once(offset, bytes, fence).await {
                 Err(Error::ChunkMissing) => self.refresh(true).await?,
                 result => return result,
             }
@@ -277,7 +354,12 @@ impl FileSession {
         Err(Error::Conflict)
     }
 
-    async fn write_once(&mut self, offset: u64, bytes: &[u8]) -> Result<usize> {
+    async fn write_once(
+        &mut self,
+        offset: u64,
+        bytes: &[u8],
+        fence: Option<super::flock::WriteFence>,
+    ) -> Result<usize> {
         if bytes.is_empty() {
             return Ok(0);
         }
@@ -296,6 +378,7 @@ impl FileSession {
         let base_size = self.base.body.size()?;
         self.spool.write_all_at(bytes, offset)?;
         self.uploads.invalidate_range(offset, end);
+        self.edits.fence = fence;
         self.edits.record_write(offset, end, self.size, base_size);
         self.metadata.mtime = Timestamp::now();
         self.metadata.ctime = self.metadata.mtime;
@@ -543,6 +626,9 @@ impl FileSession {
     /// Retire cached bytes as a unit, preserving only explicit local changes.
     /// Drain uploads first so replacing the session cannot hide a latched error.
     async fn refresh(&mut self, missing_chunk: bool) -> Result<()> {
+        if missing_chunk && self.volume.store.is_transaction_view() {
+            return Err(Error::stale());
+        }
         self.refresh_from(missing_chunk, None).await
     }
 
@@ -557,17 +643,20 @@ impl FileSession {
         for _ in 0..CAS_ATTEMPTS {
             let latest = match first.take() {
                 Some(latest) => latest,
-                None => {
-                    self.volume
-                        .fresh_read_view()
-                        .await?
-                        .load(self.base.body.id)
-                        .await?
-                }
+                None => match self
+                    .volume
+                    .fresh_read_view()
+                    .await?
+                    .load(self.base.body.id)
+                    .await
+                {
+                    Err(Error::Missing) => return Err(Error::stale()),
+                    result => result?,
+                },
             };
             if let Some(receipt) = self.persistent
                 && !self.persistent_dirty
-                && super::persistent_writeback::marker(&latest.body)? == Some(receipt.intent)
+                && latest.body.writeback_receipt == Some(receipt.intent)
             {
                 // The receipt proves our generation was published, but another
                 // writer may since have changed size/data while preserving it.
@@ -588,7 +677,7 @@ impl FileSession {
                     .ok_or(Error::Invalid)?
                     .blocking(move |j| j.ack(receipt))
                     .await?;
-                candidate.open_pin = self.open_pin.clone();
+
                 *self = candidate;
                 return Ok(());
             }
@@ -627,7 +716,7 @@ impl FileSession {
                             .blocking(move |j| j.abandon_objects(old))
                             .await?;
                     }
-                    candidate.open_pin = self.open_pin.clone();
+
                     *self = candidate;
                     return Ok(());
                 }
@@ -671,7 +760,9 @@ impl FileSession {
                 let len = (end - offset).min(1024 * 1024) as usize;
                 let mut bytes = Zeroizing::new(vec![0; len]);
                 self.spool.read_exact_at(&mut bytes, offset)?;
-                candidate.write_once(offset, &bytes).await?;
+                candidate
+                    .write_once(offset, &bytes, self.edits.fence)
+                    .await?;
                 offset += len as u64;
             }
         }
@@ -685,6 +776,7 @@ impl FileSession {
         candidate.edits.append_generation = self.edits.append_generation;
         candidate.edits.attributes = self.edits.attributes.clone();
         candidate.edits.attributes_actor = self.edits.attributes_actor;
+        candidate.edits.fence = self.edits.fence;
         candidate.edits.changed = true;
         Ok(candidate)
     }
@@ -728,7 +820,7 @@ impl FileSession {
             super::record_mutation(&mut body, mutation)?;
         }
         if let Some(receipt) = self.persistent {
-            super::persistent_writeback::mark(&mut body, receipt.intent)?;
+            body.writeback_receipt = Some(receipt.intent);
         }
         Ok(Some(body))
     }
@@ -746,7 +838,10 @@ impl FileSession {
 
     async fn commit_once(&mut self) -> Result<()> {
         if let Some(body) = self.prepare_commit().await? {
-            let loaded = self.volume.publish_file(&self.base, body).await?;
+            let loaded = self
+                .volume
+                .publish_file_guarded(&self.base, body, Some(&self.base.etag), self.edits.fence)
+                .await?;
             self.accept_commit(loaded).await?;
         }
         Ok(())
@@ -837,7 +932,7 @@ impl FileSession {
             match s.finish_commit().await {
                 Ok(Some(body)) => {
                     indices.push(i);
-                    prepared.push((s.base.clone(), body));
+                    prepared.push((s.base.clone(), body, s.edits.fence));
                 }
                 Ok(None) => results[i] = Some(Ok(())),
                 Err(e) => results[i] = Some(Err(e)),
@@ -848,11 +943,13 @@ impl FileSession {
             // lane; enqueue each as soon as it is ready, then await the shared CAS.
             let mut uploads = tokio::task::JoinSet::new();
             let mut members = std::collections::HashMap::new();
-            for (&i, (base, body)) in indices.iter().zip(prepared) {
+            for (&i, (base, body, fence)) in indices.iter().zip(prepared) {
                 let volume = volume.clone();
                 let task = uploads.spawn(async move {
                     let etag = base.etag.clone();
-                    volume.prepare_publish(&base, body, Some(&etag)).await
+                    volume
+                        .prepare_publish_guarded(&base, body, Some(&etag), fence)
+                        .await
                 });
                 members.insert(task.id(), i);
             }
@@ -920,7 +1017,7 @@ impl FileSession {
 
     async fn publish_small_batch(
         volume: &Arc<Volume>,
-        prepared: &[(Loaded, InodeBody)],
+        prepared: &[(Loaded, InodeBody, Option<super::flock::WriteFence>)],
     ) -> std::result::Result<Vec<Loaded>, (Option<usize>, Error, bool)> {
         let namespace = volume
             .store
@@ -932,8 +1029,11 @@ impl FileSession {
             .map_err(|e| (None, Error::Other(e), false))?;
         let view = volume.view(transaction.clone());
         let mut loaded = Vec::new();
-        for (i, (base, body)) in prepared.iter().enumerate() {
-            match view.publish_file(base, body.clone()).await {
+        for (i, (base, body, fence)) in prepared.iter().enumerate() {
+            match view
+                .publish_file_guarded(base, body.clone(), Some(&base.etag), *fence)
+                .await
+            {
                 Ok(next) => loaded.push(next),
                 Err(error) => {
                     let failed =
@@ -953,7 +1053,7 @@ impl FileSession {
                 let failed = error
                     .downcast_ref::<crate::storage::namespace::RevisionUploadFailure>()
                     .and_then(|failure| {
-                        prepared.iter().position(|(base, _)| {
+                        prepared.iter().position(|(base, _, _)| {
                             volume
                                 .inode_name(&base.body.id)
                                 .is_ok_and(|key| key == failure.key)

@@ -1,6 +1,6 @@
 use simultafs::format::header::{
-    Algorithm, Extension, FormatError, Header, Keyslot, MAX_PARAMETERS, MAX_SIZE, NamingConfig,
-    ProtectedConfig, SealedRegion, VERSION,
+    Algorithm, Extension, FormatError, GcPolicy, Header, Keyslot, MAX_PARAMETERS, MAX_SIZE,
+    NamingConfig, ProtectedConfig, SealedRegion, VERSION,
 };
 
 // Synthetic ciphertext/tag bytes: these fixtures test serialization, not encryption.
@@ -37,6 +37,7 @@ fn config() -> ProtectedConfig {
             algorithm: algorithm(1),
             key: [0x77; 32],
         },
+        gc: GcPolicy::default(),
         extensions: Vec::new(),
     }
 }
@@ -48,7 +49,7 @@ fn golden(text: &str) -> Vec<u8> {
 
 #[test]
 fn header_matches_independently_encoded_wire_fixture() {
-    let bytes = golden(include_str!("fixtures/header-v11.hex"));
+    let bytes = golden(include_str!("fixtures/header-v12.hex"));
     assert_eq!(header().encode().unwrap(), bytes);
     assert_eq!(Header::decode(&bytes).unwrap(), header());
     assert_eq!(
@@ -59,9 +60,45 @@ fn header_matches_independently_encoded_wire_fixture() {
 
 #[test]
 fn protected_config_matches_wire_fixture_without_a_root_key_field() {
-    let bytes = golden(include_str!("fixtures/header-config-v11.hex"));
+    let bytes = golden(include_str!("fixtures/header-config-v12.hex"));
     assert_eq!(config().encode().unwrap(), bytes);
     assert_eq!(ProtectedConfig::decode(&bytes).unwrap(), config());
+}
+
+#[test]
+fn gc_policy_is_required_and_validated_on_both_codec_paths() {
+    let mut value = config();
+    value.gc = GcPolicy {
+        interval_seconds: 300,
+        retention_seconds: 172800,
+        max_objects: 42,
+    };
+    assert_eq!(
+        ProtectedConfig::decode(&value.encode().unwrap()).unwrap(),
+        value
+    );
+    for policy in [
+        GcPolicy {
+            max_objects: 0,
+            ..value.gc
+        },
+        GcPolicy {
+            interval_seconds: u64::MAX,
+            ..value.gc
+        },
+    ] {
+        value.gc = policy;
+        assert!(value.encode().is_err());
+        assert!(ProtectedConfig::decode(&unchecked_frame(b"SMTFSCFG", &value)).is_err());
+    }
+    assert_eq!(
+        Header::decode(&golden(include_str!("fixtures/header-v11.hex"))),
+        Err(FormatError::UnsupportedVersion(11))
+    );
+    assert_eq!(
+        ProtectedConfig::decode(&golden(include_str!("fixtures/header-config-v11.hex"))),
+        Err(FormatError::UnsupportedVersion(11))
+    );
 }
 
 #[test]

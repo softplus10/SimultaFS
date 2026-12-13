@@ -8,6 +8,7 @@ use std::collections::BTreeSet;
 
 pub(super) struct PendingEdits {
     pub changed: bool,
+    pub fence: Option<super::super::flock::WriteFence>,
     pub attributes: MetadataUpdate,
     pub attributes_actor: Option<(u32, u32)>,
     pub ranges: IntervalSet,
@@ -39,6 +40,7 @@ impl PendingEdits {
         let holes = base_holes(base);
         Self {
             changed: false,
+            fence: None,
             attributes: MetadataUpdate::default(),
             attributes_actor: None,
             ranges: IntervalSet::new(),
@@ -179,6 +181,7 @@ impl PendingEdits {
         self.local_generations.insert(base.body.generation);
         self.prune_local_generations(base);
         self.changed = false;
+        self.fence = None;
         self.ranges.clear();
         self.attributes = MetadataUpdate::default();
         self.attributes_actor = None;

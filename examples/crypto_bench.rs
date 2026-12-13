@@ -80,6 +80,7 @@ fn main() {
         nlink: 1,
 
         mutations: vec![],
+        writeback_receipt: None,
         content: InodeContent::Chunks(ChunkedContent {
             size: 10 * 1024 * 1024 * 1024,
             extents: (0u64..1280)

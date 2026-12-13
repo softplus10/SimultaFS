@@ -5,9 +5,9 @@ Directory names, file extents/version ranges and the global metadata map use
 merges, empty-node removal and root collapse. Each tree keeps its own records,
 authenticated child summaries, codec, naming key and encryption owner.
 
-Header v11 requires namespace v6 and directory page v2. Earlier headers are
+Header v12 requires namespace v10 and directory page v2. Earlier headers are
 rejected. These changes target fresh experimental volumes; there is no in-place
-migration. File-index page v5, inode v14, directory root v2 and snapshot catalog
+migration. File-index page v5, inode v15, directory root v2 and snapshot catalog
 v4 retain their encodings. The existing Drive volume is not converted.
 
 ## Common policy

@@ -6,6 +6,7 @@ mod conflicts;
 mod cow;
 mod directory_and_password;
 mod fixture;
+mod flock;
 mod fsck;
 mod garbage_collection;
 mod keys;

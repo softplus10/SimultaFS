@@ -2,7 +2,7 @@
 use super::{Error, Result, SecretKey, encryption as enc, kdf, naming, random_array};
 use crate::format::{
     data_chunk::{self, DataChunkObject, MAX_CHUNK_PLAINTEXT},
-    header::{Algorithm, Extension, Header, Keyslot, NamingConfig, ProtectedConfig},
+    header::{Algorithm, Extension, GcPolicy, Header, Keyslot, NamingConfig, ProtectedConfig},
     inode::{InodeBody, InodeObject},
 };
 use zeroize::Zeroizing;
@@ -18,6 +18,17 @@ pub fn create_header(
     suite: &Algorithm,
     parameters: &kdf::argon2id::Parameters,
 ) -> Result<(Header, UnlockedHeader)> {
+    create_header_with_gc_policy(password, root_inode, suite, parameters, GcPolicy::default())
+}
+
+pub(crate) fn create_header_with_gc_policy(
+    password: &[u8],
+    root_inode: [u8; 16],
+    suite: &Algorithm,
+    parameters: &kdf::argon2id::Parameters,
+    gc: GcPolicy,
+) -> Result<(Header, UnlockedHeader)> {
+    gc.validate()?;
     let fs = super::random_uuid()?;
     let master_key = SecretKey::generate()?;
     let config = ProtectedConfig {
@@ -26,6 +37,7 @@ pub fn create_header(
             algorithm: naming::algorithm()?,
             key: random_array()?,
         },
+        gc,
         extensions: Vec::new(),
     };
     let kdf = parameters.algorithm()?;
@@ -114,7 +126,7 @@ pub fn change_key(
     reseal_header(next, &unlocked)
 }
 
-fn reseal_header(mut header: Header, unlocked: &UnlockedHeader) -> Result<Header> {
+pub(crate) fn reseal_header(mut header: Header, unlocked: &UnlockedHeader) -> Result<Header> {
     header.protected = enc::region(header.protected.algorithm.clone())?;
     let key = kdf::derive(
         &unlocked.master_key,

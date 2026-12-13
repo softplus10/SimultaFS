@@ -13,6 +13,7 @@ pub(super) struct OpenFile {
     pub(super) id: [u8; 16],
     generation: Option<u64>,
     pub(super) ino: u64,
+    pub(super) lock: super::flock::HandleLock,
     _memory: Memory,
 }
 
@@ -102,6 +103,7 @@ impl HandleTable {
                 id,
                 generation,
                 ino: ino.0,
+                lock: Arc::default(),
                 _memory: memory,
             },
         );
@@ -120,6 +122,14 @@ impl HandleTable {
             .get(&fh.0)
             .map(|h| (h.id, h.session.clone()))
             .ok_or(Error::Missing)
+    }
+
+    pub fn lock_handle(
+        &self,
+        fh: FileHandle,
+    ) -> Result<([u8; 16], Session, super::flock::HandleLock), Error> {
+        let handle = self.handles.get(&fh.0).ok_or(Error::Missing)?;
+        Ok((handle.id, handle.session.clone(), handle.lock.clone()))
     }
 
     pub fn cache_handle(&self, fh: FileHandle) -> Result<(Session, u64), Error> {

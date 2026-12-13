@@ -30,12 +30,9 @@ pub(super) struct Args {
     /// Collect committed retirements while mounts and writers remain online.
     #[arg(long, conflicts_with = "offline")]
     online: bool,
-    /// Keep retired roots/data for at least this many seconds (online mode).
-    #[arg(long, default_value_t = 86400, requires = "online")]
-    retention_seconds: u64,
-    /// Bound the inventory; fail before deletion if exceeded.
-    #[arg(long, default_value_t = 100_000, value_parser = clap::value_parser!(u64).range(1..))]
-    max_objects: u64,
+    /// Bound the offline inventory. Online collection uses the encrypted volume policy.
+    #[arg(long, conflicts_with = "online", value_parser = clap::value_parser!(u64).range(1..))]
+    max_objects: Option<u64>,
 }
 
 pub(super) fn run(args: Args) -> Result<(), ConnectionError> {
@@ -47,16 +44,14 @@ pub(super) fn run(args: Args) -> Result<(), ConnectionError> {
         delete,
         offline,
         online,
-        retention_seconds,
         max_objects,
     } = args;
     if delete && !offline && !online {
         return Err("--delete requires --online or --offline".into());
     }
     let password = password_input::read(password_file.as_deref(), "Volume password: ", false)?;
-    let max_objects = usize::try_from(max_objects)?;
     if online {
-        let report = tokio::runtime::Runtime::new()?.block_on(async {
+        let (report, retention_seconds) = tokio::runtime::Runtime::new()?.block_on(async {
             let volume = simultafs::volume::Volume::open(
                 connection(s3)?,
                 prefix,
@@ -65,14 +60,8 @@ pub(super) fn run(args: Args) -> Result<(), ConnectionError> {
                 WriterPolicy::default(),
             )
             .await?;
-            volume
-                .collect_garbage_online(simultafs::volume::OnlineGcOptions {
-                    delete,
-                    retention: std::time::Duration::from_secs(retention_seconds),
-                    max_objects,
-                })
-                .await
-                .map_err(ConnectionError::from)
+            let report = volume.collect_garbage_online(delete).await?;
+            Ok::<_, ConnectionError>((report, volume.gc_policy().retention_seconds))
         })?;
         println!(
             "Mode: online {} (retention {} seconds)",
@@ -94,6 +83,7 @@ pub(super) fn run(args: Args) -> Result<(), ConnectionError> {
         );
         return Ok(());
     }
+    let max_objects = usize::try_from(max_objects.unwrap_or(100_000))?;
     let report = tokio::runtime::Runtime::new()?.block_on(async {
         let volume = simultafs::volume::Volume::open(
             connection(s3)?,

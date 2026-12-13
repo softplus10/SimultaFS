@@ -16,6 +16,7 @@ fn body() -> InodeBody {
         nlink: 1,
 
         mutations: vec![],
+        writeback_receipt: None,
         content: InodeContent::Inline(b"hello".to_vec()),
         extensions: vec![],
     }
@@ -154,6 +155,24 @@ fn slice_bounds_and_reference_limits_are_checked_on_decode_too() {
 }
 
 #[test]
+fn writeback_receipt_roundtrips_in_the_file_inode_body() {
+    let mut value = body();
+    value.writeback_receipt = Some([0x42; 16]);
+    assert_eq!(InodeBody::decode(&value.encode().unwrap()).unwrap(), value);
+    value.kind = simultafs::format::inode::DIRECTORY;
+    assert!(value.encode().is_err());
+    assert_eq!(
+        InodeBody::decode(
+            &include_str!("fixtures/inode-inline-v14.hex")
+                .split_whitespace()
+                .map(|byte| u8::from_str_radix(byte, 16).unwrap())
+                .collect::<Vec<_>>()
+        ),
+        Err(FormatError::UnsupportedVersion(14))
+    );
+}
+
+#[test]
 fn inline_limit_kind_extensions_and_debug_redaction() {
     let mut b = body();
     b.kind = 0;
@@ -202,7 +221,7 @@ fn inode_aad_binds_filesystem_location_and_wrapped_key() {
 }
 
 #[test]
-fn v14_matches_independently_encoded_fixtures_and_rejects_old_versions() {
+fn v15_matches_independently_encoded_fixtures_and_rejects_old_versions() {
     fn hex(s: &str) -> Vec<u8> {
         s.split_whitespace()
             .map(|v| u8::from_str_radix(v, 16).unwrap())
@@ -214,11 +233,11 @@ fn v14_matches_independently_encoded_fixtures_and_rejects_old_versions() {
     );
     assert_eq!(
         body().encode().unwrap(),
-        hex(include_str!("fixtures/inode-inline-v14.hex"))
+        hex(include_str!("fixtures/inode-inline-v15.hex"))
     );
     assert_eq!(
         object().encode().unwrap(),
-        hex(include_str!("fixtures/inode-object-v14.hex"))
+        hex(include_str!("fixtures/inode-object-v15.hex"))
     );
     let b = InodeBody {
         content: InodeContent::Chunks(chunks()),
@@ -226,7 +245,7 @@ fn v14_matches_independently_encoded_fixtures_and_rejects_old_versions() {
     };
     assert_eq!(
         b.encode().unwrap(),
-        hex(include_str!("fixtures/inode-chunks-v14.hex"))
+        hex(include_str!("fixtures/inode-chunks-v15.hex"))
     );
     assert_eq!(
         InodeBody::decode(&hex(include_str!("fixtures/inode-chunks-v7.hex"))),

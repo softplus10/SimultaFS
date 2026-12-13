@@ -83,10 +83,10 @@ pub(super) struct Server {
     worker: Option<thread::JoinHandle<()>>,
     pub(super) cache: PathBuf,
 }
-pub(super) fn without_root_register(
+pub(super) fn without_reader_registration(
     mut objects: HashMap<String, (Vec<u8>, String)>,
 ) -> HashMap<String, (Vec<u8>, String)> {
-    objects.retain(|key, _| !key.ends_with("/namespace/root"));
+    objects.retain(|key, _| !key.ends_with("/namespace/root") && !key.contains("/namespace/pins/"));
     objects
 }
 impl Server {
@@ -233,6 +233,7 @@ impl Server {
             },
             suite: encryption::algorithm(1).unwrap(),
             writer,
+            gc_policy: Default::default(),
             resources: Arc::new(Resources::default()),
             packs: PackWriter::default().into(),
             commits: Arc::default(),
@@ -249,6 +250,7 @@ impl Server {
                 nlink: 1,
 
                 mutations: vec![],
+                writeback_receipt: None,
                 content: InodeContent::Inline(vec![]),
                 extensions: vec![],
             },
@@ -262,7 +264,6 @@ impl Server {
             etag: String::new(),
             index: None,
             _memory: Arc::new(volume.resources.memory(4096).unwrap()),
-            _pin: None,
             _reader: None,
         };
         *self.state.inode.lock().unwrap() = volume.inode_name(&loaded.body.id).unwrap();
@@ -449,7 +450,9 @@ fn serve(mut stream: TcpStream, s: &State) -> std::io::Result<()> {
                 }
             };
             if forced
-                || (!is_inode && s.deny_chunks.load(Ordering::SeqCst))
+                || (!is_inode
+                    && !key.contains("/namespace/pins/")
+                    && s.deny_chunks.load(Ordering::SeqCst))
                 || (is_inode && s.deny_inode.load(Ordering::SeqCst))
             {
                 (

@@ -243,7 +243,7 @@ async fn polling_advances_latest_cache_without_changing_open_snapshot() {
 }
 
 #[tokio::test]
-async fn changed_open_and_clean_session_validation_each_use_one_fresh_root() {
+async fn changed_open_and_clean_validation_each_read_the_root_once() {
     use crate::volume::inode_cache::InodeCache;
     let server = Server::new();
     let (volume, mut writer) = server.file_with_single_record_packs(128 * 1024).await;
@@ -266,7 +266,7 @@ async fn changed_open_and_clean_session_validation_each_use_one_fresh_root() {
 }
 
 #[tokio::test]
-async fn polling_many_open_inodes_pins_one_root_and_keeps_old_readers() {
+async fn polling_many_open_inodes_reads_one_root_and_keeps_cached_versions() {
     use crate::volume::inode_cache::InodeCache;
     let server = Server::new();
     let (volume, mut writer) = server.file_with_single_record_packs(128 * 1024).await;

@@ -13,7 +13,7 @@ use codec::{bounded_bytes, serialize_bytes};
 use std::fmt;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
-pub const VERSION: u16 = 14;
+pub const VERSION: u16 = 15;
 pub const FILE: u8 = 1;
 pub const DIRECTORY: u8 = 2;
 pub const SYMLINK: u8 = 3;
@@ -49,6 +49,7 @@ pub struct InodeBody {
 
     #[serde(deserialize_with = "bounded::<_, _, MAX_MUTATIONS>")]
     pub mutations: Vec<Mutation>,
+    pub writeback_receipt: Option<[u8; 16]>,
     #[serde(deserialize_with = "bounded::<_, _, MAX_EXTENSIONS>")]
     pub extensions: Vec<Extension>,
 }
@@ -310,6 +311,9 @@ impl InodeBody {
             && !matches!(&self.content, InodeContent::Inline(b) if !b.is_empty() && !b.contains(&0) && b.len() <= 4096)
         {
             return Err(FormatError::Invalid("symlink target"));
+        }
+        if self.writeback_receipt.is_some() && self.kind != FILE {
+            return Err(FormatError::Invalid("file writeback receipt"));
         }
         if self.mutations.len() > MAX_MUTATIONS {
             return Err(FormatError::TooLarge);

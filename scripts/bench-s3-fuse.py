@@ -88,6 +88,7 @@ def record(name,result):
 try:
     mounts=[start(i) for i in range(3)]
     subprocess.run([sys.executable,str(pathlib.Path(__file__).with_name('check-mmap.py')),*map(str,mounts)],check=True)
+    subprocess.run([sys.executable,str(pathlib.Path(__file__).with_name('check-flock.py')),*map(str,mounts[:2])],check=True)
     expected_shutdown_errors.add(0)  # intentionally rejected stale mapped pages
     # Cross-client visibility, nested directories, overwrite, truncate and sparse gaps.
     (mounts[0]/'nested').mkdir()
