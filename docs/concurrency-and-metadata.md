@@ -166,6 +166,12 @@ history record. The last release removes the lease, and a later acquisition
 starts a fresh one. Lease updates and registrations prune expired entries.
 Leases last 180 seconds and use the same 30-second clock margin as online GC.
 
+If the mount loses its lease, new flock requests can fail with `ESTALE` while
+it still tracks grants from that lease. Close every open file description
+that held one of those grants, including any duplicated descriptors. Once
+FUSE processes the final releases, another flock request on the same mount
+can acquire a fresh lease, subject to the usual lock contention.
+
 Regular FUSE writes accepted under a lock carry its inode epoch and grant
 identity into writeback and the encrypted WAL. Namespace publication validates
 the original grant on retries and after WAL replay. A revoked grant causes
