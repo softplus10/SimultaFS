@@ -393,39 +393,35 @@ impl NamespaceStore {
     }
     pub(crate) async fn release_idle_reader_fence(&self) -> Result<bool> {
         let _refresh = self.inner.lease_refresh.lock().await;
-        let id = {
+        let (id, etag) = {
             let mut state = self.inner.lease.lock().unwrap();
             if !state.active.is_empty() {
                 return Ok(false);
             }
-            let Some(id) = state.id else { return Ok(false) };
+            let (Some(id), Some(etag)) = (state.id, state.etag.clone()) else {
+                return Ok(false);
+            };
             state.updating = true;
-            id
+            (id, etag)
         };
         let _release = Renewal(self.inner.lease.clone());
-        for _ in 0..ATTEMPTS {
-            let snapshot = self.snapshot("reader_release").await?;
-            let mut root = snapshot.root.clone();
-            root.gc.clients.retain(|c| c.id != id);
-            if root.gc.worker.as_ref().is_some_and(|w| w.id == id) {
-                root.gc.worker = None;
-            }
-            if snapshot.root.gc.clients.len() == root.gc.clients.len()
-                || self.replace_register(&snapshot, &root).await?
-            {
-                {
-                    let mut state = self.inner.lease.lock().unwrap();
-                    state.id = None;
-                    state.etag = None;
-                    state.deadline = None;
-                    state.wall_deadline = None;
-                    state.published.clear();
-                }
-                self.inner.base.delete(&self.pin_key(id)).await?;
-                return Ok(true);
-            }
-        }
-        Err("reader release CAS budget exhausted".into())
+        let pin = gc::Pin {
+            expires: 0,
+            worker_expires: 0,
+            roots: Vec::new(),
+        };
+        let key = self.pin_key(id);
+        let bytes = self.seal_gc(&key, &pin.encode()?)?;
+        // Leave the expired identity in the root for the next collector. A
+        // read-only administrative command can release its pin without DELETE.
+        self.inner.base.put(&key, bytes, Some(&etag)).await?;
+        let mut state = self.inner.lease.lock().unwrap();
+        state.id = None;
+        state.etag = None;
+        state.deadline = None;
+        state.wall_deadline = None;
+        state.published.clear();
+        Ok(true)
     }
     pub(crate) fn generation_lower_bound(&self) -> u64 {
         self.inner

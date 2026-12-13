@@ -37,7 +37,7 @@ async fn remote_changes_are_bounded_and_cache_hits_do_not_renew_validation_age()
     assert!(a.lookup(a.root, "remote").await.unwrap().is_none()); // a hit, not revalidation
     a.set_metadata_cache_ttl(Duration::from_millis(50)).unwrap();
     assert!(a.lookup(a.root, "remote").await.unwrap().is_some());
-    assert_eq!(server.state.root_gets.load(Ordering::SeqCst) - before, 1);
+    assert_eq!(server.state.root_gets.load(Ordering::SeqCst) - before, 2);
     a.set_metadata_cache_ttl(Duration::ZERO).unwrap();
     b.unlink(b.root, "remote").await.unwrap();
     assert!(a.lookup(a.root, "remote").await.unwrap().is_none());
@@ -72,7 +72,8 @@ async fn local_commits_are_visible_immediately_and_stale_reads_do_not_weaken_wri
     a.rmdir(a.root, "local").await.unwrap();
     assert!(a.lookup(a.root, "moved").await.unwrap().is_none());
     assert!(a.lookup(a.root, "local").await.unwrap().is_none());
-    assert_eq!(server.state.root_gets.load(Ordering::SeqCst), before);
+    // Each new generation needs one pin admission check; cached reads share it.
+    assert_eq!(server.state.root_gets.load(Ordering::SeqCst) - before, 5);
     qa.shutdown().await;
     qb.shutdown().await;
     wa.await.unwrap();

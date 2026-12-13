@@ -378,7 +378,14 @@ async fn failed_root_publish_leaves_no_partial_metadata_and_offline_sweep_reclai
     assert!(bytes(&n, "unit/parent").await.is_none());
     assert!(bytes(&n, "unit/child").await.is_none());
     assert_eq!(n.sweep_versions(&[], None, 100_000).await.unwrap(), 2);
-    assert_eq!(m.objects.lock().unwrap().len(), 1);
+    let objects = m.objects.lock().unwrap();
+    assert_eq!(objects.len(), 2);
+    assert!(objects.contains_key("unit/namespace/root"));
+    assert!(
+        objects
+            .keys()
+            .any(|key| key.starts_with("unit/namespace/pins/"))
+    );
 }
 #[tokio::test]
 async fn lost_root_response_resolves_via_authenticated_commit_receipt() {
@@ -1358,7 +1365,7 @@ async fn embedded_values_survive_value_cache_eviction_without_any_external_objec
     m.put(&duplicate, vec![0; 128], None).await.unwrap();
     assert_eq!(
         n.sweep_versions(&[old_tree], None, 100000).await.unwrap(),
-        1 + n.metrics().commits as usize
+        2 + n.metrics().commits as usize
     );
     assert!(!m.objects.lock().unwrap().contains_key(&duplicate));
     n.evict_value_cache();
@@ -1399,8 +1406,8 @@ async fn prepared_embedded_replacements_publish_only_the_final_value() {
     assert!(n.commit(&tx).await.unwrap());
     assert_eq!(
         m.objects.lock().unwrap().len(),
-        3,
-        "only the leaf, root register and retirement history persist"
+        4,
+        "only the leaf, root register, retirement history and reader pin persist"
     );
     assert_eq!(
         bytes(&n.with_empty_caches(), "unit/key").await,
@@ -1622,9 +1629,10 @@ async fn online_gc_released_idle_readers_are_not_reregistered_by_heartbeat() {
     let (_, ns) = setup().await;
     let tx = ns.begin().await.unwrap();
     drop(tx);
+    let (root, etag) = ns.gc_root().await.unwrap();
     assert!(ns.release_idle_reader_fence().await.unwrap());
-    let (before, etag) = ns.gc_root().await.unwrap();
-    assert!(before.gc.clients.is_empty());
+    let pins = ns.gc_pins(&root, 100).await.unwrap();
+    assert!(pins.expired.contains(&root.gc.clients[0].id));
     assert!(!ns.renew_existing_reader().await.unwrap());
     assert_eq!(ns.gc_root().await.unwrap().1, etag);
 }

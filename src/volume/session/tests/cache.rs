@@ -243,7 +243,7 @@ async fn polling_advances_latest_cache_without_changing_open_snapshot() {
 }
 
 #[tokio::test]
-async fn changed_open_and_clean_session_validation_each_use_one_fresh_root() {
+async fn changed_open_admits_one_pin_and_clean_validation_reuses_it() {
     use crate::volume::inode_cache::InodeCache;
     let server = Server::new();
     let (volume, mut writer) = server.file_with_single_record_packs(128 * 1024).await;
@@ -257,7 +257,7 @@ async fn changed_open_and_clean_session_validation_each_use_one_fresh_root() {
     writer.commit().await.unwrap();
     let before = server.state.root_gets.load(Ordering::SeqCst);
     let fresh = registry.open(writer.base.body.id).await.unwrap();
-    assert_eq!(server.state.root_gets.load(Ordering::SeqCst) - before, 1);
+    assert_eq!(server.state.root_gets.load(Ordering::SeqCst) - before, 2);
     assert_eq!(fresh.etag, writer.base.etag);
     let before = server.state.root_gets.load(Ordering::SeqCst);
     reader.validate_open().await.unwrap();
@@ -284,7 +284,7 @@ async fn polling_many_open_inodes_pins_one_root_and_keeps_old_readers() {
     writer.commit().await.unwrap();
     let before = server.state.root_gets.load(Ordering::SeqCst);
     registry.poll_once().await;
-    assert_eq!(server.state.root_gets.load(Ordering::SeqCst) - before, 1);
+    assert_eq!(server.state.root_gets.load(Ordering::SeqCst) - before, 2);
     assert_eq!(
         registry.latest(writer.base.body.id).unwrap().etag,
         writer.base.etag

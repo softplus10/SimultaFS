@@ -111,14 +111,17 @@ a late revival either wins that CAS or fails before publishing its inode.
 The encrypted root registers client identities. Each client publishes an
 encrypted `namespace/pins/<uuid>` object containing the exact committed roots
 it holds and a lease expiry. A heartbeat uses a conditional PUT on that object
-every 30 seconds. Root registration and release use CAS. Transactions, loaded
+every 30 seconds. Initial registration uses a root CAS. An idle release
+expires the pin object for collection. Transactions, loaded
 inode baselines, frozen views and durable local namespace workspaces hold pins.
 File sessions keep their opening pin across refreshes, including for open
 unlinked files and mappings.
 
 The collector raises the root's pin admission floor to the captured generation
 in the same CAS that seals the scan inputs. Clients publish a new pin before
-checking that floor. A pin admitted before the scan is visible in its captured
+checking that floor. The first use of a new generation needs a pin PUT and a
+root read. Further readers of the admitted generation reuse that registration.
+A pin admitted before the scan is visible in its captured
 registry. Clients that lose the race retry using a current root. New pins
 admitted while the scan runs select the captured tree or a later commit.
 

@@ -122,8 +122,8 @@ async fn offline_gc_marks_indexed_pages_hardlinks_sparse_files_and_preserves_for
     let report = v.collect_garbage(GcOptions::default()).await.unwrap();
     assert_eq!(server.state.delete_started.load(Ordering::SeqCst), deletes);
     assert!(
-        fixture::without_root_register(server.state.objects.lock().unwrap().clone())
-            == fixture::without_root_register(before),
+        fixture::without_reader_registration(server.state.objects.lock().unwrap().clone())
+            == fixture::without_reader_registration(before),
         "GC reporting must leave every content object unchanged"
     );
     assert_eq!(report.live_inodes, 4);

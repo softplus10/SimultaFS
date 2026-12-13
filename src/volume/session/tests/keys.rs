@@ -199,13 +199,12 @@ async fn multiple_keyslots_select_change_remove_and_preserve_existing_data() {
     header.verify(None, b"new").unwrap();
     assert!(header.remove_key(None, b"new", second).await.is_err());
     {
-        let after = server.state.objects.lock().unwrap();
-        assert_eq!(before.len(), after.len());
-        for (name, value) in &before {
-            if name != "keys/header" && name != "keys/namespace/root" {
-                assert_eq!(after.get(name), Some(value));
-            }
-        }
+        let mut after =
+            fixture::without_reader_registration(server.state.objects.lock().unwrap().clone());
+        let mut before = fixture::without_reader_registration(before);
+        before.remove("keys/header");
+        after.remove("keys/header");
+        assert_eq!(before, after);
     }
     let content_after = v
         .store

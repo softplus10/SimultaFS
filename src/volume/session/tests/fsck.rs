@@ -89,8 +89,8 @@ async fn interrupted_rmdir_blocks_gc_until_fsck_repair_removes_deleted_dir_entry
     assert_eq!(check.nlink_mismatches, 1); // root nlink was 3, expected 2 after removing doomed
     assert_eq!(check.repaired_directories, 0);
     assert!(
-        fixture::without_root_register(server.state.objects.lock().unwrap().clone())
-            == fixture::without_root_register(before),
+        fixture::without_reader_registration(server.state.objects.lock().unwrap().clone())
+            == fixture::without_reader_registration(before),
         "read-only fsck must leave every content object unchanged"
     );
 
@@ -399,8 +399,8 @@ async fn kind_mismatches_preserve_files_and_subtrees_through_gc() {
         let check = v.fsck(FsckOptions::default()).await.unwrap();
         assert_eq!(check.kind_mismatch_entries, 1);
         assert!(
-            fixture::without_root_register(server.state.objects.lock().unwrap().clone())
-                == fixture::without_root_register(before),
+            fixture::without_reader_registration(server.state.objects.lock().unwrap().clone())
+                == fixture::without_reader_registration(before),
             "read-only fsck must leave every content object unchanged"
         );
         let report = v
