@@ -20,6 +20,10 @@ use std::{
     },
 };
 
+fn stale_view() -> std::io::Error {
+    std::io::Error::from_raw_os_error(libc::ESTALE)
+}
+
 const ATTEMPTS: usize = 64;
 const MAX_READS: usize = 4096;
 const MAX_WRITES: usize = 1024;
@@ -62,7 +66,6 @@ type Prepared = crate::btree::Prepared<tree::Metadata>;
 mod online_gc;
 #[path = "metadata_tree.rs"]
 mod tree;
-pub use online_gc::ReaderPin;
 type Changes = BTreeMap<String, Option<Entry>>;
 type PageUploads = tokio::task::JoinSet<Result<()>>;
 /// Identifies a failed immutable revision before any root publication. Batched
@@ -109,8 +112,6 @@ struct Inner {
     known_root: Mutex<Option<(Snapshot, std::time::Instant)>>,
     read_cache_ms: AtomicU64,
     read_refresh: tokio::sync::Mutex<()>,
-    lease: Arc<Mutex<online_gc::LeaseState>>,
-    lease_refresh: tokio::sync::Mutex<()>,
     gc_run: Arc<tokio::sync::Mutex<()>>,
 }
 #[derive(Clone)]
@@ -121,7 +122,6 @@ pub struct NamespaceStore {
 struct Snapshot {
     root: Root,
     etag: String,
-    pin: Option<Arc<ReaderPin>>,
 }
 #[derive(Clone)]
 struct Value {
@@ -162,6 +162,9 @@ pub struct Transaction {
     workspace: bool,
 }
 impl Transaction {
+    pub(crate) fn is_workspace(&self) -> bool {
+        self.workspace
+    }
     pub(crate) fn generation(&self) -> u64 {
         self.snapshot.root.generation
     }
@@ -224,8 +227,6 @@ impl NamespaceStore {
                 known_root: Mutex::default(),
                 read_cache_ms: AtomicU64::new(0),
                 read_refresh: tokio::sync::Mutex::default(),
-                lease: Arc::default(),
-                lease_refresh: tokio::sync::Mutex::default(),
                 gc_run: Arc::new(tokio::sync::Mutex::default()),
             }),
         }
@@ -278,13 +279,6 @@ impl NamespaceStore {
         }
     }
     pub fn frozen(&self, tree: Reference) -> Arc<dyn ObjectStore> {
-        self.frozen_with_pin(tree, None)
-    }
-    pub(crate) fn frozen_with_pin(
-        &self,
-        tree: Reference,
-        pin: Option<Arc<ReaderPin>>,
-    ) -> Arc<dyn ObjectStore> {
         Arc::new(Frozen {
             owner: self.clone(),
             snapshot: Snapshot {
@@ -295,7 +289,6 @@ impl NamespaceStore {
                     gc: Default::default(),
                 },
                 etag: String::new(),
-                pin,
             },
         })
     }
@@ -373,17 +366,16 @@ impl NamespaceStore {
         let snapshot = Snapshot {
             root: Root::decode(&plain)?,
             etag: object.etag,
-            pin: None,
         };
         self.remember_root(snapshot.clone(), checked_at);
         Ok(snapshot)
     }
-    /// The tree published by the latest root; readers pin it with `frozen`.
+    /// The tree published by the latest root.
     pub async fn committed_tree(&self) -> Result<Option<Reference>> {
         Ok(self.snapshot("maintenance").await?.root.tree)
     }
     pub async fn begin(&self) -> Result<Arc<Transaction>> {
-        let snapshot = self.protect(self.snapshot("begin").await?).await?;
+        let snapshot = self.snapshot("begin").await?;
         Ok(Arc::new(Transaction {
             owner: self.clone(),
             snapshot,
@@ -393,10 +385,6 @@ impl NamespaceStore {
         }))
     }
     fn remember_root(&self, snapshot: Snapshot, checked_at: std::time::Instant) {
-        let snapshot = Snapshot {
-            pin: None,
-            ..snapshot
-        };
         let mut known = self.inner.known_root.lock().unwrap();
         if known.as_ref().is_none_or(|(old, at)| {
             (old.root.generation, old.root.gc.control)
@@ -437,18 +425,18 @@ impl NamespaceStore {
     }
     async fn read_snapshot(&self, site: &'static str) -> Result<Snapshot> {
         if let Some(snapshot) = self.cached_read_root() {
-            return self.protect(snapshot).await;
+            return Ok(snapshot);
         }
         if self.inner.read_cache_ms.load(Ordering::Relaxed) == 0 {
-            return self.protect(self.snapshot(site).await?).await;
+            return self.snapshot(site).await;
         }
         // Gather concurrent expiry readers behind one refresh, without blocking
         // fresh write validation or returning an expired cache on refresh errors.
         let _refresh = self.inner.read_refresh.lock().await;
         if let Some(snapshot) = self.cached_read_root() {
-            return self.protect(snapshot).await;
+            return Ok(snapshot);
         }
-        self.protect(self.snapshot(site).await?).await
+        self.snapshot(site).await
     }
     pub(crate) async fn metadata_read_view(&self) -> Result<Arc<dyn ObjectStore>> {
         Ok(Arc::new(Frozen {
@@ -463,7 +451,7 @@ impl NamespaceStore {
         match known {
             Some((snapshot, _)) => Ok(Arc::new(Transaction {
                 owner: self.clone(),
-                snapshot: self.protect(snapshot).await?,
+                snapshot,
                 id: crypto::random_uuid()?,
                 stage: Mutex::default(),
                 workspace: false,
@@ -475,7 +463,7 @@ impl NamespaceStore {
     pub(crate) async fn read_view(&self) -> Result<Arc<dyn ObjectStore>> {
         Ok(Arc::new(Frozen {
             owner: self.clone(),
-            snapshot: self.protect(self.snapshot("read_view").await?).await?,
+            snapshot: self.snapshot("read_view").await?,
         }))
     }
     fn cache_inline(&self, page: &Page) {
@@ -492,7 +480,6 @@ impl NamespaceStore {
         }
     }
     async fn page(&self, r: &Reference, path: &[u8]) -> Result<Arc<Page>> {
-        self.check_lease()?;
         let cache_key = (r.id, r.len, Vec::new());
         let cached = self.inner.pages.lock().unwrap().get(&cache_key);
         if let Some(page) = cached {
@@ -525,8 +512,8 @@ impl NamespaceStore {
             .base
             .get_immutable(&key, wire::MAX_PAGE + 256)
             .await?
-            .ok_or("namespace page missing")?;
-        self.check_lease()?;
+            .ok_or_else(stale_view)?;
+
         let bytes = wire::open(&self.inner.key, &self.inner.fs, &key, &object.bytes, false)?;
         if bytes.len() != r.len as usize {
             return Err("namespace page length mismatch".into());
@@ -544,11 +531,10 @@ impl NamespaceStore {
         r: &Reference,
         limit: usize,
     ) -> Result<Option<StoredObject>> {
-        self.check_lease()?;
         if r.len as usize > limit {
             return Err("S3 object exceeds read limit".into());
         }
-        // The pinned, authenticated root selects an immutable revision. Unlike
+        // The authenticated root selects an immutable revision. Unlike
         // namespace/root, this ciphertext needs no conditional GET on reuse.
         let name = self.value_key(key, r);
         if let Some(object) = self.inner.values.lock().unwrap().get(&name, limit) {
@@ -558,12 +544,9 @@ impl NamespaceStore {
             return Ok(Some((*object).clone()));
         }
         // Embedded ciphertext is authoritative even after both caches evict it.
-        // It has no external revision object. Resolve it from this exact pinned tree.
+        // It has no external revision object. Resolve it from this exact tree.
         if r.len > 0 && r.len as usize <= wire::MAX_INLINE {
-            let entry = self
-                .lookup_entry(root, key)
-                .await?
-                .ok_or("namespace entry missing")?;
+            let entry = self.lookup_entry(root, key).await?.ok_or_else(stale_view)?;
             if entry.value != *r {
                 return Err("namespace revision mismatch".into());
             }
@@ -580,11 +563,12 @@ impl NamespaceStore {
                 }));
             }
         }
-        let object = self.inner.base.get_immutable(&name, limit).await?;
-        self.check_lease()?;
-        let Some(object) = object else {
-            return Ok(None);
-        };
+        let object = self
+            .inner
+            .base
+            .get_immutable(&name, limit)
+            .await?
+            .ok_or_else(stale_view)?;
         if object.bytes.len() != r.len as usize {
             return Err("namespace object length mismatch".into());
         }
@@ -751,6 +735,9 @@ impl NamespaceStore {
         reads: &BTreeMap<String, Option<Reference>>,
         full_scan: bool,
     ) -> Result<bool> {
+        if transaction.snapshot.root.generation < snapshot.root.gc.floor {
+            return Ok(false);
+        }
         let mut valid = !full_scan
             || (snapshot.root.generation == transaction.snapshot.root.generation
                 && snapshot.root.tree == transaction.snapshot.root.tree);
@@ -773,7 +760,6 @@ impl NamespaceStore {
     /// Publish staged metadata atomically. False means the read set changed and
     /// the complete high-level operation must rerun against a fresh snapshot.
     pub async fn commit(&self, transaction: &Transaction) -> Result<bool> {
-        self.check_lease()?;
         if transaction.workspace {
             return Err("local workspace must be published through its durable journal".into());
         }
@@ -828,7 +814,7 @@ impl NamespaceStore {
             }
             return Ok(true);
         }
-        // The first CAS validates the pinned root without a preparatory GET.
+        // The first CAS validates the transaction root without a preparatory GET.
         // Only a failed CAS needs a fresh root and read-set validation.
         let mut snapshot = transaction.snapshot.clone();
         let preparation_started = std::time::Instant::now();
@@ -917,7 +903,6 @@ impl NamespaceStore {
                     self.finish_deletes(&data_deletes).await?;
                     return Ok(true);
                 }
-                self.validate_client(&snapshot.root)?;
 
                 if !self.inner.base.root_cas_conflicts_are_definitive()
                     && snapshot
@@ -945,7 +930,6 @@ impl NamespaceStore {
                         self.finish_deletes(&data_deletes).await?;
                         return Ok(true);
                     }
-                    self.validate_client(&snapshot.root)?;
 
                     if !self.inner.base.root_cas_conflicts_are_definitive()
                         && snapshot
@@ -965,7 +949,7 @@ impl NamespaceStore {
                 }
                 self.inner.metrics.rebases.fetch_add(1, Ordering::Relaxed);
             }
-            let nodes = self
+            let nodes = match self
                 .apply(
                     snapshot.root.tree.clone(),
                     Vec::new(),
@@ -973,7 +957,19 @@ impl NamespaceStore {
                     &mut prepared,
                     &mut uploads,
                 )
-                .await?;
+                .await
+            {
+                Err(error)
+                    if error
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|e| e.raw_os_error() == Some(libc::ESTALE))
+                        && transaction.snapshot.root.generation
+                            < self.snapshot("maintenance").await?.root.gc.floor =>
+                {
+                    return Ok(false);
+                }
+                result => result?,
+            };
             let tree = self.finish_tree(nodes, &mut uploads).await?;
             while let Some(result) = uploads.join_next().await {
                 result??;
@@ -1012,7 +1008,7 @@ impl NamespaceStore {
             // An earlier attempt has now been ruled out by the retained receipt
             // check. Only this CAS can introduce a new ambiguous outcome.
             attempted_generation = snapshot.root.generation;
-            self.check_lease()?;
+
             let checked_at = std::time::Instant::now();
             match self
                 .inner
@@ -1021,14 +1017,7 @@ impl NamespaceStore {
                 .await
             {
                 Ok(PutResult::Applied(etag)) => {
-                    self.remember_root(
-                        Snapshot {
-                            root,
-                            etag,
-                            pin: None,
-                        },
-                        checked_at,
-                    );
+                    self.remember_root(Snapshot { root, etag }, checked_at);
                     self.inner.metrics.commits.fetch_add(1, Ordering::Relaxed);
                     self.finish_deletes(&data_deletes).await?;
                     return Ok(true);
@@ -1106,14 +1095,6 @@ impl NamespaceStore {
             snapshot = self.snapshot("maintenance").await?;
         }
         let mut marked = BTreeSet::from([self.root_key()]);
-        marked.extend(
-            snapshot
-                .root
-                .gc
-                .clients
-                .iter()
-                .map(|client| self.pin_key(client.id)),
-        );
         for (reference, _) in self.gc_history(&snapshot.root, usize::MAX).await? {
             marked.insert(self.gc_key("history", &reference));
         }
@@ -1536,12 +1517,7 @@ impl ObjectStore for NamespaceStore {
         key: &'a str,
         limit: usize,
     ) -> BoxFuture<'a, Result<Option<StoredObject>>> {
-        Box::pin(async move {
-            self.check_lease()?;
-            let result = self.inner.base.get_data(key, limit).await;
-            self.check_lease()?;
-            result
-        })
+        self.inner.base.get_data(key, limit)
     }
     fn get_data_range<'a>(
         &'a self,
@@ -1549,12 +1525,7 @@ impl ObjectStore for NamespaceStore {
         offset: u64,
         len: usize,
     ) -> BoxFuture<'a, Result<Option<StoredObject>>> {
-        Box::pin(async move {
-            self.check_lease()?;
-            let result = self.inner.base.get_data_range(key, offset, len).await;
-            self.check_lease()?;
-            result
-        })
+        self.inner.base.get_data_range(key, offset, len)
     }
     fn put<'a>(
         &'a self,
@@ -1673,9 +1644,6 @@ impl ObjectStore for Transaction {
         stage.retired_snapshots.push(tree);
         Ok(())
     }
-    fn reader_pin(&self) -> Option<Arc<ReaderPin>> {
-        self.snapshot.pin.clone()
-    }
     fn capture_generation(&self) -> Option<u64> {
         Some(self.snapshot.root.generation)
     }
@@ -1753,12 +1721,7 @@ impl ObjectStore for Transaction {
         key: &'a str,
         limit: usize,
     ) -> BoxFuture<'a, Result<Option<StoredObject>>> {
-        Box::pin(async move {
-            self.owner.check_lease()?;
-            let result = self.owner.inner.base.get_data(key, limit).await;
-            self.owner.check_lease()?;
-            result
-        })
+        self.owner.inner.base.get_data(key, limit)
     }
     fn get_data_range<'a>(
         &'a self,
@@ -1766,12 +1729,7 @@ impl ObjectStore for Transaction {
         offset: u64,
         len: usize,
     ) -> BoxFuture<'a, Result<Option<StoredObject>>> {
-        Box::pin(async move {
-            self.owner.check_lease()?;
-            let result = self.owner.inner.base.get_data_range(key, offset, len).await;
-            self.owner.check_lease()?;
-            result
-        })
+        self.owner.inner.base.get_data_range(key, offset, len)
     }
     fn put<'a>(
         &'a self,
@@ -1976,9 +1934,6 @@ impl Transaction {
     }
 }
 impl ObjectStore for Preupload {
-    fn reader_pin(&self) -> Option<Arc<ReaderPin>> {
-        self.reader.reader_pin()
-    }
     fn namespace_store(&self) -> Option<NamespaceStore> {
         Some(self.owner.clone())
     }
@@ -2009,12 +1964,7 @@ impl ObjectStore for Preupload {
         key: &'a str,
         limit: usize,
     ) -> BoxFuture<'a, Result<Option<StoredObject>>> {
-        Box::pin(async move {
-            self.owner.check_lease()?;
-            let result = self.owner.inner.base.get_data(key, limit).await;
-            self.owner.check_lease()?;
-            result
-        })
+        self.owner.inner.base.get_data(key, limit)
     }
     fn get_data_range<'a>(
         &'a self,
@@ -2022,12 +1972,7 @@ impl ObjectStore for Preupload {
         offset: u64,
         len: usize,
     ) -> BoxFuture<'a, Result<Option<StoredObject>>> {
-        Box::pin(async move {
-            self.owner.check_lease()?;
-            let result = self.owner.inner.base.get_data_range(key, offset, len).await;
-            self.owner.check_lease()?;
-            result
-        })
+        self.owner.inner.base.get_data_range(key, offset, len)
     }
     fn put<'a>(
         &'a self,
@@ -2174,9 +2119,6 @@ impl ObjectStore for Frozen {
     fn namespace_store(&self) -> Option<NamespaceStore> {
         Some(self.owner.clone())
     }
-    fn reader_pin(&self) -> Option<Arc<ReaderPin>> {
-        self.snapshot.pin.clone()
-    }
     fn capture_tree(&self) -> Option<Reference> {
         self.snapshot.root.tree.clone()
     }
@@ -2211,12 +2153,7 @@ impl ObjectStore for Frozen {
         key: &'a str,
         limit: usize,
     ) -> BoxFuture<'a, Result<Option<StoredObject>>> {
-        Box::pin(async move {
-            self.owner.check_lease()?;
-            let result = self.owner.inner.base.get_data(key, limit).await;
-            self.owner.check_lease()?;
-            result
-        })
+        self.owner.inner.base.get_data(key, limit)
     }
     fn get_data_range<'a>(
         &'a self,
@@ -2224,12 +2161,7 @@ impl ObjectStore for Frozen {
         offset: u64,
         len: usize,
     ) -> BoxFuture<'a, Result<Option<StoredObject>>> {
-        Box::pin(async move {
-            self.owner.check_lease()?;
-            let result = self.owner.inner.base.get_data_range(key, offset, len).await;
-            self.owner.check_lease()?;
-            result
-        })
+        self.owner.inner.base.get_data_range(key, offset, len)
     }
     fn head_etag<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<String>> {
         Box::pin(async move {

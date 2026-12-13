@@ -28,9 +28,6 @@ pub trait ObjectStore: Send + Sync {
     ) -> Result<(), ConnectionError> {
         Err("snapshot retirement outside a namespace transaction".into())
     }
-    fn reader_pin(&self) -> Option<Arc<namespace::ReaderPin>> {
-        None
-    }
     fn capture_generation(&self) -> Option<u64> {
         None
     }

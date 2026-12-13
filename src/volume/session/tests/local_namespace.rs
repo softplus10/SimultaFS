@@ -101,7 +101,6 @@ async fn local_namespace_ack_precedes_remote_cas_and_barrier_publishes_all_opera
             .unwrap()
             .is_none()
     );
-    // Opening the observer registers a reader fence, not a content commit.
     let puts = server.state.root_puts.load(Ordering::SeqCst);
     let worker = tokio::spawn(q.clone().run());
     q.barrier().await.unwrap();
@@ -386,4 +385,47 @@ async fn lost_local_ack_preserves_the_ledger_until_recovery_retires_the_pending_
     );
     finish(&q, worker).await;
     assert!(v.retire_writeback_ledger().await.unwrap());
+}
+
+#[tokio::test]
+async fn flock_namespace_wal_replay_rejects_the_recaptured_inode() {
+    use crate::volume::flock::{LockMode, LockSession};
+    let server = Server::new();
+    let local = configured(&server).await;
+    let remote = remote(&server).await;
+    let inode = remote.create(remote.root, "locked", FILE).await.unwrap();
+    let id = inode.body.id;
+    let owner = LockSession::new(local.clone()).unwrap();
+    let held = owner
+        .try_acquire(id, LockMode::Exclusive)
+        .await
+        .unwrap()
+        .unwrap();
+    local
+        .local_namespace()
+        .unwrap()
+        .refresh_if_needed(&local, true)
+        .await
+        .unwrap();
+    let q = local.enable_commit_queue().unwrap();
+    let loaded = local.load(id).await.unwrap();
+    let mut f = local.file(loaded, &server.cache).unwrap();
+    f.write_guarded(0, b"old deferred bytes", Some(held.fence))
+        .await
+        .unwrap();
+    f.commit().await.unwrap();
+    assert_eq!(remote.load(id).await.unwrap().body.size().unwrap(), 0);
+
+    owner.expire_for_test().await.unwrap();
+    let other = LockSession::new(remote.clone()).unwrap();
+    other
+        .try_acquire(id, LockMode::Exclusive)
+        .await
+        .unwrap()
+        .unwrap();
+    let worker = tokio::spawn(q.clone().run());
+    q.barrier().await.unwrap();
+    assert!(local.journal().unwrap().conflict(id).unwrap().is_some());
+    assert_eq!(remote.load(id).await.unwrap().body.size().unwrap(), 0);
+    finish(&q, worker).await;
 }

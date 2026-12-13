@@ -77,6 +77,7 @@ pub(super) struct Intent {
     pub append: bool,
     pub fields: u8,
     pub actor: Option<(u32, u32)>,
+    pub fence: Option<super::flock::WriteFence>,
 }
 impl Intent {
     pub fn validate(&self) -> Result<()> {
@@ -161,6 +162,17 @@ impl Cipher {
         let mut aad = self.aad.clone();
         aad.extend_from_slice(name.as_bytes());
         Ok(encryption::open(&region, &self.key, &aad)?)
+    }
+}
+// Both old record layouts end immediately before the optional write fence.
+fn decode_journal_payload<T: serde::de::DeserializeOwned>(kind: i64, plain: &[u8]) -> Result<T> {
+    match postcard::from_bytes(plain) {
+        Err(postcard::Error::DeserializeUnexpectedEnd) if matches!(kind, DATA | NAMESPACE) => {
+            let mut legacy = Zeroizing::new(plain.to_vec());
+            legacy.push(0);
+            postcard::from_bytes(&legacy).map_err(|e| Error::Other(e.into()))
+        }
+        result => result.map_err(|e| Error::Other(e.into())),
     }
 }
 pub struct Journal {
@@ -411,8 +423,7 @@ impl Journal {
                 .into_bytes();
             let bytes = read_private(&entry.path())?;
             let plain = journal.cipher.open(name, &bytes)?;
-            let intent: Intent =
-                postcard::from_bytes(&plain).map_err(|e| Error::Other(e.into()))?;
+            let intent: Intent = decode_journal_payload(DATA, &plain)?;
             intent.validate()?;
             if intent.intent != id {
                 return Err(Error::Invalid);
@@ -486,8 +497,7 @@ impl Journal {
                 let bytes: Vec<u8> = row.get(3)?;
                 let plain = j.open_record(kind, &key, &bytes)?;
                 if kind == DATA {
-                    let intent: Intent =
-                        postcard::from_bytes(&plain).map_err(|e| Error::Other(e.into()))?;
+                    let intent: Intent = decode_journal_payload(DATA, &plain)?;
                     intent.validate()?;
                     if id_string(intent.intent) != key {
                         return Err(Error::Invalid);
@@ -502,7 +512,7 @@ impl Journal {
                     }
                 } else if kind == NAMESPACE {
                     let record: super::local_namespace::Record =
-                        postcard::from_bytes(&plain).map_err(|e| Error::Other(e.into()))?;
+                        decode_journal_payload(NAMESPACE, &plain)?;
                     if format!("{:020}", record.sequence) != key || record.sequence == 0 {
                         return Err(Error::Invalid);
                     }
@@ -576,7 +586,7 @@ impl Journal {
         bytes: &[u8],
     ) -> Result<T> {
         let plain = self.open_record(kind, key, bytes)?;
-        postcard::from_bytes(&plain).map_err(|e| Error::Other(e.into()))
+        decode_journal_payload(kind, &plain)
     }
     pub(super) fn put_record<T: Serialize>(
         &self,
@@ -1102,7 +1112,10 @@ impl Volume {
             {
                 match result {
                     Ok(()) => recovered += 1,
-                    Err(Error::Conflict) => {
+                    Err(error)
+                        if matches!(error, Error::Conflict | Error::LockLost)
+                            || error.is_stale() =>
+                    {
                         journal
                             .blocking(move |j| {
                                 j.mark_conflicts(

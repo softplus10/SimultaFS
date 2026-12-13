@@ -1,6 +1,6 @@
 # Online sweep without client heartbeats
 
-This proposal extends the reader-pin collector to reclaim abandoned uploads online.
+This proposal extends the collector to reclaim abandoned uploads online.
 The root CAS orders publication against reclamation. Reader protection needs its
 own lifetime rule because a FUSE file handle or mapping can remain open without
 issuing requests.
@@ -17,7 +17,7 @@ generation. An object key identifies one immutable upload and is never reused.
    and mark inputs as part of the checkpoint. A publisher that won before this
    CAS is included in the captured tree. A request still carrying an older ETag
    can no longer publish, even if it was delayed after its last local check.
-2. Trace the captured tree, saved snapshots, retained roots and reader pins.
+2. Trace the captured tree, saved snapshots, retained roots and any durable snapshots.
    Trace each pack as a single object. Include the active GC checkpoint,
    manifests and their dependencies in the mark set.
 3. Inventory eligible immutable namespaces. Plan deletion only for unmarked
@@ -41,22 +41,10 @@ or loses ownership. A worker lease can limit duplicate LIST work.
 
 ## Protect open handles and snapshots
 
-Current per-client pin objects preserve pinned views through renewable leases,
-including unlinked open files and mappings. Upload generations fence publication. They do not protect a read
-already using an older root.
-
-To preserve indefinitely idle handles without periodic renewal, use durable
-root-CAS pins with explicit release. Pin admission must serialize with the sweep
-cutoff. A reader either registers before the capture or starts from a source
-that the active sweep protects. A pin remains in the mark inputs for the active
-sweep even if it is released during marking. Release the pin when the last
-dependent handle, mapping or snapshot view closes.
-
-A crashed client can leave a durable pin behind. Removing those pins
-automatically after a bounded interval requires a contract under which an
-otherwise idle handle may expire and report `ESTALE`. If idle handles must
-remain usable indefinitely, reclaim abandoned pins during exclusive
-maintenance. Choose the abandoned-pin policy before removing reader renewals.
+The current collector protects registered snapshots and retained roots.
+Open handles and detached views can become stale when a version is collected.
+A fully materialized mapping reads locally. Upload generations fence publication
+of old objects against a sweep and preserve these reader rules.
 
 ## Rollout and verification
 

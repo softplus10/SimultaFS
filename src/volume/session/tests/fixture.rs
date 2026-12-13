@@ -264,7 +264,6 @@ impl Server {
             etag: String::new(),
             index: None,
             _memory: Arc::new(volume.resources.memory(4096).unwrap()),
-            _pin: None,
             _reader: None,
         };
         *self.state.inode.lock().unwrap() = volume.inode_name(&loaded.body.id).unwrap();

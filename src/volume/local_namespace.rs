@@ -79,6 +79,7 @@ pub(crate) struct Record {
     writes: Vec<PreparedWrite>,
     pub owner: Option<Receipt>,
     objects: Vec<Id>,
+    fence: Option<super::flock::WriteFence>,
 }
 pub(super) struct Prepared {
     transaction: Arc<Transaction>,
@@ -352,6 +353,10 @@ impl LocalNamespace {
                 deleted: loaded.body.deleted,
             });
         }
+        let fence = match &operation {
+            Mutation::Publish(p) => p.fence,
+            _ => None,
+        };
         let point = transaction.savepoint();
         let reply = Box::pin(super::commit_queue::apply_local(
             &view,
@@ -430,6 +435,7 @@ impl LocalNamespace {
             writes,
             owner,
             objects,
+            fence,
         };
         Ok(Prepared {
             transaction,
@@ -580,6 +586,9 @@ impl LocalNamespace {
     ) -> Result<Reply> {
         if self.journal.namespace_failed(record.sequence)? {
             return Err(Error::Conflict);
+        }
+        if let Kind::Publish { id, .. } = &record.kind {
+            volume.check_write_fence(*id, record.fence).await?;
         }
         let reply = self.replay(volume, tx, record).await?;
         // Journal replay preserves revision IDs after semantic edits. Retire
@@ -767,17 +776,20 @@ impl LocalNamespace {
 }
 const MAX_LEDGER: usize = 4096;
 fn definitive(error: &Error) -> bool {
-    matches!(
-        error,
-        Error::Conflict
-            | Error::Exists
-            | Error::Missing
-            | Error::NotEmpty
-            | Error::NotDirectory
-            | Error::IsDirectory
-            | Error::Permission
-            | Error::Invalid
-    ) || matches!(error,Error::Other(e)if e.downcast_ref::<std::io::Error>().is_some_and(|e|e.raw_os_error()==Some(libc::EREMOTEIO)))
+    error.is_stale()
+        || matches!(
+            error,
+            Error::Conflict
+                | Error::LockLost
+                | Error::Exists
+                | Error::Missing
+                | Error::NotEmpty
+                | Error::NotDirectory
+                | Error::IsDirectory
+                | Error::Permission
+                | Error::Invalid
+        )
+        || matches!(error,Error::Other(e)if e.downcast_ref::<std::io::Error>().is_some_and(|e|e.raw_os_error()==Some(libc::EREMOTEIO)))
 }
 
 struct LocalStore {
@@ -799,9 +811,6 @@ impl LocalStore {
     }
 }
 impl ObjectStore for LocalStore {
-    fn reader_pin(&self) -> Option<Arc<crate::storage::namespace::ReaderPin>> {
-        self.local.state.lock().unwrap().view.reader_pin()
-    }
     fn is_local_store(&self) -> bool {
         true
     }

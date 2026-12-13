@@ -79,7 +79,7 @@ async fn a_pending_pack_keeps_one_birth_stamp_across_unrelated_commits() {
 }
 
 #[tokio::test]
-async fn online_gc_reclaims_retired_versions_but_keeps_open_baselines() {
+async fn online_gc_reclaims_unmaterialized_open_versions_and_reads_retry() {
     let server = Server::new();
     let v = volume(&server).await;
     let id = v.create(v.root, "file", FILE).await.unwrap().body.id;
@@ -88,41 +88,13 @@ async fn online_gc_reclaims_retired_versions_but_keeps_open_baselines() {
     let mut open = v.file(v.load(id).await.unwrap(), &server.cache).unwrap();
     write(&v, &server, id, 22).await;
     v.collect_garbage_online(true).await.unwrap();
-    assert!(exists(&server, &v, &old));
-    assert_eq!(open.read(0, 8192).await.unwrap(), vec![11; 8192]);
-    drop(open);
-    let report = v.collect_garbage_online(true).await.unwrap();
-    assert!(report.deleted_objects > 0);
     assert!(!exists(&server, &v, &old));
+    assert_eq!(open.read(0, 8192).await.unwrap(), vec![22; 8192]);
     assert_eq!(data(&v, &server, id).await, vec![22; 8192]);
 }
 
 #[tokio::test]
-async fn an_old_pin_keeps_its_packs_but_releases_newer_retired_packs() {
-    let server = Server::new();
-    let v = volume(&server).await;
-    let a = v.create(v.root, "a", FILE).await.unwrap().body.id;
-    write(&v, &server, a, 11).await;
-    let old_a = packs(&v, a).await;
-    let mut open = v.file(v.load(a).await.unwrap(), &server.cache).unwrap();
-
-    let b = v.create(v.root, "b", FILE).await.unwrap().body.id;
-    write(&v, &server, b, 21).await;
-    let old_b = packs(&v, b).await;
-    write(&v, &server, a, 12).await;
-    write(&v, &server, b, 22).await;
-    v.collect_garbage_online(true).await.unwrap();
-
-    assert!(!exists(&server, &v, &old_b));
-    assert!(exists(&server, &v, &old_a));
-    assert_eq!(open.read(0, 8192).await.unwrap(), vec![11; 8192]);
-    drop(open);
-    v.collect_garbage_online(true).await.unwrap();
-    assert!(!exists(&server, &v, &old_a));
-}
-
-#[tokio::test]
-async fn open_indexed_reader_resolves_private_pages_from_its_pinned_tree() {
+async fn indexed_open_reloads_after_its_old_pages_are_collected() {
     let server = Server::new();
     let v = volume(&server).await;
     let id = v.create(v.root, "indexed", FILE).await.unwrap().body.id;
@@ -140,10 +112,67 @@ async fn open_indexed_reader_resolves_private_pages_from_its_pinned_tree() {
     v.collect_garbage_online(true).await.unwrap();
     assert_eq!(
         old.read(0, 1024 * 1024).await.unwrap(),
-        vec![15; 1024 * 1024]
+        vec![16; 1024 * 1024]
     );
     drop(old);
     v.collect_garbage_online(true).await.unwrap();
+}
+
+#[tokio::test]
+async fn materialized_mapping_reads_after_online_gc_reclaims_its_packs() {
+    let server = Server::new();
+    let v = volume(&server).await;
+    let id = v.create(v.root, "mapped", FILE).await.unwrap().body.id;
+    let data_len = 1024 * 1024;
+    let file_size = 2 * data_len;
+    let mut writer = v.file(v.load(id).await.unwrap(), &server.cache).unwrap();
+    writer.write(0, &vec![15; data_len]).await.unwrap();
+    writer.resize(file_size as u64).unwrap();
+    writer.commit().await.unwrap();
+    drop(writer);
+    let old = packs(&v, id).await;
+    assert!(!old.is_empty());
+
+    let cache = crate::volume::inode_cache::InodeCache::new(v.clone());
+    let loaded = cache.open(id).await.unwrap();
+    assert!(matches!(loaded.body.content, InodeContent::Indexed(_)));
+    cache.pin(&loaded);
+    drop(loaded);
+    let mut mapped = v
+        .file(cache.open(id).await.unwrap(), &server.cache)
+        .unwrap();
+    assert_eq!(mapped.read_mapped(0, 1).await.unwrap(), [15]);
+    assert!(mapped.spool.is_materialized());
+    assert_eq!(mapped.spool.file_len(), file_size as u64);
+    assert!(mapped.base._reader.is_none());
+
+    let mut writer = v.file(v.load(id).await.unwrap(), &server.cache).unwrap();
+    writer.resize(0).unwrap();
+    writer.write(0, &[22; 8192]).await.unwrap();
+    writer.commit().await.unwrap();
+    drop(writer);
+    v.collect_garbage_online(true).await.unwrap();
+    for pack in old {
+        assert!(!exists(&server, &v, &BTreeSet::from([pack])));
+    }
+
+    let reads = server.state.chunk_gets.lock().unwrap().clone();
+    assert_eq!(
+        mapped
+            .read_mapped((data_len - 4096) as u64, 4096)
+            .await
+            .unwrap(),
+        vec![15; 4096]
+    );
+    assert_eq!(
+        mapped
+            .read_mapped((file_size - 4096) as u64, 4096)
+            .await
+            .unwrap(),
+        vec![0; 4096]
+    );
+    assert_eq!(*server.state.chunk_gets.lock().unwrap(), reads);
+    cache.unpin(id);
 }
 
 #[tokio::test]
@@ -184,17 +213,6 @@ async fn an_old_death_cannot_collect_a_revived_pack_retained_by_a_new_snapshot()
         .await
         .unwrap();
     write(&v, &server, id, 20).await; // first death
-    let namespace = v.store.namespace_store().unwrap();
-    let before_clients: BTreeSet<_> = namespace
-        .gc_root()
-        .await
-        .unwrap()
-        .0
-        .gc
-        .clients
-        .into_iter()
-        .map(|c| c.id)
-        .collect();
     let restored = v
         .restore_snapshot(
             first.id,
@@ -208,27 +226,7 @@ async fn an_old_death_cannot_collect_a_revived_pack_retained_by_a_new_snapshot()
         .await
         .unwrap();
     let directory = restored.body.id;
-    let reader = restored._reader.as_ref().and_then(|s| s.namespace_store());
     drop(restored);
-    if let Some(reader) = reader {
-        reader.release_idle_reader_fence().await.unwrap();
-    }
-    // Remove the temporary restore reader's protection before testing the
-    // later lifetime; otherwise its old catalog could mask this regression.
-    let mut restore_pin_expired = false;
-    for _ in 0..200 {
-        let (root, _) = namespace.gc_root().await.unwrap();
-        let pins = namespace.gc_pins(&root, 100).await.unwrap();
-        restore_pin_expired =
-            root.gc.clients.iter().all(|client| {
-                before_clients.contains(&client.id) || pins.expired.contains(&client.id)
-            });
-        if restore_pin_expired {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert!(restore_pin_expired);
     let revived = v.lookup(directory, "file").await.unwrap().unwrap().id;
     let second = v
         .create_snapshot("second", SnapshotOptions::default())
@@ -306,7 +304,7 @@ async fn shared_pack_lifetime_serializes_two_last_reference_releases() {
 }
 
 #[tokio::test]
-async fn snapshot_and_deleted_but_open_snapshot_keep_shared_data() {
+async fn registered_and_retained_snapshots_protect_packs_until_collection() {
     let server = Server::new();
     let v = volume(&server).await;
     let id = v.create(v.root, "file", FILE).await.unwrap().body.id;
@@ -320,19 +318,27 @@ async fn snapshot_and_deleted_but_open_snapshot_keep_shared_data() {
     v.collect_garbage_online(true).await.unwrap();
     assert!(exists(&server, &v, &old));
     let view = v.open_snapshot(info.id).await.unwrap();
+    let mut stale = view
+        .file(view.load(id).await.unwrap(), &server.cache)
+        .unwrap();
     v.delete_snapshot(info.id, SnapshotOptions::default())
         .await
         .unwrap();
-    v.collect_garbage_online(true).await.unwrap();
+    v.collect_garbage_online_with_options(OnlineGcOptions {
+        retention: Duration::from_secs(3600),
+        ..options()
+    })
+    .await
+    .unwrap();
     assert!(exists(&server, &v, &old));
-    let mut f = view
+    let mut retained = view
         .file(view.load(id).await.unwrap(), &server.cache)
         .unwrap();
-    assert_eq!(f.read(0, 8192).await.unwrap(), vec![41; 8192]);
-    drop(f);
-    drop(view);
+    assert_eq!(retained.read(0, 8192).await.unwrap(), vec![41; 8192]);
+
     v.collect_garbage_online(true).await.unwrap();
     assert!(!exists(&server, &v, &old));
+    assert!(stale.read(0, 8192).await.unwrap_err().is_stale());
 }
 
 #[tokio::test]
@@ -369,7 +375,7 @@ async fn deleting_a_snapshot_retires_its_exclusive_metadata_after_history_compac
 }
 
 #[tokio::test]
-async fn unlink_waits_for_open_file_then_retires_pack_in_same_prune_commit() {
+async fn unlink_can_retire_a_pack_while_a_remote_reader_is_open() {
     let server = Server::new();
     let v = volume(&server).await;
     let id = v.create(v.root, "file", FILE).await.unwrap().body.id;
@@ -378,10 +384,7 @@ async fn unlink_waits_for_open_file_then_retires_pack_in_same_prune_commit() {
     let mut f = v.file(v.load(id).await.unwrap(), &server.cache).unwrap();
     v.unlink(v.root, "file").await.unwrap();
     v.collect_garbage_online(true).await.unwrap();
-    assert_eq!(f.read(0, 8192).await.unwrap(), vec![51; 8192]);
-    drop(f);
-    v.collect_garbage_online(true).await.unwrap();
-    v.collect_garbage_online(true).await.unwrap();
+    assert!(f.read(0, 8192).await.unwrap_err().is_stale());
     assert!(matches!(v.load(id).await, Err(Error::Missing)));
     assert!(!exists(&server, &v, &old));
 }
@@ -534,13 +537,6 @@ async fn background_gc_collects_without_a_manual_command() {
     .await
     .unwrap();
     assert_eq!(reopened.gc_policy(), gc);
-    reopened
-        .store
-        .namespace_store()
-        .unwrap()
-        .release_idle_reader_fence()
-        .await
-        .unwrap();
     drop(reopened);
     let id = v.create(v.root, "file", FILE).await.unwrap().body.id;
     write(&v, &server, id, 84).await;
@@ -572,11 +568,11 @@ async fn only_one_client_owns_a_resumable_gc_scan() {
     .await
     .unwrap();
     let ns = v.store.namespace_store().unwrap();
-    let _pin = ns.begin().await.unwrap();
-    let captured = ns.gc_begin().await.unwrap();
+    let id = [1; 16];
+    ns.gc_claim(id).await.unwrap();
+    let captured = ns.gc_begin(id).await.unwrap();
     let second = other.store.namespace_store().unwrap();
-    let _other = second.begin().await.unwrap();
-    let e = second.gc_begin().await.unwrap_err();
+    let e = second.gc_claim([2; 16]).await.unwrap_err();
     assert_eq!(
         e.downcast_ref::<std::io::Error>().unwrap().kind(),
         std::io::ErrorKind::WouldBlock
@@ -731,7 +727,7 @@ async fn clock_skew_cannot_expire_a_later_lifetime_before_an_older_death() {
 }
 
 #[tokio::test]
-async fn completed_collector_releases_election_even_with_a_pinned_open_file() {
+async fn completed_collector_releases_election_with_an_open_file() {
     let server = Server::new();
     let v = volume(&server).await;
     let id = v.create(v.root, "open", FILE).await.unwrap().body.id;
@@ -741,8 +737,7 @@ async fn completed_collector_releases_election_even_with_a_pinned_open_file() {
     let ns = v.store.namespace_store().unwrap();
     let root = ns.gc_root().await.unwrap().0;
     assert!(root.gc.worker.is_none());
-    assert!(!root.gc.clients.is_empty());
     let other = ns.with_empty_caches();
-    let _pin = other.begin().await.unwrap();
-    other.gc_begin().await.unwrap();
+    other.gc_claim([1; 16]).await.unwrap();
+    other.gc_begin([1; 16]).await.unwrap();
 }

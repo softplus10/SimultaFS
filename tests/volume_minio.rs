@@ -1541,7 +1541,7 @@ async fn canonical_revisions_rebase_across_root_collapse_without_reupload_and_su
         n.sweep_versions(&[snapshot_tree], None, 10000)
             .await
             .unwrap(),
-        6 // one old metadata page, four history objects, and one discarded reader pin
+        5 // one old metadata page and four history objects
     );
     assert_eq!(
         frozen.get(&key, 8).await.unwrap().unwrap().bytes,
@@ -1662,9 +1662,6 @@ async fn online_gc_background_makes_progress_while_an_independent_writer_keeps_c
             .await
             .unwrap();
     }
-    // Release the fixture builder's old reader registration before measuring
-    // the independently opened writer and collector.
-    v.collect_garbage_online(false).await.unwrap();
     let writer = Volume::open(
         c.clone(),
         prefix.clone(),

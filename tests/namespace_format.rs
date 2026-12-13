@@ -159,14 +159,14 @@ fn bundled_leaves_validate_bytes_lengths_paths_and_versions() {
 }
 
 #[test]
-fn rejects_copy_based_namespace_versions_before_reading_canonical_values() {
+fn rejects_older_namespace_versions_before_reading_canonical_values() {
     let root = Root {
         generation: 0,
         tree: None,
         recent: vec![],
         gc: Default::default(),
     };
-    for version in [1u16, 2, 3, 4] {
+    for version in 1..simultafs::format::namespace::VERSION {
         let mut bytes = root.encode().unwrap();
         bytes[8..10].copy_from_slice(&version.to_le_bytes());
         assert!(
@@ -176,20 +176,18 @@ fn rejects_copy_based_namespace_versions_before_reading_canonical_values() {
 }
 
 #[test]
-fn reader_fences_reject_invalid_floors_and_duplicate_client_identities() {
-    use simultafs::format::gc::{Client, State};
-    let client = Client { id: [3; 16] };
+fn gc_control_rejects_invalid_floors_and_worker_identities() {
+    use simultafs::format::gc::{State, Worker};
     for gc in [
         State {
             floor: 2,
             ..Default::default()
         },
         State {
-            clients: vec![client.clone(), client],
-            ..Default::default()
-        },
-        State {
-            clients: vec![Client { id: [0; 16] }],
+            worker: Some(Worker {
+                id: [0; 16],
+                expires: 120,
+            }),
             ..Default::default()
         },
     ] {

@@ -59,6 +59,7 @@ pub(crate) enum Mutation {
 }
 #[derive(Clone)]
 pub(crate) struct PreparedPublish {
+    pub(super) fence: Option<super::flock::WriteFence>,
     pub(super) loaded: Loaded,
     pub(super) writes: Vec<crate::storage::namespace::PreparedWrite>,
     pub(super) before: std::collections::BTreeMap<[u8; 16], crate::format::gc::PackStamp>,
@@ -673,6 +674,10 @@ async fn apply(
         }
         // Revisions were uploaded outside the lane; stage their references only.
         Publish(prepared) => {
+            if !transaction.is_workspace() {
+                view.check_write_fence(prepared.loaded.body.id, prepared.fence)
+                    .await?;
+            }
             if !transaction.stage_prepared(&prepared.writes).await? {
                 return Err(Error::Conflict);
             }

@@ -123,6 +123,7 @@ impl FileSession {
             append: self.edits.append_generation,
             fields: self.edits.attributes.fields(),
             actor: self.edits.attributes_actor,
+            fence: self.edits.fence,
         };
         let owner = match &self.persistent_owner {
             Some(owner) => owner.clone(),
@@ -195,6 +196,7 @@ impl FileSession {
         self.edits.append_generation = intent.append;
         self.edits.resize_ranges = intent.resize_ranges.clone();
         self.edits.changed = true;
+        self.edits.fence = intent.fence;
         self.metadata = intent.metadata.clone();
         self.persistent = Some(intent.receipt());
         self.persistent_dirty = false;

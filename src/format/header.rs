@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 const MAGIC: &[u8; 8] = b"SMTFSHDR";
 const CONFIG_MAGIC: &[u8; 8] = b"SMTFSCFG";
-/// Version 12 requires an authenticated GC policy, namespace v7, and inode v15.
+/// Version 12 requires an authenticated GC policy, namespace v9, and inode v15.
 pub const VERSION: u16 = 12;
 pub const MAX_SIZE: usize = 1024 * 1024;
 pub const MAX_KEYSLOTS: usize = 64;

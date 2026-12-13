@@ -57,4 +57,4 @@ objects; an [offline collector](garbage-collection.md) can reclaim them.
 ## Compatibility
 
 Header v12/inode v15 require a fresh volume. Directory payload v1/v2 and file-index
-payloads retain their encodings; directory page v2 and namespace v7 require the new client.
+payloads retain their encodings; directory page v2 and namespace v9 require the new client.

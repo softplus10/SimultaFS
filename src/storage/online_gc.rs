@@ -1,427 +1,54 @@
-//! Per-client reader leases and immutable history. The root CAS fences pin admission and GC.
+//! Immutable history and collector ownership controlled by the namespace root.
 use super::*;
-use crate::format::gc::{self, Client, History, PackDeath, Unlinked};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use crate::format::gc::{self, History, PackDeath, Unlinked};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-#[derive(Default)]
-pub(super) struct LeaseState {
-    id: Option<[u8; 16]>,
-    incarnation: u64,
-    deadline: Option<Instant>,
-    wall_deadline: Option<u64>,
-    etag: Option<String>,
-    failed: bool,
-    heartbeat: bool,
-    active: BTreeMap<u64, (Option<Reference>, usize)>,
-    published: BTreeSet<u64>,
-    updating: bool,
-    admitting: Option<u64>,
-    gc_active: bool,
-}
-pub(crate) struct GcPins {
-    pub trees: BTreeMap<u64, Option<Reference>>,
-    pub expired: BTreeSet<[u8; 16]>,
-}
-pub(crate) struct GcActivity {
-    state: Arc<Mutex<LeaseState>>,
-    _run: tokio::sync::OwnedMutexGuard<()>,
-}
-impl Drop for GcActivity {
-    fn drop(&mut self) {
-        self.state.lock().unwrap().gc_active = false;
-    }
-}
-struct Renewal(Arc<Mutex<LeaseState>>);
-impl Drop for Renewal {
-    fn drop(&mut self) {
-        self.0.lock().unwrap().updating = false;
-    }
-}
-struct Admission {
-    state: Arc<Mutex<LeaseState>>,
-    generation: u64,
-    confirmed: bool,
-}
-impl Drop for Admission {
-    fn drop(&mut self) {
-        let mut state = self.state.lock().unwrap();
-        state.admitting = None;
-        if !self.confirmed {
-            state.published.remove(&self.generation);
-        }
-    }
-}
-/// Pins an entire committed generation, including its snapshot catalog. A file
-/// session keeps its original pin even when it refreshes its inode baseline.
-pub struct ReaderPin {
-    state: Arc<Mutex<LeaseState>>,
-    generation: u64,
-    incarnation: u64,
-    // Keep renewal alive even when the original administrative Volume is gone.
-    // Inner's known-root cache explicitly strips pins, so this is acyclic.
-    owner: NamespaceStore,
-}
-impl ReaderPin {
-    pub fn check(&self) -> Result<()> {
-        let mut state = self.state.lock().unwrap();
-        if state.incarnation != self.incarnation {
-            return Err(stale());
-        }
-        check(&mut state)
-    }
-}
-impl Drop for ReaderPin {
-    fn drop(&mut self) {
-        let mut state = self.state.lock().unwrap();
-        if state.incarnation != self.incarnation {
-            return;
-        }
-        if let Some((_, count)) = state.active.get_mut(&self.generation) {
-            *count -= 1;
-            if *count == 0 {
-                state.active.remove(&self.generation);
-            }
-        }
-        let idle = state.active.is_empty();
-        drop(state);
-        // Normal mount reads still have their Volume owner and issue no extra
-        // RPC. The last detached view can release its otherwise abandoned lease.
-        if idle
-            && Arc::strong_count(&self.owner.inner) == 1
-            && let Ok(runtime) = tokio::runtime::Handle::try_current()
-        {
-            let owner = self.owner.clone();
-            runtime.spawn(async move {
-                if let Err(e) = owner.release_idle_reader_fence().await {
-                    log::debug!("reader lease cleanup deferred to expiry: {e}");
-                }
-            });
-        }
-    }
-}
-fn stale() -> ConnectionError {
-    std::io::Error::from_raw_os_error(libc::ESTALE).into()
-}
-fn check(state: &mut LeaseState) -> Result<()> {
-    if state.deadline.is_some_and(|d| Instant::now() >= d)
-        || state
-            .wall_deadline
-            .is_some_and(|d| now().map_or(true, |clock| clock >= d))
-    {
-        state.failed = true;
-    }
-    if state.failed { Err(stale()) } else { Ok(()) }
-}
 pub(crate) fn now() -> Result<u64> {
     Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())
 }
 
 impl NamespaceStore {
-    pub(crate) async fn gc_activity(&self) -> Result<GcActivity> {
-        let run = self.inner.gc_run.clone().lock_owned().await;
-        self.check_lease()?;
-        self.inner.lease.lock().unwrap().gc_active = true;
-        Ok(GcActivity {
-            state: self.inner.lease.clone(),
-            _run: run,
-        })
+    pub(crate) async fn gc_activity(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        self.inner.gc_run.clone().lock_owned().await
     }
-    pub(crate) async fn release_gc_worker(&self) -> Result<()> {
-        let id = self.inner.lease.lock().unwrap().id;
+
+    pub(crate) async fn gc_claim(&self, id: [u8; 16]) -> Result<()> {
+        for _ in 0..ATTEMPTS {
+            let snapshot = self.snapshot("gc_claim").await?;
+            let clock = now()?;
+            if snapshot.root.gc.worker.as_ref().is_some_and(|worker| {
+                worker.id != id && worker.expires.saturating_add(gc::CLOCK_MARGIN) >= clock
+            }) {
+                return Err(std::io::Error::from(std::io::ErrorKind::WouldBlock).into());
+            }
+            let mut root = snapshot.root.clone();
+            root.gc.worker = Some(gc::Worker {
+                id,
+                expires: clock.saturating_add(gc::LEASE_SECONDS),
+            });
+            if self.replace_register(&snapshot, &root).await? {
+                return Ok(());
+            }
+        }
+        Err("GC worker acquisition CAS budget exhausted".into())
+    }
+
+    pub(crate) async fn release_gc_worker(&self, id: [u8; 16]) -> Result<()> {
         for _ in 0..ATTEMPTS {
             let (mut root, etag) = self.gc_root().await?;
-            if root.gc.worker.as_ref().map(|w| w.id) != id || id.is_none() {
+            if root.gc.worker.as_ref().map(|w| w.id) != Some(id) {
                 return Ok(());
             }
             let old = root.clone();
             root.gc.worker = None;
             if self
-                .replace_register(
-                    &Snapshot {
-                        root: old,
-                        etag,
-                        pin: None,
-                    },
-                    &root,
-                )
+                .replace_register(&Snapshot { root: old, etag }, &root)
                 .await?
             {
                 return Ok(());
             }
         }
         Err("GC worker release CAS budget exhausted".into())
-    }
-    #[cfg(test)]
-    pub(crate) fn expire_reader_for_test(&self) {
-        self.inner.lease.lock().unwrap().deadline = Some(Instant::now() - Duration::from_secs(1));
-    }
-    pub(crate) fn check_lease(&self) -> Result<()> {
-        check(&mut self.inner.lease.lock().unwrap())
-    }
-    pub(super) fn validate_client(&self, root: &Root) -> Result<()> {
-        let mut state = self.inner.lease.lock().unwrap();
-        check(&mut state)?;
-        if state.deadline.is_some() && !root.gc.clients.iter().any(|c| Some(c.id) == state.id) {
-            state.failed = true;
-            return Err(stale());
-        }
-        Ok(())
-    }
-    pub(super) fn pin_key(&self, id: [u8; 16]) -> String {
-        format!(
-            "{}namespace/pins/{}",
-            self.inner.prefix,
-            uuid::Uuid::from_bytes(id).simple()
-        )
-    }
-    async fn read_pin(&self, id: [u8; 16]) -> Result<Option<gc::Pin>> {
-        let key = self.pin_key(id);
-        let Some(object) = self.inner.base.get(&key, gc::MAX_RECORD + 1024).await? else {
-            return Ok(None);
-        };
-        let pin = gc::Pin::decode(&self.open_gc(&key, &object.bytes)?)?;
-        if pin.roots.windows(2).any(|roots| roots[0].0 >= roots[1].0)
-            || pin.worker_expires > pin.expires
-        {
-            return Err("invalid GC pin".into());
-        }
-        for (_, tree) in &pin.roots {
-            if let Some(tree) = tree {
-                tree.validate(wire::MAX_PAGE)?;
-            }
-        }
-        Ok(Some(pin))
-    }
-    fn add_pin(&self, state: &mut LeaseState, root: &Root) -> Arc<ReaderPin> {
-        let generation = root.generation;
-        state
-            .active
-            .entry(generation)
-            .or_insert_with(|| (root.tree.clone(), 0))
-            .1 += 1;
-        Arc::new(ReaderPin {
-            state: self.inner.lease.clone(),
-            generation,
-            incarnation: state.incarnation,
-            owner: self.clone(),
-        })
-    }
-    pub(super) async fn protect(&self, mut snapshot: Snapshot) -> Result<Snapshot> {
-        {
-            let mut state = self.inner.lease.lock().unwrap();
-            check(&mut state)?;
-            let generation = snapshot.root.generation;
-            if state.admitting != Some(generation)
-                && (state.active.contains_key(&generation)
-                    || (!state.updating && state.published.contains(&generation)))
-            {
-                snapshot.pin = Some(self.add_pin(&mut state, &snapshot.root));
-                return Ok(snapshot);
-            }
-        }
-
-        let _refresh = self.inner.lease_refresh.lock().await;
-        for _ in 0..ATTEMPTS {
-            {
-                let mut state = self.inner.lease.lock().unwrap();
-                check(&mut state)?;
-                if state.published.contains(&snapshot.root.generation) {
-                    snapshot.pin = Some(self.add_pin(&mut state, &snapshot.root));
-                    return Ok(snapshot);
-                }
-            }
-            // The following root read confirms admission after publishing the pin.
-            // The collector only traces older pins matching its captured history,
-            // so a provisional entry from a stale root cache cannot retain it.
-            let mut admission = Admission {
-                state: self.inner.lease.clone(),
-                generation: snapshot.root.generation,
-                confirmed: false,
-            };
-            let pin = {
-                let mut state = self.inner.lease.lock().unwrap();
-                state.admitting = Some(snapshot.root.generation);
-                self.add_pin(&mut state, &snapshot.root)
-            };
-            self.renew_locked().await?;
-            let current = self.snapshot("reader_admission").await?;
-            self.validate_client(&current.root)?;
-            if snapshot.root.generation >= current.root.gc.floor {
-                if snapshot.root.generation == current.root.generation {
-                    snapshot = current;
-                }
-                admission.confirmed = true;
-                snapshot.pin = Some(pin);
-                return Ok(snapshot);
-            }
-            drop(pin);
-            snapshot = current;
-        }
-        Err("reader admission retry budget exhausted".into())
-    }
-    fn start_reader_heartbeat(&self) {
-        let mut state = self.inner.lease.lock().unwrap();
-        if state.heartbeat {
-            return;
-        }
-        state.heartbeat = true;
-        let weak = Arc::downgrade(&self.inner);
-        tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(Duration::from_secs(30)).await;
-                let Some(inner) = weak.upgrade() else { break };
-                let owner = NamespaceStore { inner };
-                if let Err(e) = owner.renew_existing_reader().await {
-                    log::warn!("online GC pin renewal failed: {e}");
-                    if owner.check_lease().is_err() {
-                        break;
-                    }
-                }
-            }
-        });
-    }
-    pub(crate) async fn renew_existing_reader(&self) -> Result<bool> {
-        let _refresh = self.inner.lease_refresh.lock().await;
-        if self.inner.lease.lock().unwrap().deadline.is_none() {
-            return Ok(false);
-        }
-        self.renew_locked().await?;
-        Ok(true)
-    }
-    // The refresh mutex serializes changes to the published root set. New
-    // readers cannot revive a root being removed by an in-flight heartbeat.
-    async fn renew_locked(&self) -> Result<()> {
-        let started = Instant::now();
-        let clock = now()?;
-        let expires = clock
-            .checked_add(gc::LEASE_SECONDS)
-            .ok_or("lease clock overflow")?;
-        let (id, expected, registered, record) = {
-            let mut state = self.inner.lease.lock().unwrap();
-            check(&mut state)?;
-            let id = match state.id {
-                Some(id) => id,
-                None => crypto::random_uuid()?,
-            };
-            let record = gc::Pin {
-                expires,
-                worker_expires: if state.gc_active { expires } else { 0 },
-                roots: state
-                    .active
-                    .iter()
-                    .map(|(g, (tree, _))| (*g, tree.clone()))
-                    .collect(),
-            };
-            if record.roots.len() > gc::MAX_ITEMS {
-                return Err("online GC pinned root limit".into());
-            }
-            state.updating = true;
-            (id, state.etag.clone(), state.deadline.is_some(), record)
-        };
-        let _renewal = Renewal(self.inner.lease.clone());
-        let key = self.pin_key(id);
-        let bytes = self.seal_gc(&key, &record.encode()?)?;
-        let etag = match self
-            .inner
-            .base
-            .put(&key, bytes, expected.as_deref())
-            .await?
-        {
-            PutResult::Applied(etag) => etag,
-            PutResult::Conflict => {
-                self.inner.lease.lock().unwrap().failed = true;
-                return Err(stale());
-            }
-        };
-        // Record the ETag before further I/O so a transport/cancellation during
-        // admission cannot make a later heartbeat use the obsolete ETag.
-        {
-            let mut state = self.inner.lease.lock().unwrap();
-            state.id = Some(id);
-            state.etag = Some(etag);
-            state.published.clear();
-        }
-        if !registered {
-            self.register_pin(id).await?;
-        }
-        let lease = gc::LEASE_SECONDS - 2 * gc::CLOCK_MARGIN;
-        let mut state = self.inner.lease.lock().unwrap();
-        check(&mut state)?;
-        if started.elapsed() >= Duration::from_secs(lease) || now()? >= clock + lease {
-            state.failed = true;
-            return Err(stale());
-        }
-        state.deadline = Some(started + Duration::from_secs(lease));
-        state.wall_deadline = Some(clock + lease);
-        state.published.extend(record.roots.iter().map(|(g, _)| *g));
-        drop(state);
-        self.start_reader_heartbeat();
-        Ok(())
-    }
-    async fn register_pin(&self, id: [u8; 16]) -> Result<()> {
-        for _ in 0..ATTEMPTS {
-            let snapshot = self.snapshot("reader_register").await?;
-            let mut root = snapshot.root.clone();
-            if root.gc.clients.iter().any(|c| c.id == id) {
-                return Ok(());
-            }
-            let mut expired = BTreeSet::new();
-            if root.gc.clients.len() >= gc::MAX_CLIENTS {
-                expired = self.gc_pins(&root, usize::MAX).await?.expired;
-                root.gc
-                    .clients
-                    .retain(|client| !expired.contains(&client.id));
-                if root.gc.clients.len() >= gc::MAX_CLIENTS {
-                    return Err("online GC client registry full".into());
-                }
-            }
-            root.gc.clients.push(Client { id });
-            if self.replace_register(&snapshot, &root).await? {
-                for id in expired {
-                    if let Err(e) = self.inner.base.delete(&self.pin_key(id)).await {
-                        log::debug!("expired pin cleanup deferred to offline GC: {e}");
-                    }
-                }
-                return Ok(());
-            }
-        }
-        Err("reader registration CAS retry budget exhausted".into())
-    }
-    pub(crate) async fn renew_reader_fence(&self) -> Result<()> {
-        let _refresh = self.inner.lease_refresh.lock().await;
-        self.renew_locked().await
-    }
-    pub(crate) async fn release_idle_reader_fence(&self) -> Result<bool> {
-        let _refresh = self.inner.lease_refresh.lock().await;
-        let (id, etag) = {
-            let mut state = self.inner.lease.lock().unwrap();
-            if !state.active.is_empty() {
-                return Ok(false);
-            }
-            let (Some(id), Some(etag)) = (state.id, state.etag.clone()) else {
-                return Ok(false);
-            };
-            state.updating = true;
-            (id, etag)
-        };
-        let _release = Renewal(self.inner.lease.clone());
-        let pin = gc::Pin {
-            expires: 0,
-            worker_expires: 0,
-            roots: Vec::new(),
-        };
-        let key = self.pin_key(id);
-        let bytes = self.seal_gc(&key, &pin.encode()?)?;
-        // Leave the expired identity in the root for the next collector. A
-        // read-only administrative command can release its pin without DELETE.
-        self.inner.base.put(&key, bytes, Some(&etag)).await?;
-        let mut state = self.inner.lease.lock().unwrap();
-        state.id = None;
-        state.etag = None;
-        state.deadline = None;
-        state.wall_deadline = None;
-        state.published.clear();
-        Ok(true)
     }
     pub(crate) fn generation_lower_bound(&self) -> u64 {
         self.inner
@@ -460,7 +87,6 @@ impl NamespaceStore {
                     Snapshot {
                         root: root.clone(),
                         etag,
-                        pin: None,
                     },
                     at,
                 );
@@ -578,77 +204,32 @@ impl NamespaceStore {
         let snapshot = self.snapshot("online_gc").await?;
         Ok((snapshot.root, snapshot.etag))
     }
-    pub(crate) async fn gc_pins(&self, root: &Root, limit: usize) -> Result<GcPins> {
-        let clock = now()?;
-        let mut trees = BTreeMap::new();
-        let mut expired = BTreeSet::new();
-        for client in &root.gc.clients {
-            if let Some(pin) = self.read_pin(client.id).await?
-                && pin.expires.saturating_add(gc::CLOCK_MARGIN) >= clock
-            {
-                for (generation, tree) in pin.roots {
-                    if generation >= root.generation {
-                        continue;
-                    }
-                    if trees
-                        .insert(generation, tree.clone())
-                        .is_some_and(|old| old != tree)
-                    {
-                        return Err("conflicting GC pinned trees".into());
-                    }
-                    if trees.len() > limit {
-                        return Err("GC pinned tree limit".into());
-                    }
-                }
-            } else {
-                expired.insert(client.id);
-            }
-        }
-        Ok(GcPins { trees, expired })
-    }
     /// Rotate the active append chain by one short control CAS. Writers append
     /// to the new chain while the persistent captured tree/archives are scanned.
     /// Another collector can resume this exact checkpoint after process failure.
-    pub(crate) async fn gc_begin(&self) -> Result<Root> {
-        self.renew_reader_fence().await?;
-        let id = self
-            .inner
-            .lease
-            .lock()
-            .unwrap()
-            .id
-            .ok_or("GC worker not registered")?;
+    pub(crate) async fn gc_begin(&self, id: [u8; 16]) -> Result<Root> {
         for _ in 0..ATTEMPTS {
             let (mut root, etag) = self.gc_root().await?;
-            if let Some(worker) = &root.gc.worker
-                && worker.id != id
+            let clock = now()?;
+            if root
+                .gc
+                .worker
+                .as_ref()
+                .is_none_or(|worker| worker.id != id || worker.expires < clock)
             {
-                let expires = self
-                    .read_pin(worker.id)
-                    .await?
-                    .map_or(worker.expires, |pin| worker.expires.max(pin.worker_expires));
-                if expires.saturating_add(gc::CLOCK_MARGIN) >= now()? {
-                    return Err(std::io::Error::from(std::io::ErrorKind::WouldBlock).into());
-                }
+                return Err(std::io::Error::from(std::io::ErrorKind::WouldBlock).into());
             }
             let old = root.clone();
             root.gc.worker = Some(gc::Worker {
                 id,
-                expires: now()?.saturating_add(gc::LEASE_SECONDS),
+                expires: clock.saturating_add(gc::LEASE_SECONDS),
             });
             if let Some(reference) = &root.gc.scanning {
                 let mut captured = Root::decode(&self.get_gc("scans", reference).await?)?;
                 captured.gc.scanning = Some(reference.clone());
                 captured.gc.worker = root.gc.worker.clone();
                 if self
-                    .replace_register(
-                        &Snapshot {
-                            root: old,
-                            etag,
-                            pin: None,
-                        },
-                        &root,
-                    )
+                    .replace_register(&Snapshot { root: old, etag }, &root)
                     .await?
                 {
                     return Ok(captured);
@@ -661,20 +242,13 @@ impl NamespaceStore {
             if let Some(head) = root.gc.history.take() {
                 root.gc.archives.push(head);
             }
-            // A newly admitted reader may use the captured generation or
-            // later. Older views must already have published their pin.
+            // Transactions from older generations cannot publish references
+            // after the collector captures its deletion inputs.
             root.gc.floor = root.generation;
             let reference = self.put_gc("scans", root.encode()?).await?;
             root.gc.scanning = Some(reference);
             if self
-                .replace_register(
-                    &Snapshot {
-                        root: old,
-                        etag,
-                        pin: None,
-                    },
-                    &root,
-                )
+                .replace_register(&Snapshot { root: old, etag }, &root)
                 .await?
             {
                 return Ok(root);
@@ -698,14 +272,7 @@ impl NamespaceStore {
             root.gc.scanning = None;
             root.gc.last_collection = now()?;
             if self
-                .replace_register(
-                    &Snapshot {
-                        root: old,
-                        etag,
-                        pin: None,
-                    },
-                    &root,
-                )
+                .replace_register(&Snapshot { root: old, etag }, &root)
                 .await?
             {
                 self.inner
@@ -804,12 +371,9 @@ impl NamespaceStore {
     pub(crate) async fn gc_install(
         &self,
         root: &Root,
-        _etag: &str,
         records: &[History],
         keys: &BTreeSet<String>,
-        expired_pins: &BTreeSet<[u8; 16]>,
     ) -> Result<bool> {
-        self.check_lease()?;
         if root.gc.scanning.is_none() {
             return Err("GC plan requires a durable scan checkpoint".into());
         }
@@ -824,11 +388,7 @@ impl NamespaceStore {
             previous = Some(self.put_gc("history", record.encode()?).await?);
         }
         let mut pending = None;
-        let keys: Vec<_> = keys
-            .iter()
-            .cloned()
-            .chain(expired_pins.iter().map(|id| self.pin_key(*id)))
-            .collect();
+        let keys: Vec<_> = keys.iter().cloned().collect();
         for batch in keys.chunks(256).rev() {
             pending = Some(
                 self.put_gc(
@@ -842,12 +402,17 @@ impl NamespaceStore {
                 .await?,
             );
         }
-        // Keep new client registrations and commits while publishing the
-        // captured plan. The admission floor already fences older views.
+        // Preserve foreground commits while installing the captured plan.
         for _ in 0..ATTEMPTS {
             let (fresh, etag) = self.gc_root().await?;
             let clock = now()?;
-            if fresh.gc.worker.as_ref().map(|w| w.id) != root.gc.worker.as_ref().map(|w| w.id)
+            if fresh
+                .gc
+                .worker
+                .as_ref()
+                .filter(|w| w.expires >= clock)
+                .map(|w| w.id)
+                != root.gc.worker.as_ref().map(|w| w.id)
                 || fresh.gc.scanning != root.gc.scanning
                 || fresh.gc.archives != root.gc.archives
                 || fresh.gc.pending.is_some()
@@ -860,17 +425,8 @@ impl NamespaceStore {
             updated.gc.scanning = None;
             updated.gc.last_collection = clock;
             updated.gc.pending = pending.clone();
-            self.check_lease()?;
-            updated.gc.clients.retain(|c| !expired_pins.contains(&c.id));
             if self
-                .replace_register(
-                    &Snapshot {
-                        root: fresh,
-                        etag,
-                        pin: None,
-                    },
-                    &updated,
-                )
+                .replace_register(&Snapshot { root: fresh, etag }, &updated)
                 .await?
             {
                 return Ok(true);
@@ -923,14 +479,7 @@ impl NamespaceStore {
             let old = root.clone();
             root.gc.pending = None;
             if self
-                .replace_register(
-                    &Snapshot {
-                        root: old,
-                        etag,
-                        pin: None,
-                    },
-                    &root,
-                )
+                .replace_register(&Snapshot { root: old, etag }, &root)
                 .await?
             {
                 self.gc_forget_seals(&keys).await;
@@ -1034,13 +583,12 @@ impl NamespaceStore {
             "namespace/history/",
             "namespace/scans/",
             "namespace/releases/",
-            "namespace/pins/",
             "packs/",
         ]
         .iter()
         .any(|prefix| key.strip_prefix(prefix).is_some_and(uuid))
     }
-    /// Exclusive offline maintenance intentionally releases all history/pins.
+    /// Exclusive offline maintenance discards retired history.
     pub(crate) async fn discard_history_offline(&self) -> Result<()> {
         for _ in 0..ATTEMPTS {
             let (mut root, etag) = self.gc_root().await?;
@@ -1086,26 +634,9 @@ impl NamespaceStore {
                 ..Default::default()
             };
             if self
-                .replace_register(
-                    &Snapshot {
-                        root: old,
-                        etag,
-                        pin: None,
-                    },
-                    &root,
-                )
+                .replace_register(&Snapshot { root: old, etag }, &root)
                 .await?
             {
-                // This process is the offline owner; other registrations are
-                // fenced and must remount before they can publish again.
-                let mut state = self.inner.lease.lock().unwrap();
-                state.id = None;
-                state.deadline = None;
-                state.active.clear();
-                state.incarnation = state.incarnation.wrapping_add(1);
-                state.etag = None;
-                state.wall_deadline = None;
-                state.published.clear();
                 return Ok(());
             }
         }

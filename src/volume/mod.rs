@@ -23,6 +23,7 @@ use std::{
 pub enum Error {
     Other(ConnectionError),
     Conflict,
+    LockLost,
     Exists,
     Missing,
     ChunkMissing,
@@ -46,11 +47,21 @@ impl fmt::Display for Error {
 }
 impl std::error::Error for Error {}
 impl Error {
+    pub(super) fn is_stale(&self) -> bool {
+        matches!(self, Self::Other(e) if e.downcast_ref::<std::io::Error>()
+            .is_some_and(|e| e.raw_os_error() == Some(libc::ESTALE)))
+    }
+
+    pub(super) fn stale() -> Self {
+        std::io::Error::from_raw_os_error(libc::ESTALE).into()
+    }
+
     /// Clone errno-relevant variants for additional observers while preserving
     /// raw OS error codes inside `Error::Other`.
     pub(super) fn clone_preserving_errno(&self, context: &str) -> Self {
         match self {
             Self::Conflict => Self::Conflict,
+            Self::LockLost => Self::LockLost,
             Self::Exists => Self::Exists,
             Self::Missing => Self::Missing,
             Self::ChunkMissing => Self::ChunkMissing,
@@ -131,6 +142,7 @@ pub use crate::format::header::GcPolicy;
 mod keys;
 pub use keys::{GcPolicyUpdate, HeaderSession, RestoreOptions};
 mod file_index;
+pub mod flock;
 mod fsck;
 mod gc;
 mod online_gc;
@@ -189,7 +201,7 @@ pub struct Loaded {
     pub etag: String,
     index: Option<Arc<file_index::IndexState>>,
     _memory: Arc<resources::Memory>,
-    _pin: Option<Arc<crate::storage::namespace::ReaderPin>>,
+
     /// Resolve private index-page keys in the same generation as this inode.
     _reader: Option<Arc<dyn ObjectStore>>,
 }
@@ -263,13 +275,16 @@ impl Volume {
             let started = std::time::Instant::now();
             let transaction = namespace.begin().await?;
             let view = Arc::new(self.view(transaction.clone()));
-            let result = operation(view).await?;
+            let result = match operation(view).await {
+                Err(error) if error.is_stale() => continue,
+                result => result?,
+            };
             if namespace.commit(&transaction).await? {
                 return Ok(result);
             }
             retry_cost = retry_cost.max(started.elapsed());
             // Wait before acquiring the next snapshot. Waiting with a read set
-            // already pinned can starve this operation under continuous writers.
+            // already captured can starve this operation under continuous writers.
             // A single collision retries immediately, including EEXIST lookup.
             if attempt > 0 {
                 transaction.backoff(retry_cost).await;
@@ -293,19 +308,14 @@ impl Volume {
             .with_empty_caches();
         let transaction = namespace.begin().await?;
         transaction.require_unchanged_root();
-        let outcome = match operation(Arc::new(self.view(transaction.clone()))).await {
+        match operation(Arc::new(self.view(transaction.clone()))).await {
             Ok(result) => match namespace.commit(&transaction).await {
                 Ok(true) => Ok(result),
                 Ok(false) => Err(Error::Conflict),
                 Err(e) => Err(e.into()),
             },
             Err(e) => Err(e),
-        };
-        drop(transaction);
-        if let Err(e) = namespace.release_idle_reader_fence().await {
-            log::debug!("administrative reader cleanup deferred: {e}");
         }
-        outcome
     }
     #[cfg(test)]
     fn cold_view(&self) -> Self {
@@ -632,9 +642,6 @@ impl Volume {
         if !self.store.is_transaction_view() {
             return Box::pin(async { self.metadata_read_view().await?.load(id).await }).await;
         }
-        if let Some(pin) = self.store.reader_pin() {
-            pin.check()?;
-        }
         let name = self.inode_name(&id)?;
         let stored = self
             .store
@@ -661,7 +668,7 @@ impl Volume {
             etag: stored.etag,
             index: None,
             _memory: memory,
-            _pin: self.store.reader_pin(),
+
             _reader: None,
         };
         if let InodeContent::Indexed(root) = &loaded.body.content {
@@ -753,7 +760,7 @@ impl Volume {
             etag: String::new(),
             index: None,
             _memory: Arc::new(self.resources.memory(content_memory)?),
-            _pin: self.store.reader_pin(),
+
             _reader: None,
         };
         loaded.etag = self.publish(&loaded, &loaded.body, None).await?;

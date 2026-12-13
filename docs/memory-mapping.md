@@ -5,6 +5,16 @@ S3 mounts support read mappings, `MAP_PRIVATE`, writable `MAP_SHARED`, and
 extended INIT negotiation; mounting fails with `EOPNOTSUPP` otherwise. Ordinary
 read/write operations retain direct I/O. FUSE writeback-cache mode is not enabled.
 
+On the first kernel page-cache read of a file version, the mount authenticates
+and copies the file's data into its local disk spool. Sparse holes remain sparse.
+Once the copy is complete, page faults can read data from the spool even
+after online GC removes the old packs. If materialization fails, the first
+page access fails. The Linux FUSE mapping call itself does not wait for the copy. Ordinary direct
+reads still fetch ranges on demand until the file is materialized. The first
+mapped read can take as long as a full download and is subject to the mount's
+spool budget. A later clean open can adopt a new baseline, which is materialized
+on its next mapped read.
+
 ## Visibility and durability
 
 Shared mappings of the same inode in one mount use the kernel's shared mapped

@@ -2,6 +2,7 @@
 pub mod development;
 mod directory;
 mod file;
+mod flock;
 mod handles;
 mod inodes;
 mod permissions;
@@ -10,6 +11,21 @@ use fuser::*;
 pub use state::S3Filesystem;
 use std::{ffi::OsStr, time::SystemTime};
 impl Filesystem for S3Filesystem {
+    fn flock(
+        &self,
+        req: &Request,
+        _ino: INodeNo,
+        fh: FileHandle,
+        typ: i32,
+        wait: bool,
+        reply: ReplyEmpty,
+    ) {
+        self.handle_flock(req.unique(), fh, typ, wait, reply);
+    }
+
+    fn interrupt(&self, unique: RequestId) -> bool {
+        self.flock.interrupt(unique)
+    }
     fn statfs(&self, _req: &Request, _ino: INodeNo, reply: ReplyStatfs) {
         let _trace = simultafs::request_trace::operation("statfs");
         // Virtual display capacity only; no usage requests or remote quota.
@@ -37,9 +53,15 @@ impl Filesystem for S3Filesystem {
         // Keep normal I/O direct, but let the kernel manage mapped pages.
         // The high capability bit is carried in the extended INIT reply.
         config
-            .add_capabilities(InitFlags::FUSE_INIT_EXT | InitFlags::FUSE_DIRECT_IO_ALLOW_MMAP)
+            .add_capabilities(
+                InitFlags::FUSE_INIT_EXT
+                    | InitFlags::FUSE_DIRECT_IO_ALLOW_MMAP
+                    | InitFlags::FUSE_FLOCK_LOCKS,
+            )
             .map_err(|_| {
-                log::error!("S3 mounts require Linux FUSE DIRECT_IO_ALLOW_MMAP support");
+                log::error!(
+                    "S3 mounts require Linux FUSE DIRECT_IO_ALLOW_MMAP and FLOCK_LOCKS support"
+                );
                 std::io::Error::from_raw_os_error(libc::EOPNOTSUPP)
             })?;
         Ok(())

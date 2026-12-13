@@ -149,3 +149,26 @@ automatic migration. Export with an old client and import into a new, separate v
 All metadata publication now uses [one namespace-root CAS](atomic-namespace.md).
 Rename, rmdir, create, link/unlink and private index-page changes commit together;
 file disjoint/overlap and ABA rules above still apply inside that transaction.
+
+## Distributed flock
+
+Linux mounts support whole-file advisory shared and exclusive locks across
+mounts of one volume. A lock belongs to an open file description. Duplicated
+descriptors share the lock, and explicit unlock or final release relinquishes
+it. Blocking requests poll while a remote owner holds the lock. Local releases
+wake waiters immediately, and the kernel can interrupt a blocked request.
+
+Lock ownership, inode epochs, and mount leases are records in the namespace
+tree. Acquisition, release, expiry takeover, and renewal publish through the
+same namespace root CAS as file commits. A mount starts a single lease on its
+first grant and renews it every 20 seconds. The lease lasts 90 seconds, with a
+five-second clock margin. A suspended mount that loses its lease must remount
+to acquire locks again. A clean shutdown removes the mount lease.
+
+Regular FUSE writes accepted under a lock carry its inode epoch and grant
+identity into writeback and the encrypted WAL. Namespace publication validates
+the original grant on retries and after WAL replay. A revoked grant causes
+a stale-write error, and pending WAL bytes remain available for recovery.
+Explicit unlock drains protected writes before handing off the lock.
+Advisory locking allows ordinary writes by programs that do not take a lock.
+Mapped-page writeback uses the existing mmap conflict checks.

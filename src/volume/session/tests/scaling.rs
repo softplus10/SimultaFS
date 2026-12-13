@@ -46,7 +46,7 @@ async fn repeated_large_directory_attributes_reuse_immutable_revisions() {
 }
 
 #[tokio::test]
-async fn directory_attribute_batches_pin_one_root_independent_of_upload_parallelism() {
+async fn directory_attribute_batches_read_one_root_independent_of_upload_parallelism() {
     let server = Server::new();
     let v = Volume::format(
         Connection::test_client(&server.endpoint),
@@ -70,13 +70,13 @@ async fn directory_attribute_batches_pin_one_root_independent_of_upload_parallel
         .await
         .unwrap();
     assert_eq!(entries.len(), 32);
-    assert_eq!(server.state.root_gets.load(Ordering::SeqCst) - before, 2);
+    assert_eq!(server.state.root_gets.load(Ordering::SeqCst) - before, 1);
     for (entry, loaded) in &entries {
         assert_eq!(entry.id, loaded.as_ref().unwrap().body.id);
     }
-    let pinned = v.fresh_read_view().await.unwrap();
+    let old_view = v.fresh_read_view().await.unwrap();
     v.unlink(v.root, "file-0000").await.unwrap();
-    let old = pinned
+    let old = old_view
         .directory_after_with_inodes(v.root, None, 32)
         .await
         .unwrap();
@@ -601,7 +601,7 @@ async fn lookup_and_attributes_share_one_root_and_follow_other_clients() {
         .unwrap();
     assert_eq!(entry.id, file.body.id);
     assert_eq!(loaded.body.id, entry.id);
-    assert_eq!(server.state.root_gets.load(Ordering::SeqCst) - before, 2);
+    assert_eq!(server.state.root_gets.load(Ordering::SeqCst) - before, 1);
     let other = v.cold_view();
     other
         .update_metadata(
@@ -654,7 +654,7 @@ async fn standalone_attribute_update_uses_one_write_transaction() {
         .await
         .unwrap();
     assert_eq!(updated.body.metadata.mode, 0o640);
-    assert_eq!(server.state.root_gets.load(Ordering::SeqCst) - before, 2);
+    assert_eq!(server.state.root_gets.load(Ordering::SeqCst) - before, 1);
     assert_eq!(
         v.load(file.body.id).await.unwrap().body.metadata.mode,
         0o640
