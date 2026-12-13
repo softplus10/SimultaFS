@@ -319,10 +319,12 @@ async fn online_gc_heartbeats_preserve_full_scan_content_guards_and_prepared_pla
     tx.put("unit/live", vec![2], Some(&value.etag))
         .await
         .unwrap();
+    let etag = ns.gc_root().await.unwrap().1;
     ns.renew_reader_fence().await.unwrap();
+    assert_eq!(ns.gc_root().await.unwrap().1, etag);
     assert!(
         ns.commit(&tx).await.unwrap(),
-        "heartbeat-only CAS must allow full-scan rebase"
+        "renewing a pin must preserve the full-scan guard"
     );
     drop(tx);
     let root = ns.gc_begin().await.unwrap();
@@ -335,9 +337,15 @@ async fn online_gc_heartbeats_preserve_full_scan_content_guards_and_prepared_pla
         .collect();
     ns.renew_reader_fence().await.unwrap();
     assert!(
-        ns.gc_install(&root, &etag, &records, &old, root.gc.floor)
-            .await
-            .unwrap(),
+        ns.gc_install(
+            &root,
+            &etag,
+            &records,
+            &old,
+            &std::collections::BTreeSet::new()
+        )
+        .await
+        .unwrap(),
         "reuse a plan after control-only updates"
     );
     assert_eq!(ns.gc_resume(100).await.unwrap(), old.len());
@@ -1621,6 +1629,60 @@ async fn online_gc_released_idle_readers_are_not_reregistered_by_heartbeat() {
     assert_eq!(ns.gc_root().await.unwrap().1, etag);
 }
 #[tokio::test]
+async fn online_gc_admission_retries_an_unpinned_root_older_than_the_scan() {
+    let (_, ns) = setup().await;
+    ns.put("unit/key", vec![1], None).await.unwrap();
+    ns.renew_reader_fence().await.unwrap();
+    let cached_generation = ns.gc_root().await.unwrap().0.generation;
+    let other = ns.with_empty_caches();
+    let etag = other.head_etag("unit/key").await.unwrap();
+    other.put("unit/key", vec![2], Some(&etag)).await.unwrap();
+    let captured = other.gc_begin().await.unwrap();
+    assert!(captured.generation > cached_generation);
+    let read = ns.begin_optimistic().await.unwrap();
+    assert_eq!(read.capture_generation(), Some(captured.generation));
+}
+
+#[tokio::test]
+async fn online_gc_removes_expired_pin_objects_with_its_manifest() {
+    let (memory, reader) = setup().await;
+    reader.put("unit/key", vec![1], None).await.unwrap();
+    let old = reader.begin().await.unwrap();
+    let (root, _) = reader.gc_root().await.unwrap();
+    let id = root.gc.clients[0].id;
+    let key = reader.gc_key("pins", &wire::Reference { id, len: 0 });
+    reader.expire_reader_for_test();
+    let stored = memory
+        .get(&key, crate::format::gc::MAX_RECORD + 1024)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut pin =
+        crate::format::gc::Pin::decode(&reader.open_gc(&key, &stored.bytes).unwrap()).unwrap();
+    pin.expires = 1;
+    let sealed = reader.seal_gc(&key, &pin.encode().unwrap()).unwrap();
+    assert!(matches!(
+        memory.put(&key, sealed, Some(&stored.etag)).await.unwrap(),
+        PutResult::Applied(_)
+    ));
+
+    let worker = reader.with_empty_caches();
+    let captured = worker.gc_begin().await.unwrap();
+    let pins = worker.gc_pins(&captured, 100).await.unwrap();
+    assert!(pins.expired.contains(&id));
+    assert!(
+        worker
+            .gc_install(&captured, "unused", &[], &Default::default(), &pins.expired)
+            .await
+            .unwrap()
+    );
+    assert_eq!(worker.gc_resume(100).await.unwrap(), 1);
+    assert!(bytes(memory.as_ref(), &key).await.is_none());
+    assert!(reader.renew_existing_reader().await.is_err());
+    assert!(old.reader_pin().unwrap().check().is_err());
+}
+
+#[tokio::test]
 async fn online_gc_prepared_segment_survives_new_content_commits() {
     let (_, ns) = setup().await;
     ns.put("unit/a", vec![1], None).await.unwrap();
@@ -1634,9 +1696,15 @@ async fn online_gc_prepared_segment_survives_new_content_commits() {
         .map(|(r, _)| ns.gc_key("history", r))
         .collect();
     assert!(
-        ns.gc_install(&captured, "unused", &records, &keys, captured.gc.floor)
-            .await
-            .unwrap()
+        ns.gc_install(
+            &captured,
+            "unused",
+            &records,
+            &keys,
+            &std::collections::BTreeSet::new()
+        )
+        .await
+        .unwrap()
     );
     assert_eq!(ns.gc_root().await.unwrap().0.gc.history, active);
     ns.gc_resume(100).await.unwrap();

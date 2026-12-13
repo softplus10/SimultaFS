@@ -546,26 +546,27 @@ impl Volume {
             }
             let history = namespace.gc_history(&root, options.max_objects).await?;
             let now = now()?;
-            let floor = namespace
-                .gc_root()
-                .await?
-                .0
-                .gc
-                .clients
-                .iter()
-                .filter(|c| c.expires.saturating_add(gc::CLOCK_MARGIN) >= now)
-                .map(|c| c.generation)
-                .min()
-                .unwrap_or(root.generation);
+            let pins = namespace.gc_pins(&root, options.max_objects).await?;
+            let expired_pins = pins.expired;
+            let mut pinned_trees = BTreeMap::new();
+            for (_, record) in &history {
+                if let Some(tree) = &record.tree
+                    && let Some(pinned) = pins.trees.get(&record.generation)
+                {
+                    if pinned.as_ref() != Some(tree) {
+                        return Err(Error::Invalid);
+                    }
+                    pinned_trees.insert(record.generation, tree.clone());
+                }
+            }
             // Expire a generation prefix, never timestamp-selected holes. Clock
             // skew cannot leave an older death behind a collected later lifetime.
             let mut expired_before = 0;
             for (_, record) in history.iter().rev() {
-                if record.generation >= floor
-                    || record
-                        .retired_at
-                        .saturating_add(options.retention.as_secs())
-                        > now
+                if record
+                    .retired_at
+                    .saturating_add(options.retention.as_secs())
+                    > now
                 {
                     break;
                 }
@@ -602,44 +603,89 @@ impl Volume {
                     )
                     .await?;
             }
-            // A reader of a deleted snapshot pins its opening catalog, not the
-            // historical snapshot generation. Mark those catalogs before
-            // considering any expired pack intervals.
-            for (_, record) in &history {
-                let expired = record.generation < expired_before;
-                if !expired && let Some(tree) = &record.tree {
-                    let old = self
-                        .view(namespace.frozen_with_pin(tree.clone(), transaction.reader_pin()));
-                    let revision = old.store.head_etag(&old.snapshot_catalog_name()).await?;
-                    if !catalog_versions.insert(revision) {
+            let mut pinned_packs = BTreeSet::new();
+            let mut pinned_inodes = BTreeMap::new();
+            let mut inode_revisions = BTreeSet::new();
+            // A snapshot view pins the catalog through which it was opened.
+            // Historical roots retained by time still protect their catalogs.
+            let mut catalogs = Vec::new();
+            for (&generation, tree) in &pinned_trees {
+                namespace
+                    .gc_mark_tree(tree, &mut live, &mut visited, options.max_objects, None)
+                    .await?;
+                let old =
+                    self.view(namespace.frozen_with_pin(tree.clone(), transaction.reader_pin()));
+                let route_prefix = format!("{}~inode:", self.prefix);
+                for entry in namespace
+                    .tree_inventory(tree, &route_prefix, options.max_objects)
+                    .await?
+                {
+                    let route = entry.key.strip_prefix(&self.prefix).ok_or(Error::Invalid)?;
+                    crate::crypto::naming::route_hmac(route).ok_or(Error::Invalid)?;
+                    let (id, _) = route
+                        .strip_prefix("~inode:")
+                        .and_then(|route| route.split_once(':'))
+                        .ok_or(Error::Invalid)?;
+                    let id = *uuid::Uuid::parse_str(id)
+                        .map_err(|_| Error::Invalid)?
+                        .as_bytes();
+                    pinned_inodes.entry(id).or_insert(generation);
+                    if !inode_revisions.insert((id, entry.etag)) {
                         continue;
                     }
-                    for snapshot in old.read_snapshot_catalog().await?.catalog.snapshots {
-                        if let Some(existing) = protected_snapshots.get(&snapshot.id) {
-                            if existing.tree != snapshot.tree
-                                || existing.generation != snapshot.generation
-                                || existing.root != snapshot.root
-                            {
-                                return Err(Error::Invalid);
-                            }
-                            continue;
-                        }
-                        namespace
-                            .gc_mark_tree(
-                                &snapshot.tree,
-                                &mut live,
-                                &mut visited,
-                                options.max_objects,
-                                None,
-                            )
-                            .await?;
-                        if protected_snapshots.len() >= options.max_objects {
-                            return Err(Error::TooLarge);
-                        }
-                        protected_snapshots.insert(snapshot.id, snapshot);
+                    let loaded = old.load(id).await?;
+                    pinned_packs.extend(old.file_gc_summary(&loaded, false).await?.0.into_keys());
+                    if inode_revisions.len() > options.max_objects
+                        || pinned_packs.len() > options.max_objects
+                    {
+                        return Err(Error::TooLarge);
                     }
                 }
+                catalogs.push(tree);
             }
+            for (_, record) in &history {
+                if record.generation >= expired_before
+                    && let Some(tree) = &record.tree
+                {
+                    catalogs.push(tree);
+                }
+            }
+            for tree in catalogs {
+                let old =
+                    self.view(namespace.frozen_with_pin(tree.clone(), transaction.reader_pin()));
+                let revision = old.store.head_etag(&old.snapshot_catalog_name()).await?;
+                if !catalog_versions.insert(revision) {
+                    continue;
+                }
+                for snapshot in old.read_snapshot_catalog().await?.catalog.snapshots {
+                    if let Some(existing) = protected_snapshots.get(&snapshot.id) {
+                        if existing.tree != snapshot.tree
+                            || existing.generation != snapshot.generation
+                            || existing.root != snapshot.root
+                        {
+                            return Err(Error::Invalid);
+                        }
+                        continue;
+                    }
+                    namespace
+                        .gc_mark_tree(
+                            &snapshot.tree,
+                            &mut live,
+                            &mut visited,
+                            options.max_objects,
+                            None,
+                        )
+                        .await?;
+                    if protected_snapshots.len() >= options.max_objects {
+                        return Err(Error::TooLarge);
+                    }
+                    protected_snapshots.insert(snapshot.id, snapshot);
+                }
+            }
+            let protected_snapshot_trees: BTreeSet<_> = protected_snapshots
+                .values()
+                .map(|snapshot| snapshot.tree.id)
+                .collect();
             let protected_generations: BTreeSet<_> =
                 protected_snapshots.values().map(|s| s.generation).collect();
             let mut job_budget = 64;
@@ -670,7 +716,12 @@ impl Volume {
                         report.retained_roots += 1;
                     }
                 } else {
+                    keep.retired_snapshots.clear();
                     for tree in &record.retired_snapshots {
+                        if protected_snapshot_trees.contains(&tree.id) {
+                            keep.retired_snapshots.push(tree.clone());
+                            continue;
+                        }
                         namespace
                             .gc_mark_tree(
                                 tree,
@@ -681,8 +732,9 @@ impl Volume {
                             )
                             .await?;
                     }
-                    keep.retired_snapshots.clear();
-                    if let Some(tree) = &record.tree {
+                    if pinned_trees.contains_key(&record.generation) {
+                        report.retained_roots += usize::from(record.tree.is_some());
+                    } else if let Some(tree) = &record.tree {
                         namespace
                             .gc_mark_tree(
                                 tree,
@@ -694,7 +746,9 @@ impl Volume {
                             .await?;
                         report.expired_roots += 1;
                     }
-                    keep.tree = None;
+                    if !pinned_trees.contains_key(&record.generation) {
+                        keep.tree = None;
+                    }
                     keep.deaths.clear();
                     for death in &record.deaths {
                         let shared = view
@@ -710,8 +764,8 @@ impl Volume {
                                 .range(death.birth..=record.generation)
                                 .next()
                                 .is_some();
-                        if snapshot {
-                            report.snapshot_protected_packs += 1;
+                        if snapshot || pinned_packs.contains(&death.pack) {
+                            report.snapshot_protected_packs += usize::from(snapshot);
                             keep.deaths.push(death.clone());
                         } else {
                             // The table is checked again by a CAS before sealing.
@@ -721,8 +775,17 @@ impl Volume {
                             // Revived packs acquire a new death record later.
                         }
                     }
-                    prune.extend(record.unlinked.iter().cloned());
-                    keep.unlinked.clear();
+                    keep.unlinked.retain(|event| {
+                        if pinned_inodes
+                            .get(&event.inode)
+                            .is_some_and(|g| *g <= record.generation)
+                        {
+                            true
+                        } else {
+                            prune.push(event.clone());
+                            false
+                        }
+                    });
                 }
                 if keep.tree.is_some()
                     || !keep.deaths.is_empty()
@@ -741,6 +804,7 @@ impl Volume {
             }
             if retained.len() == history.len()
                 && report.expired_roots == 0
+                && expired_pins.is_empty()
                 && packs.is_empty()
                 && prune.is_empty()
                 && keys.is_empty()
@@ -773,14 +837,11 @@ impl Volume {
             if let Some(scan) = &root.gc.scanning {
                 keys.insert(namespace.gc_key("scans", scan));
             }
-            if keys.len() > options.max_objects {
+            if keys.len().saturating_add(expired_pins.len()) > options.max_objects {
                 return Err(Error::TooLarge);
             }
-            // A second collector must not advance the floor behind an active
-            // client. Only generations strictly older than every pin expire.
-            let new_floor = root.gc.floor.max(expired_before);
             if namespace
-                .gc_install(&root, &fresh_etag, &retained, &keys, new_floor)
+                .gc_install(&root, &fresh_etag, &retained, &keys, &expired_pins)
                 .await?
             {
                 deleted_total += namespace.gc_resume(options.max_objects).await?;

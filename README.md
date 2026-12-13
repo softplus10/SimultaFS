@@ -204,7 +204,7 @@ The current storage schema intentionally breaks compatibility with previous volu
 
 Filenames are fixed as UTF-8 (1–255 bytes) and inode kinds are fixed to regular
 files, directories and symlinks (no FIFO/socket/device `mknod` kinds). Earlier
-experimental versions (header v1–v11, inode v1–v14, namespace v1–v5,
+experimental versions (header v1–v11, inode v1–v14, namespace v1–v6,
 file-index v1–v4, snapshot catalog v1–v3) remain rejected. Future format additions should prefer
 forward-compatible `Extension` records, new algorithm IDs, versioned frames or
 separate reserved object namespaces, and any breaking version bump requires a

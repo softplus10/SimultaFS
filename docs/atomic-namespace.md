@@ -68,7 +68,7 @@ Root and B+Tree pages use the volume AEAD and an HKDF-SHA256 key with filesystem
 salt and purpose `SimultaFS/v1/namespace`. AAD binds the namespace schema,
 filesystem ID, physical object name, algorithm and nonce. Canonical Postcard frames
 are `SMTFSNSE`/`SMTFSNPE` for encrypted envelopes and `SMTFSNSR`/`SMTFSNSP`
-for plaintext payloads, all version 6. Root payload contains a u64 generation,
+for plaintext payloads, all version 7. Root payload contains a u64 generation,
 optional page reference, recent commit UUIDs and encrypted GC state (active/sealed history, scan checkpoint, deletion manifest, collector ownership, control revision, reader registrations and minimum accepted generation). A reference has a UUID and u32
 encoded plaintext length. Leaves contain the canonical ciphertext for nonempty revisions up to 4 KiB;
 UUID and length remain their logical identity, even without an external object.
@@ -76,7 +76,7 @@ Larger values and zero-length generic records use external revisions. Cache miss
 resolve embedded bytes from the exact pinned tree; they never assume a duplicate
 object exists. Preupload records compact values locally and uploads only spills.
 GC marks external objects only for external entries, while retaining all referenced
-pages from live/snapshot roots. Header v12/namespace v6 reject copy-based readers.
+pages from live/snapshot roots. Header v12/namespace v7 reject copy-based readers.
 Pages are sorted leaves of logical-key/revision pairs
 or sorted branches of first/last key bounds, child height and page references.
 Inode routes sort by stable birth-group/ID rather than hashed keys. Child ranges,
@@ -191,7 +191,7 @@ its historical catalog entry.
 
 File fsync publishes inode, new index pages and logical retirement in one root CAS.
 Header/keyslot administration remains a separate mutable header path. Physical
-reclamation uses root-CAS reader fences and retained histories for committed
+reclamation uses per-client reader pins, root-CAS deletion fences and retained histories for committed
 retirements. Offline orphan collection still requires every client, reader,
 uploader and administrator to stop. A fixed age grace period alone cannot fence
 a suspended writer. Content generations and trees, rather than heartbeat-only

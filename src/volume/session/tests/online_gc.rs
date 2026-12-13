@@ -98,6 +98,30 @@ async fn online_gc_reclaims_retired_versions_but_keeps_open_baselines() {
 }
 
 #[tokio::test]
+async fn an_old_pin_keeps_its_packs_but_releases_newer_retired_packs() {
+    let server = Server::new();
+    let v = volume(&server).await;
+    let a = v.create(v.root, "a", FILE).await.unwrap().body.id;
+    write(&v, &server, a, 11).await;
+    let old_a = packs(&v, a).await;
+    let mut open = v.file(v.load(a).await.unwrap(), &server.cache).unwrap();
+
+    let b = v.create(v.root, "b", FILE).await.unwrap().body.id;
+    write(&v, &server, b, 21).await;
+    let old_b = packs(&v, b).await;
+    write(&v, &server, a, 12).await;
+    write(&v, &server, b, 22).await;
+    v.collect_garbage_online(true).await.unwrap();
+
+    assert!(!exists(&server, &v, &old_b));
+    assert!(exists(&server, &v, &old_a));
+    assert_eq!(open.read(0, 8192).await.unwrap(), vec![11; 8192]);
+    drop(open);
+    v.collect_garbage_online(true).await.unwrap();
+    assert!(!exists(&server, &v, &old_a));
+}
+
+#[tokio::test]
 async fn open_indexed_reader_resolves_private_pages_from_its_pinned_tree() {
     let server = Server::new();
     let v = volume(&server).await;

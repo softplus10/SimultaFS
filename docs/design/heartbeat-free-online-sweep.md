@@ -1,6 +1,6 @@
 # Online sweep without client heartbeats
 
-Use an explicit online sweep to reclaim retired objects and abandoned uploads.
+This proposal extends the reader-pin collector to reclaim abandoned uploads online.
 The root CAS orders publication against reclamation. Reader protection needs its
 own lifetime rule because a FUSE file handle or mapping can remain open without
 issuing requests.
@@ -41,8 +41,8 @@ or loses ownership. A worker lease can limit duplicate LIST work.
 
 ## Protect open handles and snapshots
 
-Current reader leases preserve pinned views, including unlinked open files and
-mappings. Upload generations fence publication. They do not protect a read
+Current per-client pin objects preserve pinned views through renewable leases,
+including unlinked open files and mappings. Upload generations fence publication. They do not protect a read
 already using an older root.
 
 To preserve indefinitely idle handles without periodic renewal, use durable

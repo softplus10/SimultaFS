@@ -1,6 +1,6 @@
 # Online garbage collection
 
-Header v12, inode v15, namespace v6, file-index page v5 and snapshot catalog v4
+Header v12, inode v15, namespace v7, file-index page v5 and snapshot catalog v4
 form a breaking protocol change. All clients of a volume must use this version.
 Old headers are rejected before opening metadata. This PR does not convert an
 existing volume or change the local-only migration tool.
@@ -106,32 +106,37 @@ restored inode. A current nonempty set cancels an old death; a later last releas
 records another death. GC first seals empty sharing records through OCC in batches of up to 256, so
 a late revival either wins that CAS or fails before publishing its inode.
 
-## Readers and suspended writers
+## Reader pins and suspended writers
 
-An encrypted root registration holds each client's oldest pinned generation and
-a renewable lease. Transactions, loaded inode baselines, frozen views and durable
-local namespace workspaces retain generation guards. File sessions additionally
-hold their opening guard across refreshes, preserving unlinked-open-file data.
-GC retains all roots at or above every active client's low watermark, including
-the snapshot catalogs visible in those retained roots. Deleting a snapshot name
-therefore does not invalidate an already opened snapshot view.
+The encrypted root registers client identities. Each client publishes an
+encrypted `namespace/pins/<uuid>` object containing the exact committed roots
+it holds and a lease expiry. A heartbeat uses a conditional PUT on that object
+every 30 seconds. Root registration and release use CAS. Transactions, loaded
+inode baselines, frozen views and durable local namespace workspaces hold pins.
+File sessions keep their opening pin across refreshes, including for open
+unlinked files and mappings.
 
-Clients renew every 30 seconds. An explicitly released idle registration stays
-released; a heartbeat never creates a new identity. Idle watermarks use the fresh
-root, and administrative errors as well as successes release unused registrations. A registration lasts 180 seconds, local operations
-stop after 120 seconds without successful renewal, and GC adds a further 30-second
-margin before removing a registration. Hosts must have clocks synchronized within
-30 seconds and must not step wall clocks forward across the lease window. A
-client suspended past its local deadline returns `ESTALE` and must remount; it
-cannot renew its old identity. Root CAS fences an in-flight stale publication,
-and rebase checks registration membership before reusing any preparation. Data
-reads check the lease before and after network I/O. A heartbeat does not hold a
-namespace admission lock or block readers whose roots satisfy its new floor.
+The collector raises the root's pin admission floor to the captured generation
+in the same CAS that seals the scan inputs. Clients publish a new pin before
+checking that floor. A pin admitted before the scan is visible in its captured
+registry. Clients that lose the race retry using a current root. New pins
+admitted while the scan runs select the captured tree or a later commit.
 
-Closed handles release their local guards. Their remote low watermark advances
-on the next renewal; a crashed client's registration can delay collection for
-about 3.5 minutes. There are at most 128 simultaneous registrations in a root.
-Long-lived open files and stale pinned views deliberately retain more history.
+A pin lasts 180 seconds. Local operations stop after 120 seconds without a
+successful renewal. The collector waits a further 30 seconds past remote
+expiry before removing a registration. Hosts must keep wall clocks within
+30 seconds of each other. A suspended client past its local deadline returns
+`ESTALE` and must remount. It cannot renew its old pin. Reads check the deadline,
+and commit rebase checks client membership in the current root.
+
+Closed handles release their local pins. The next renewal drops those trees
+from the pin object. GC marks the exact pinned trees and traces their inode
+revisions and extent indexes to identify the packs they still reference.
+An old handle can keep the tree it reads available while intervening retired
+roots and unrelated packs are collected. Snapshot views hold their opening
+catalog through a pin. Explicit snapshots are also protected by the current
+catalog. Active pin renewals can extend the elected worker's lease using the
+same pin object.
 
 ## Collection and restart
 
@@ -153,7 +158,7 @@ Long-lived open files and stale pinned views deliberately retain more history.
    changed collector checkpoint still prevents installation. The captured live,
    retained and snapshot trees protect all old sources usable by future writers;
    new uploads have fresh UUIDs. Every rebase, including after backoff, validates
-   client membership and the floor before reusing those sources.
+   the reader lease and client membership before reusing those sources.
 4. Delete only the UUID objects named by that installed plan, with at most four
    requests in flight. Ordinary writers preserve the pending-manifest pointer.
    A failed or killed collector leaves the manifest for the next `--delete` run.
@@ -177,19 +182,16 @@ old metadata trees, including if a later phase fails. Deleting those snapshots c
 subsequently reclaim their packs online. Online GC adds no Drive-flush durability guarantee
 to a gateway which acknowledges its local durable cache before remote upload.
 
-The [epoch-based sweep proposal](design/heartbeat-free-online-sweep.md) describes
-the publication and reader changes needed to retire periodic reader renewals.
+The [upload generation sealing proposal](design/heartbeat-free-online-sweep.md)
+describes how a future protocol could also sweep abandoned uploads online.
 
 ### Gateways with delayed writeback
 
-Reader heartbeats update `namespace/root` every 30 seconds. An idle-only
-60-second writeback timer can therefore keep the mutable root dirty indefinitely,
-even after user writes stop. A gateway used for remote backup must flush this
-object by a maximum dirty age while it is still being updated. Gateway patches,
-builds and their regression checks are maintained in the independent
+Periodic reader renewals update each client's pin object. The root register
+still carries content commits, client admission and release, and collection
+checkpoints. Durable remote backup depends on the gateway flushing those
+objects. Gateway patches and regression checks are maintained in the independent
 [rclone-s3-gateway repository](https://github.com/softplus10/rclone-s3-gateway).
-This filesystem PR does not deploy or reconfigure a gateway. All clients must
-still share one strongly conditional, crash-durable endpoint.
 
 ## Validation
 

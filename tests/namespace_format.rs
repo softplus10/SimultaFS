@@ -178,40 +178,18 @@ fn rejects_copy_based_namespace_versions_before_reading_canonical_values() {
 #[test]
 fn reader_fences_reject_invalid_floors_and_duplicate_client_identities() {
     use simultafs::format::gc::{Client, State};
-    let client = Client {
-        id: [3; 16],
-        generation: 1,
-        expires: 1000,
-    };
+    let client = Client { id: [3; 16] };
     for gc in [
         State {
             floor: 2,
             ..Default::default()
         },
         State {
-            clients: vec![client.clone(), client.clone()],
+            clients: vec![client.clone(), client],
             ..Default::default()
         },
         State {
-            clients: vec![Client {
-                id: [0; 16],
-                ..client.clone()
-            }],
-            ..Default::default()
-        },
-        State {
-            clients: vec![Client {
-                generation: 2,
-                ..client.clone()
-            }],
-            ..Default::default()
-        },
-        State {
-            floor: 1,
-            clients: vec![Client {
-                generation: 0,
-                ..client
-            }],
+            clients: vec![Client { id: [0; 16] }],
             ..Default::default()
         },
     ] {

@@ -12,8 +12,13 @@ pub const CLOCK_MARGIN: u64 = 30;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Client {
     pub id: [u8; 16],
-    pub generation: u64,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Pin {
     pub expires: u64,
+    pub worker_expires: u64,
+    #[serde(deserialize_with = "codec::bounded::<_, _, MAX_ITEMS>")]
+    pub roots: Vec<(u64, Option<Reference>)>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Worker {
@@ -31,6 +36,7 @@ pub struct State {
     pub worker: Option<Worker>,
     pub last_collection: u64,
     pub pending: Option<Reference>,
+    /// Minimum generation for admitting a new pin. Existing pins can be older.
     pub floor: u64,
     #[serde(deserialize_with = "codec::bounded::<_, _, MAX_CLIENTS>")]
     pub clients: Vec<Client>,
@@ -100,11 +106,7 @@ impl State {
         }
         let mut ids = std::collections::BTreeSet::new();
         for c in &self.clients {
-            if c.id == [0; 16]
-                || c.generation < self.floor
-                || c.generation > generation
-                || !ids.insert(c.id)
-            {
+            if c.id == [0; 16] || !ids.insert(c.id) {
                 return Err(FormatError::Invalid("GC client fence"));
             }
         }
@@ -136,3 +138,4 @@ record!(History, b"SMTFSGCH");
 record!(SharedPack, b"SMTFSGCS");
 record!(Deletions, b"SMTFSGCD");
 record!(ReleaseJob, b"SMTFSGCJ");
+record!(Pin, b"SMTFSGPN");

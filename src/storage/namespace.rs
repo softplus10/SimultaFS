@@ -918,9 +918,7 @@ impl NamespaceStore {
                     return Ok(true);
                 }
                 self.validate_client(&snapshot.root)?;
-                if transaction.snapshot.root.generation < snapshot.root.gc.floor {
-                    return Ok(false);
-                }
+
                 if !self.inner.base.root_cas_conflicts_are_definitive()
                     && snapshot
                         .root
@@ -948,9 +946,7 @@ impl NamespaceStore {
                         return Ok(true);
                     }
                     self.validate_client(&snapshot.root)?;
-                    if transaction.snapshot.root.generation < snapshot.root.gc.floor {
-                        return Ok(false);
-                    }
+
                     if !self.inner.base.root_cas_conflicts_are_definitive()
                         && snapshot
                             .root
@@ -1110,6 +1106,14 @@ impl NamespaceStore {
             snapshot = self.snapshot("maintenance").await?;
         }
         let mut marked = BTreeSet::from([self.root_key()]);
+        marked.extend(
+            snapshot
+                .root
+                .gc
+                .clients
+                .iter()
+                .map(|client| self.pin_key(client.id)),
+        );
         for (reference, _) in self.gc_history(&snapshot.root, usize::MAX).await? {
             marked.insert(self.gc_key("history", &reference));
         }
