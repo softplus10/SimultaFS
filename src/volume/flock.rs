@@ -2,18 +2,23 @@
 use super::{Error, Result, Volume};
 use crate::{
     crypto,
-    format::codec,
-    storage::{ObjectStore, s3::PutResult},
+    format::{
+        codec,
+        gc::{CLOCK_MARGIN, LEASE_SECONDS},
+        namespace::FlockLease,
+    },
+    storage::{ObjectStore, namespace::Transaction, s3::PutResult},
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 type Id = [u8; 16];
-const LEASE_SECONDS: u64 = 90;
-const CLOCK_MARGIN: u64 = 5;
 const MAX_SHARED: usize = 64;
 const MAX_RECORD: usize = 4096;
 pub const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(20);
@@ -77,11 +82,6 @@ impl FileLocks {
     }
 }
 
-#[derive(Deserialize, Serialize)]
-struct Lease {
-    expires: u64,
-}
-
 fn now() -> Result<u64> {
     Ok(SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -130,11 +130,11 @@ async fn put<T: Serialize>(
 }
 
 const FILE_MAGIC: &[u8; 8] = b"SMTFSFLK";
-const LEASE_MAGIC: &[u8; 8] = b"SMTFSFLS";
 
 pub struct LockSession {
     volume: Arc<Volume>,
     id: Id,
+    started: AtomicBool,
 }
 
 impl LockSession {
@@ -142,131 +142,120 @@ impl LockSession {
         Ok(Self {
             volume,
             id: crypto::random_uuid()?,
+            started: AtomicBool::new(false),
         })
     }
 
-    async fn update_lease(&self, require_existing: bool) -> Result<()> {
-        let id = self.id;
-        self.volume
-            .flock_transaction(|v| async move {
-                let key = key(&v.prefix, "sessions", id);
-                let existing = read::<Lease>(&*v.store, &key, LEASE_MAGIC).await?;
-                let clock = now()?;
-                if existing
-                    .as_ref()
-                    .is_some_and(|(lease, _)| lease.expires <= clock.saturating_add(CLOCK_MARGIN))
-                    || (require_existing && existing.is_none())
-                {
-                    return Err(Error::LockLost);
-                }
-                let expires = clock.checked_add(LEASE_SECONDS).ok_or(Error::TooLarge)?;
-                put(
-                    &*v.store,
-                    &key,
-                    LEASE_MAGIC,
-                    &Lease { expires },
-                    existing.as_ref().map(|(_, tag)| tag.as_str()),
-                )
-                .await
-            })
-            .await
-    }
-
     pub async fn heartbeat(&self) -> Result<()> {
-        self.update_lease(true).await
-    }
-
-    pub fn check_file_usable(&self, inode: Id) -> Result<()> {
-        self.volume.check_file_usable(inode)
+        let namespace = self.volume.store.namespace_store().ok_or(Error::Invalid)?;
+        let renewed = namespace
+            .update_flock_leases(|leases, clock| {
+                let expires = clock.saturating_add(LEASE_SECONDS);
+                let before = leases.len();
+                leases.retain(|lease| lease.expires.saturating_add(CLOCK_MARGIN) > clock);
+                let renewed = leases
+                    .iter_mut()
+                    .find(|lease| {
+                        lease.session == self.id
+                            && lease.expires > clock.saturating_add(CLOCK_MARGIN)
+                    })
+                    .is_some_and(|lease| {
+                        lease.expires = lease.expires.max(expires);
+                        true
+                    });
+                (renewed, renewed || leases.len() != before)
+            })
+            .await?;
+        if renewed {
+            Ok(())
+        } else {
+            Err(Error::LockLost)
+        }
     }
 
     pub async fn try_acquire(&self, inode: Id, mode: LockMode) -> Result<Option<Grant>> {
         let id = self.id;
         let grant = crypto::random_uuid()?;
-        self.volume
-            .flock_transaction(|v| async move {
-                let file_key = key(&v.prefix, "inodes", inode);
-                let (mut locks, tag) = read::<FileLocks>(&*v.store, &file_key, FILE_MAGIC)
-                    .await?
-                    .map_or((FileLocks::default(), None), |(value, tag)| {
-                        (value, Some(tag))
-                    });
-                let clock = now()?;
-                let mut sessions = std::collections::BTreeMap::new();
-                for holder in locks.exclusive.iter().chain(&locks.shared) {
-                    if let std::collections::btree_map::Entry::Vacant(entry) =
-                        sessions.entry(holder.session)
+        let started = self.started.load(Ordering::Acquire);
+        let result =
+            self.volume
+                .flock_transaction(|v, tx| async move {
+                    let file_key = key(&v.prefix, "inodes", inode);
+                    let (mut locks, tag) = read::<FileLocks>(&*v.store, &file_key, FILE_MAGIC)
+                        .await?
+                        .map_or((FileLocks::default(), None), |(value, tag)| {
+                            (value, Some(tag))
+                        });
+                    let clock = now()?;
+                    let mut sessions = std::collections::BTreeMap::new();
+                    for holder in locks.exclusive.iter().chain(&locks.shared) {
+                        if let std::collections::btree_map::Entry::Vacant(entry) =
+                            sessions.entry(holder.session)
+                        {
+                            let lease = tx.flock_lease(holder.session)?;
+                            entry.insert(lease.is_some_and(|expires| {
+                                expires.saturating_add(CLOCK_MARGIN) > clock
+                            }));
+                        }
+                    }
+                    if locks
+                        .exclusive
+                        .is_some_and(|holder| !sessions[&holder.session])
                     {
-                        let lease = read::<Lease>(
-                            &*v.store,
-                            &key(&v.prefix, "sessions", holder.session),
-                            LEASE_MAGIC,
-                        )
-                        .await?;
-                        entry.insert(lease.is_some_and(|(lease, _)| {
-                            lease.expires.saturating_add(CLOCK_MARGIN) > clock
-                        }));
+                        locks.exclusive = None;
                     }
-                }
-                if locks
-                    .exclusive
-                    .is_some_and(|holder| !sessions[&holder.session])
-                {
-                    locks.exclusive = None;
-                }
-                locks.shared.retain(|holder| sessions[&holder.session]);
-                if locks.exclusive.is_some()
-                    || (mode == LockMode::Exclusive && !locks.shared.is_empty())
-                {
-                    return Ok(None);
-                }
-                if locks.shared.len() == MAX_SHARED {
-                    return Err(std::io::Error::from_raw_os_error(libc::ENOLCK).into());
-                }
-                let session_key = key(&v.prefix, "sessions", id);
-                match read::<Lease>(&*v.store, &session_key, LEASE_MAGIC).await? {
-                    Some((lease, _)) if lease.expires <= clock.saturating_add(CLOCK_MARGIN) => {
-                        return Err(Error::LockLost);
+                    locks.shared.retain(|holder| sessions[&holder.session]);
+                    if locks.exclusive.is_some()
+                        || (mode == LockMode::Exclusive && !locks.shared.is_empty())
+                    {
+                        return Ok(None);
                     }
-                    None => {
-                        put(
-                            &*v.store,
-                            &session_key,
-                            LEASE_MAGIC,
-                            &Lease {
+                    if locks.shared.len() == MAX_SHARED {
+                        return Err(std::io::Error::from_raw_os_error(libc::ENOLCK).into());
+                    }
+                    match tx.flock_lease(id)? {
+                        Some(expires) if expires <= clock.saturating_add(CLOCK_MARGIN) => {
+                            return Err(Error::LockLost);
+                        }
+                        None if started => return Err(Error::LockLost),
+                        None => tx.create_flock_lease(
+                            FlockLease {
+                                session: id,
                                 expires: clock.checked_add(LEASE_SECONDS).ok_or(Error::TooLarge)?,
                             },
-                            None,
-                        )
-                        .await?;
+                            clock.saturating_sub(CLOCK_MARGIN),
+                        ),
+                        _ => {}
                     }
-                    _ => {}
-                }
-                if locks.shared.is_empty() {
-                    locks.epoch = locks.epoch.checked_add(1).ok_or(Error::TooLarge)?;
-                }
-                let holder = Holder { session: id, grant };
-                match mode {
-                    LockMode::Shared => locks.shared.push(holder),
-                    LockMode::Exclusive => locks.exclusive = Some(holder),
-                }
-                put(&*v.store, &file_key, FILE_MAGIC, &locks, tag.as_deref()).await?;
-                Ok(Some(Grant {
-                    fence: WriteFence {
-                        inode,
-                        session: id,
-                        grant,
-                        epoch: locks.epoch,
-                    },
-                    mode,
-                }))
-            })
-            .await
+                    if locks.shared.is_empty() {
+                        locks.epoch = locks.epoch.checked_add(1).ok_or(Error::TooLarge)?;
+                    }
+                    let holder = Holder { session: id, grant };
+                    match mode {
+                        LockMode::Shared => locks.shared.push(holder),
+                        LockMode::Exclusive => locks.exclusive = Some(holder),
+                    }
+                    put(&*v.store, &file_key, FILE_MAGIC, &locks, tag.as_deref()).await?;
+                    Ok(Some(Grant {
+                        fence: WriteFence {
+                            inode,
+                            session: id,
+                            grant,
+                            epoch: locks.epoch,
+                        },
+                        mode,
+                    }))
+                })
+                .await?;
+        if result.is_some() {
+            self.started.store(true, Ordering::Release);
+        }
+        Ok(result)
     }
 
     pub async fn validate(&self, grant: Grant) -> Result<()> {
         self.volume
-            .flock_transaction(|v| async move {
+            .flock_transaction(|v, _| async move {
                 v.check_write_fence(grant.fence.inode, Some(grant.fence))
                     .await
             })
@@ -274,42 +263,36 @@ impl LockSession {
     }
 
     pub async fn close(&self) -> Result<()> {
-        let id = self.id;
-        self.volume
-            .flock_transaction(|v| async move {
-                let session_key = key(&v.prefix, "sessions", id);
-                if let Some((_, tag)) = read::<Lease>(&*v.store, &session_key, LEASE_MAGIC).await? {
-                    v.store.delete_checked(&session_key, &tag).await?;
-                }
-                Ok(())
+        let namespace = self.volume.store.namespace_store().ok_or(Error::Invalid)?;
+        namespace
+            .update_flock_leases(|leases, clock| {
+                let before = leases.len();
+                leases.retain(|lease| {
+                    lease.session != self.id && lease.expires.saturating_add(CLOCK_MARGIN) > clock
+                });
+                ((), leases.len() != before)
             })
-            .await
+            .await?;
+        Ok(())
     }
 
     #[cfg(test)]
     pub(crate) async fn expire_for_test(&self) -> Result<()> {
-        let id = self.id;
-        self.volume
-            .flock_transaction(|v| async move {
-                let session_key = key(&v.prefix, "sessions", id);
-                let (_, tag) = read::<Lease>(&*v.store, &session_key, LEASE_MAGIC)
-                    .await?
-                    .ok_or(Error::Missing)?;
-                put(
-                    &*v.store,
-                    &session_key,
-                    LEASE_MAGIC,
-                    &Lease { expires: 0 },
-                    Some(&tag),
-                )
-                .await
+        let namespace = self.volume.store.namespace_store().ok_or(Error::Invalid)?;
+        namespace
+            .update_flock_leases(|leases, _| {
+                let Some(lease) = leases.iter_mut().find(|lease| lease.session == self.id) else {
+                    return (Err(Error::Missing), false);
+                };
+                lease.expires = 0;
+                (Ok(()), true)
             })
-            .await
+            .await?
     }
 
     pub async fn release(&self, grant: Grant) -> Result<()> {
         self.volume
-            .flock_transaction(|v| async move {
+            .flock_transaction(|v, _| async move {
                 let file_key = key(&v.prefix, "inodes", grant.fence.inode);
                 if let Some((mut locks, tag)) =
                     read::<FileLocks>(&*v.store, &file_key, FILE_MAGIC).await?
@@ -328,13 +311,13 @@ impl Volume {
     // A local WAL overlay cannot elect a remote owner or renew a lease.
     async fn flock_transaction<T, F, Fut>(&self, operation: F) -> Result<T>
     where
-        F: Fn(Arc<Self>) -> Fut,
+        F: Fn(Arc<Self>, Arc<Transaction>) -> Fut,
         Fut: std::future::Future<Output = Result<T>>,
     {
         let namespace = self.store.namespace_store().ok_or(Error::Invalid)?;
         for _ in 0..super::CAS_ATTEMPTS {
             let tx = namespace.begin().await?;
-            let value = operation(Arc::new(self.view(tx.clone()))).await?;
+            let value = operation(Arc::new(self.view(tx.clone())), tx.clone()).await?;
             if namespace.commit(&tx).await? {
                 return Ok(value);
             }
@@ -354,13 +337,11 @@ impl Volume {
             return Err(Error::Invalid);
         }
         let file_key = key(&self.prefix, "inodes", inode);
-        let session_key = key(&self.prefix, "sessions", fence.session);
         let locks = read::<FileLocks>(&*self.store, &file_key, FILE_MAGIC).await?;
-        let lease = read::<Lease>(&*self.store, &session_key, LEASE_MAGIC).await?;
+        let expires = self.store.flock_lease(fence.session)?;
+        let deadline = now()?.saturating_add(CLOCK_MARGIN);
         if !locks.is_some_and(|(locks, _)| locks.holds(fence))
-            || !lease.is_some_and(|(lease, _)| {
-                now().is_ok_and(|clock| clock.saturating_add(CLOCK_MARGIN) < lease.expires)
-            })
+            || expires.is_none_or(|expires| expires <= deadline)
         {
             return Err(Error::LockLost);
         }

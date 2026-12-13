@@ -538,6 +538,7 @@ async fn an_unresolved_put_still_fails_closed_after_its_receipt_window_expires()
         tree: None,
         recent: (1u128..=256).map(u128::to_le_bytes).collect(),
         gc: n.gc_root().await.unwrap().0.gc,
+        flock_leases: Vec::new(),
     };
     let bytes = crate::format::namespace::seal(
         &SecretKey::from_bytes([2; 32]),
@@ -693,6 +694,7 @@ async fn sweep_rejects_a_shared_page_before_listing_or_deleting_candidates() {
         tree: Some(reference),
         recent: vec![],
         gc: Default::default(),
+        flock_leases: Vec::new(),
     };
     let bytes = wire::seal(
         &SecretKey::from_bytes([2; 32]),
@@ -1412,6 +1414,7 @@ async fn sparse_tree(groups: &[(usize, usize)]) -> (Arc<Memory>, NamespaceStore,
         tree: Some(r),
         recent: vec![],
         gc: Default::default(),
+        flock_leases: Vec::new(),
     };
     let etag = m.head_etag("unit/namespace/root").await.unwrap();
     m.put(

@@ -1223,10 +1223,8 @@ pub trait Filesystem: Send + Sync + 'static {
         reply.error(Errno::ENOSYS);
     }
 
-    /// Cancel a pending request. Return true when the request was found.
-    fn interrupt(&self, _unique: RequestId) -> bool {
-        false
-    }
+    /// Notify the filesystem of cancellation. Any reply goes to the original request.
+    fn interrupt(&self, _unique: RequestId) {}
 
     /// Map block index within file to block index within device.
     /// Note: This makes sense only for block device backed filesystems mounted

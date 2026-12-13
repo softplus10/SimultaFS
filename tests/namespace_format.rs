@@ -17,6 +17,7 @@ fn namespace_envelopes_authenticate_context_and_reject_tampering() {
         tree: None,
         recent: vec![],
         gc: Default::default(),
+        flock_leases: Vec::new(),
     }
     .encode()
     .unwrap();
@@ -45,6 +46,7 @@ fn root_history_is_bounded_unique_and_matches_generation() {
         tree: Some(reference()),
         recent: vec![[1; 16], [2; 16]],
         gc: Default::default(),
+        flock_leases: Vec::new(),
     };
     assert!(Root::decode(&root.encode().unwrap()).is_ok());
     for root in [
@@ -165,6 +167,7 @@ fn rejects_older_namespace_versions_before_reading_canonical_values() {
         tree: None,
         recent: vec![],
         gc: Default::default(),
+        flock_leases: Vec::new(),
     };
     for version in 1..simultafs::format::namespace::VERSION {
         let mut bytes = root.encode().unwrap();
@@ -196,6 +199,7 @@ fn gc_control_rejects_invalid_floors_and_worker_identities() {
             tree: None,
             recent: vec![[1; 16]],
             gc,
+            flock_leases: Vec::new(),
         };
         assert!(Root::decode(&root.encode().unwrap()).is_err());
     }

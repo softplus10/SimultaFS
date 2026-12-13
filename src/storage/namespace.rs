@@ -25,6 +25,13 @@ fn stale_view() -> std::io::Error {
 }
 
 const ATTEMPTS: usize = 64;
+
+fn flock_lease(leases: &[wire::FlockLease], session: [u8; 16]) -> Option<u64> {
+    leases
+        .binary_search_by_key(&session, |lease| lease.session)
+        .ok()
+        .map(|index| leases[index].expires)
+}
 const MAX_READS: usize = 4096;
 const MAX_WRITES: usize = 1024;
 const MAX_INVENTORY: usize = 100_000;
@@ -134,6 +141,8 @@ struct Value {
 #[derive(Clone, Default)]
 struct Staging {
     reads: BTreeMap<String, Option<Reference>>,
+    flock_reads: BTreeMap<[u8; 16], Option<u64>>,
+    flock_create: Option<(wire::FlockLease, u64)>,
     writes: BTreeMap<String, Option<Arc<Value>>>,
     bytes: usize,
     full_scan: bool,
@@ -162,6 +171,9 @@ pub struct Transaction {
     workspace: bool,
 }
 impl Transaction {
+    pub(crate) fn create_flock_lease(&self, lease: wire::FlockLease, clock: u64) {
+        self.stage.lock().unwrap().flock_create = Some((lease, clock));
+    }
     pub(crate) fn is_workspace(&self) -> bool {
         self.workspace
     }
@@ -206,6 +218,20 @@ impl Transaction {
     }
 }
 impl NamespaceStore {
+    pub(crate) async fn update_flock_leases<T>(
+        &self,
+        mut change: impl FnMut(&mut Vec<wire::FlockLease>, u64) -> (T, bool),
+    ) -> Result<T> {
+        for _ in 0..ATTEMPTS {
+            let snapshot = self.snapshot("flock_control").await?;
+            let mut root = snapshot.root.clone();
+            let (result, changed) = change(&mut root.flock_leases, online_gc::now()?);
+            if !changed || self.replace_register(&snapshot, &root).await? {
+                return Ok(result);
+            }
+        }
+        Err("flock control CAS retry budget exhausted".into())
+    }
     pub fn new(
         base: Arc<dyn ObjectStore>,
         prefix: String,
@@ -287,6 +313,7 @@ impl NamespaceStore {
                     tree: Some(tree),
                     recent: vec![],
                     gc: Default::default(),
+                    flock_leases: Vec::new(),
                 },
                 etag: String::new(),
             },
@@ -338,6 +365,7 @@ impl NamespaceStore {
             tree: None,
             recent: vec![],
             gc: Default::default(),
+            flock_leases: Vec::new(),
         };
         let bytes = wire::seal(
             &self.inner.key,
@@ -636,6 +664,7 @@ impl NamespaceStore {
             tree: Some(tree.clone()),
             recent: vec![],
             gc: Default::default(),
+            flock_leases: Vec::new(),
         };
         Ok(self
             .entries(&root, prefix, limit)
@@ -738,6 +767,18 @@ impl NamespaceStore {
         if transaction.snapshot.root.generation < snapshot.root.gc.floor {
             return Ok(false);
         }
+        if transaction
+            .stage
+            .lock()
+            .unwrap()
+            .flock_reads
+            .iter()
+            .any(|(session, expected)| {
+                flock_lease(&snapshot.root.flock_leases, *session) != *expected
+            })
+        {
+            return Ok(false);
+        }
         let mut valid = !full_scan
             || (snapshot.root.generation == transaction.snapshot.root.generation
                 && snapshot.root.tree == transaction.snapshot.root.tree);
@@ -766,7 +807,7 @@ impl NamespaceStore {
         if !Arc::ptr_eq(&self.inner, &transaction.owner.inner) {
             return Err("transaction belongs to another namespace".into());
         }
-        let (reads, writes, full_scan, data_deletes) = {
+        let (reads, writes, full_scan, data_deletes, flock_create) = {
             let mut s = transaction.stage.lock().unwrap();
             if s.closed {
                 return Err("namespace transaction already closed".into());
@@ -798,6 +839,7 @@ impl NamespaceStore {
                     .collect::<BTreeMap<_, _>>(),
                 s.full_scan,
                 s.data_deletes.clone(),
+                s.flock_create,
             )
         };
         if writes.is_empty() && data_deletes.is_empty() {
@@ -984,6 +1026,15 @@ impl NamespaceStore {
                     .take(wire::RECENT_COMMITS - 1),
             );
             let history = self.append_history(&snapshot.root, transaction).await?;
+            let mut flock_leases = snapshot.root.flock_leases.clone();
+            if let Some((lease, prune_through)) = flock_create {
+                flock_leases.retain(|entry| entry.expires > prune_through);
+                if flock_leases.len() >= wire::MAX_FLOCK_LEASES {
+                    return Err(std::io::Error::from_raw_os_error(libc::ENOLCK).into());
+                }
+                let index = flock_leases.partition_point(|entry| entry.session < lease.session);
+                flock_leases.insert(index, lease);
+            }
             let root = Root {
                 generation: snapshot
                     .root
@@ -992,6 +1043,7 @@ impl NamespaceStore {
                     .ok_or("namespace generation overflow")?,
                 tree,
                 recent,
+                flock_leases,
                 gc: crate::format::gc::State {
                     history: Some(history),
                     ..snapshot.root.gc.clone()
@@ -1613,6 +1665,15 @@ impl ObjectStore for NamespaceStore {
     }
 }
 impl ObjectStore for Transaction {
+    fn flock_lease(&self, session: [u8; 16]) -> Result<Option<u64>> {
+        let expires = flock_lease(&self.snapshot.root.flock_leases, session);
+        self.stage
+            .lock()
+            .unwrap()
+            .flock_reads
+            .insert(session, expires);
+        Ok(expires)
+    }
     fn retire_pack_refs(&self, job: Reference) -> Result<()> {
         let mut stage = self.stage.lock().unwrap();
         if stage.closed || stage.releases.len() >= crate::format::gc::MAX_ITEMS {

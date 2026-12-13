@@ -1,4 +1,5 @@
 use super::*;
+use crate::storage::ObjectStore;
 use crate::volume::{
     commit_queue::apply_local,
     flock::{LockMode, LockSession},
@@ -26,9 +27,19 @@ async fn flock_heartbeat_renews_the_mount_once_and_takeover_invalidates_a_prepar
         .unwrap()
         .unwrap();
 
+    let namespace = volume.store.namespace_store().unwrap();
+    let (before, etag) = namespace.gc_root().await.unwrap();
     let puts = server.state.root_puts.load(Ordering::SeqCst);
+    let pages = server.state.page_puts.load(Ordering::SeqCst);
     owner.heartbeat().await.unwrap();
     assert_eq!(server.state.root_puts.load(Ordering::SeqCst) - puts, 1);
+    assert_eq!(server.state.page_puts.load(Ordering::SeqCst), pages);
+    let (renewed, new_etag) = namespace.gc_root().await.unwrap();
+    assert_ne!(etag, new_etag);
+    assert_eq!(renewed.generation, before.generation);
+    assert_eq!(renewed.tree, before.tree);
+    assert_eq!(renewed.gc.history, before.gc.history);
+    assert_eq!(renewed.flock_leases.len(), 1);
     assert!(
         other
             .try_acquire(inode, LockMode::Shared)
@@ -46,7 +57,6 @@ async fn flock_heartbeat_renews_the_mount_once_and_takeover_invalidates_a_prepar
         .prepare_publish_guarded(&file.base, body, Some(&file.base.etag), Some(held.fence))
         .await
         .unwrap();
-    let namespace = volume.store.namespace_store().unwrap();
     let tx = namespace.begin().await.unwrap();
     apply_local(&volume.view(tx.clone()), &tx, publication.clone())
         .await
@@ -67,5 +77,25 @@ async fn flock_heartbeat_renews_the_mount_once_and_takeover_invalidates_a_prepar
     ));
     owner.release(held).await.unwrap();
     other.validate(replacement).await.unwrap();
+    let (root, _) = namespace.gc_root().await.unwrap();
+    assert_eq!(
+        root.flock_leases.len(),
+        1,
+        "acquisition prunes expired sessions"
+    );
+    let guarded = namespace.begin().await.unwrap();
+    volume
+        .view(guarded.clone())
+        .check_write_fence(inode, Some(replacement.fence))
+        .await
+        .unwrap();
+    guarded.put("unit/fenced", vec![1], None).await.unwrap();
+    other.close().await.unwrap();
+    let (idle, _) = namespace.gc_root().await.unwrap();
+    assert!(idle.flock_leases.is_empty());
+    assert_eq!(idle.generation, root.generation);
+    assert_eq!(idle.tree, root.tree);
+    assert!(!namespace.commit(&guarded).await.unwrap());
+    assert!(matches!(other.heartbeat().await, Err(Error::LockLost)));
     assert_eq!(volume.load(inode).await.unwrap().body.size().unwrap(), 0);
 }

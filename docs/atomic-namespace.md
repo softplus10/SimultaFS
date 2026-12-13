@@ -76,7 +76,7 @@ Larger values and zero-length generic records use external revisions. Cache miss
 resolve embedded bytes from the exact pinned tree; they never assume a duplicate
 object exists. Preupload records compact values locally and uploads only spills.
 GC marks external objects only for external entries, while retaining all referenced
-pages from live/snapshot roots. Header v12/namespace v9 reject incompatible clients.
+pages from live/snapshot roots. Header v12/namespace v10 reject incompatible clients.
 Pages are sorted leaves of logical-key/revision pairs
 or sorted branches of first/last key bounds, child height and page references.
 Inode routes sort by stable birth-group/ID rather than hashed keys. Child ranges,

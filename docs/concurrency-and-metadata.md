@@ -158,12 +158,13 @@ descriptors share the lock, and explicit unlock or final release relinquishes
 it. Blocking requests poll while a remote owner holds the lock. Local releases
 wake waiters immediately, and the kernel can interrupt a blocked request.
 
-Lock ownership, inode epochs, and mount leases are records in the namespace
-tree. Acquisition, release, expiry takeover, and renewal publish through the
-same namespace root CAS as file commits. A mount starts a single lease on its
-first grant and renews it every 20 seconds. The lease lasts 90 seconds, with a
-five-second clock margin. A suspended mount that loses its lease must remount
-to acquire locks again. A clean shutdown removes the mount lease.
+The namespace tree records lock ownership and inode epochs. The root register
+records mount leases. All transitions use the same namespace root CAS as file
+commits. A mount renews its lease every 20 seconds while it holds grants. A
+renewal updates the root control revision without publishing a new tree or
+history record. The last release removes the lease, and a later acquisition
+starts a fresh one. Lease updates and registrations prune expired entries.
+Leases last 180 seconds and use the same 30-second clock margin as online GC.
 
 Regular FUSE writes accepted under a lock carry its inode epoch and grant
 identity into writeback and the encrypted WAL. Namespace publication validates

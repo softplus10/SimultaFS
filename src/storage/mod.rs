@@ -31,6 +31,9 @@ pub trait ObjectStore: Send + Sync {
     fn capture_generation(&self) -> Option<u64> {
         None
     }
+    fn flock_lease(&self, _session: [u8; 16]) -> Result<Option<u64>, ConnectionError> {
+        Err("flock lease lookup outside the publication transaction".into())
+    }
     fn retire_pack(
         &self,
         _pack: [u8; 16],

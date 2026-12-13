@@ -73,9 +73,7 @@ impl S3Filesystem {
                 "recovered {recovered} encrypted pending file generations; conflicts remain isolated"
             );
         }
-        let flock = Arc::new(super::flock::Flock::new(
-            simultafs::volume::flock::LockSession::new(volume.clone())?,
-        ));
+        let flock = Arc::new(super::flock::Flock::new(volume.clone()));
         let heartbeat = runtime.spawn({
             let flock = flock.clone();
             async move { flock.heartbeat().await }

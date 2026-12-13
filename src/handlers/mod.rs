@@ -23,7 +23,7 @@ impl Filesystem for S3Filesystem {
         self.handle_flock(req.unique(), fh, typ, wait, reply);
     }
 
-    fn interrupt(&self, unique: RequestId) -> bool {
+    fn interrupt(&self, unique: RequestId) {
         self.flock.interrupt(unique)
     }
     fn statfs(&self, _req: &Request, _ino: INodeNo, reply: ReplyStatfs) {

@@ -145,9 +145,7 @@ impl<'a> RequestWithSender<'a> {
             }
 
             ll::Operation::Interrupt(x) => {
-                if !filesystem.interrupt(x.unique()) {
-                    return Err(Errno::EAGAIN);
-                }
+                filesystem.interrupt(x.unique());
             }
 
             ll::Operation::Lookup(x) => {
