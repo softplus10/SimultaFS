@@ -1541,7 +1541,7 @@ async fn canonical_revisions_rebase_across_root_collapse_without_reupload_and_su
         n.sweep_versions(&[snapshot_tree], None, 10000)
             .await
             .unwrap(),
-        5 // one old metadata page and four obsolete/prepared history objects
+        6 // one old metadata page, four history objects, and one discarded reader pin
     );
     assert_eq!(
         frozen.get(&key, 8).await.unwrap().unwrap().bytes,

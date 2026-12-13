@@ -215,32 +215,20 @@ async fn an_old_death_cannot_collect_a_revived_pack_retained_by_a_new_snapshot()
     }
     // Remove the temporary restore reader's protection before testing the
     // later lifetime; otherwise its old catalog could mask this regression.
+    let mut restore_pin_expired = false;
     for _ in 0..200 {
-        if namespace
-            .gc_root()
-            .await
-            .unwrap()
-            .0
-            .gc
-            .clients
-            .iter()
-            .all(|c| before_clients.contains(&c.id))
-        {
+        let (root, _) = namespace.gc_root().await.unwrap();
+        let pins = namespace.gc_pins(&root, 100).await.unwrap();
+        restore_pin_expired =
+            root.gc.clients.iter().all(|client| {
+                before_clients.contains(&client.id) || pins.expired.contains(&client.id)
+            });
+        if restore_pin_expired {
             break;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert!(
-        namespace
-            .gc_root()
-            .await
-            .unwrap()
-            .0
-            .gc
-            .clients
-            .iter()
-            .all(|c| before_clients.contains(&c.id))
-    );
+    assert!(restore_pin_expired);
     let revived = v.lookup(directory, "file").await.unwrap().unwrap().id;
     let second = v
         .create_snapshot("second", SnapshotOptions::default())
