@@ -16,6 +16,9 @@ fn body() -> InodeBody {
         nlink: 1,
 
         mutations: vec![],
+        xattrs: Default::default(),
+        access_acl: None,
+        default_acl: None,
         writeback_receipt: None,
         content: InodeContent::Inline(b"hello".to_vec()),
         extensions: vec![],
@@ -221,7 +224,7 @@ fn inode_aad_binds_filesystem_location_and_wrapped_key() {
 }
 
 #[test]
-fn v15_matches_independently_encoded_fixtures_and_rejects_old_versions() {
+fn v16_matches_independently_encoded_fixtures_and_rejects_old_versions() {
     fn hex(s: &str) -> Vec<u8> {
         s.split_whitespace()
             .map(|v| u8::from_str_radix(v, 16).unwrap())
@@ -232,12 +235,20 @@ fn v15_matches_independently_encoded_fixtures_and_rejects_old_versions() {
         Err(FormatError::UnsupportedVersion(13))
     );
     assert_eq!(
+        InodeBody::decode(&hex(include_str!("fixtures/inode-inline-v15.hex"))),
+        Err(FormatError::UnsupportedVersion(15))
+    );
+    assert_eq!(
+        InodeObject::decode(&hex(include_str!("fixtures/inode-object-v15.hex"))),
+        Err(FormatError::UnsupportedVersion(15))
+    );
+    assert_eq!(
         body().encode().unwrap(),
-        hex(include_str!("fixtures/inode-inline-v15.hex"))
+        hex(include_str!("fixtures/inode-inline-v16.hex"))
     );
     assert_eq!(
         object().encode().unwrap(),
-        hex(include_str!("fixtures/inode-object-v15.hex"))
+        hex(include_str!("fixtures/inode-object-v16.hex"))
     );
     let b = InodeBody {
         content: InodeContent::Chunks(chunks()),
@@ -245,7 +256,7 @@ fn v15_matches_independently_encoded_fixtures_and_rejects_old_versions() {
     };
     assert_eq!(
         b.encode().unwrap(),
-        hex(include_str!("fixtures/inode-chunks-v15.hex"))
+        hex(include_str!("fixtures/inode-chunks-v16.hex"))
     );
     assert_eq!(
         InodeBody::decode(&hex(include_str!("fixtures/inode-chunks-v7.hex"))),

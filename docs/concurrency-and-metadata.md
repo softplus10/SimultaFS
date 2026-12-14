@@ -94,7 +94,7 @@ already opened file.
 
 ## Persisted metadata and permissions
 
-Inode format **v12** retains encrypted `Metadata` in the inode body:
+Inode format **v16** retains encrypted `Metadata` in the inode body:
 
 ```
 Metadata {
@@ -136,15 +136,15 @@ trusted-client model, not remote per-user authentication: a holder of the volume
 keys and S3 write credentials can construct its own metadata. There is no account
 mapping, identity service, per-user key isolation or server-side numeric DAC.
 
-ACLs, xattrs, application file locks, fallocate, fixed-capacity statfs reporting,
-rollback protection and online orphan/inode reclamation are unsupported. An
-[offline collector](garbage-collection.md) inspects and sweeps unreachable objects. Superseded
-committed data packs are reclaimed by exclusive volume-wide offline GC. Namespace operations are
-specified in [atomic namespace transactions](atomic-namespace.md).
+Linux `user.*` attributes on regular files and directories follow the inode.
+The encrypted inode has a 16 KiB encoded user map and separate access and
+default ACLs of up to 256 entries each. Local create replay checks the parent's
+ACLs again before publication. See [inode format](object-format.md) and
+[online GC](online-gc.md) for storage and reclamation rules.
 
 ## Compatibility and namespace transactions
 
-Header v6 and inode v12 reject previous volumes. There is no compatibility path or
+Header v13 and inode v16 reject previous volumes. There is no compatibility path or
 automatic migration. Export with an old client and import into a new, separate volume.
 All metadata publication now uses [one namespace-root CAS](atomic-namespace.md).
 Rename, rmdir, create, link/unlink and private index-page changes commit together;

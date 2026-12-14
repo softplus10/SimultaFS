@@ -224,14 +224,18 @@ append, polling and DAC rules. `--inode-poll-seconds` defaults to five seconds;
 `--allow-other` explicitly enables other local users while retaining kernel checks.
 `--allow-root` permits only root and the mount owner and conflicts with `--allow-other`.
 Rename, rmdir, hard links and symlinks are supported as described in
-[atomic namespace transactions](atomic-namespace.md). ACLs, xattrs, application locks and
-fallocate are unsupported. Cross-directory rename uses the namespace-root transaction.
-Successful inode commits retain data packs, which may be shared by other inodes.
-Excluded private metadata remains physically immutable until exclusive offline GC.
-That metadata cleanup requires S3 DeleteObject permission; failures are logged
-without failing an already successful commit.
-Unreferenced data packs, unlinked inodes and never-committed uploads remain in S3 until
-[offline collection](garbage-collection.md); no online/automatic sweep exists.
+[atomic namespace transactions](atomic-namespace.md). Linux `user.*` extended
+attributes on regular files and directories are stored in the encrypted inode.
+The encoded user map is limited to 16 KiB per inode. Attributes follow
+hard links and survive snapshots and remounts. Linux POSIX access ACLs participate
+in kernel permission checks. New children inherit the directory default ACL
+subject to the requested mode. Each ACL holds up to 256 entries. chmod updates
+the access mask. Mounts require POSIX_ACL and DONT_MASK kernel capabilities.
+Header v13 requires a fresh volume and compatible clients on every mount.
+Other xattr namespaces and fallocate are unsupported. Cross-directory rename
+uses the namespace-root transaction. Mounts support whole-file flock.
+[Online GC](online-gc.md) reclaims eligible packs and unlinked inodes after
+retention. Abandoned uploads require [offline collection](garbage-collection.md).
 Link counts are not a reclamation authority after partial failures.
 Sparse holes create no data objects. Large files use the [extent/version trees](file-index.md);
 logical size is bounded by i64::MAX and each tree by 1,000,000 records.

@@ -19,7 +19,7 @@ pub(crate) enum Mutation {
         name: String,
         kind: u8,
         metadata: Metadata,
-        inherit: bool,
+        inherit: Option<u16>,
     },
     Symlink {
         parent: Id,
@@ -51,6 +51,12 @@ pub(crate) enum Mutation {
         id: Id,
         update: MetadataUpdate,
         actor: (u32, u32),
+    },
+    UserXattr {
+        id: Id,
+        name: Vec<u8>,
+        edit: super::xattrs::XattrEdit,
+        changed: crate::format::metadata::Timestamp,
     },
     /// Built by `Volume::prepare_publish`; its revisions are already uploaded.
     Publish(Box<PreparedPublish>),
@@ -468,9 +474,12 @@ impl CommitQueue {
                 }
             }
             let optimistic = attempt == 0
-                && !batch
-                    .iter()
-                    .any(|t| matches!(t.operation, Mutation::Metadata { .. }));
+                && !batch.iter().any(|t| {
+                    matches!(
+                        t.operation,
+                        Mutation::Metadata { .. } | Mutation::UserXattr { .. }
+                    )
+                });
             let transaction = if optimistic {
                 namespace.begin_optimistic().await?
             } else {
@@ -625,8 +634,8 @@ async fn apply(
             kind,
             metadata,
             inherit,
-        } => Reply::inode(if *inherit {
-            view.create_inheriting_metadata_inner(*parent, name, *kind, metadata.clone())
+        } => Reply::inode(if let Some(umask) = inherit {
+            view.create_inheriting_metadata_inner(*parent, name, *kind, metadata.clone(), *umask)
                 .await?
         } else {
             view.create_with_metadata_inner(*parent, name, *kind, metadata.clone())
@@ -671,6 +680,16 @@ async fn apply(
                 view.update_metadata_inner(*id, update, *actor, baseline, desired)
                     .await?,
             )
+        }
+        UserXattr {
+            id,
+            name,
+            edit,
+            changed,
+        } => {
+            view.edit_user_xattr_inner(*id, name, edit, *changed)
+                .await?;
+            Reply::Done
         }
         // Revisions were uploaded outside the lane; stage their references only.
         Publish(prepared) => {

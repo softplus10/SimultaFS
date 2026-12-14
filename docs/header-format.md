@@ -1,7 +1,7 @@
-# Header format v12
+# Header format v13
 
-Header v12 requires namespace v10 with up to 4 KiB canonical embedded revisions, directory page v2, retained roots and GC publication fencing, inode v15 pack lifetimes and immutable-root snapshots (catalog v4). See [online GC](online-gc.md).
-Earlier header versions v1–v11 are rejected before volume access.
+Header v13 requires namespace v10 with up to 4 KiB canonical embedded revisions, directory page v2, retained roots and GC publication fencing, inode v16 with native user attributes, ACLs and pack lifetimes and immutable-root snapshots (catalog v4). See [online GC](online-gc.md).
+Earlier header versions v1–v12 are rejected before volume access.
 The stable locator is the S3 object key `header` (under a caller-selected prefix).
 All integers in the 16-byte framing prefix are little endian:
 
@@ -63,9 +63,9 @@ The root inode carries its own wrapped key; its key is not duplicated here.
 
 AAD is a raw domain prefix followed by the canonical Postcard tuple below:
 
-- `SimultaFS/keyslot\0`: `(12, filesystem_id, slot_id, kdf, wrapping_algorithm,
+- `SimultaFS/keyslot\0`: `(13, filesystem_id, slot_id, kdf, wrapping_algorithm,
   wrapping_nonce, slot_extensions)`.
-- `SimultaFS/header-config\0`: `(12, filesystem_id, keyslots, protected_algorithm,
+- `SimultaFS/header-config\0`: `(13, filesystem_id, keyslots, protected_algorithm,
   protected_nonce, header_extensions)`.
 
 Version is serialized as u16. Header AAD intentionally omits the S3 prefix/key so

@@ -13,7 +13,7 @@ use codec::{bounded_bytes, serialize_bytes};
 use std::fmt;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
-pub const VERSION: u16 = 15;
+pub const VERSION: u16 = 16;
 pub const FILE: u8 = 1;
 pub const DIRECTORY: u8 = 2;
 pub const SYMLINK: u8 = 3;
@@ -49,6 +49,9 @@ pub struct InodeBody {
 
     #[serde(deserialize_with = "bounded::<_, _, MAX_MUTATIONS>")]
     pub mutations: Vec<Mutation>,
+    pub xattrs: std::collections::BTreeMap<Vec<u8>, Vec<u8>>,
+    pub access_acl: Option<super::acl::Acl>,
+    pub default_acl: Option<super::acl::Acl>,
     pub writeback_receipt: Option<[u8; 16]>,
     #[serde(deserialize_with = "bounded::<_, _, MAX_EXTENSIONS>")]
     pub extensions: Vec<Extension>,
@@ -364,7 +367,8 @@ impl InodeBody {
         }
         self.content.size()?;
         self.metadata.validate()?;
-        validate_extensions(&self.extensions)
+        validate_extensions(&self.extensions)?;
+        self.validate_xattrs()
     }
     pub fn size(&self) -> Result<u64> {
         self.content.size()

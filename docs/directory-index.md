@@ -5,7 +5,7 @@ most 1,024 entries and 64 KiB encoded at the wire level. The clustered writer
 promotes name lists above **512 encoded bytes** to an immutable B+tree, keeping
 the directory inode header small. Names remain UTF-8 and 1–255 bytes.
 
-The directory inode still uses inode v15 with Inline content. A `SMTFSDIR` v2
+The directory inode still uses inode v16 with Inline content. A `SMTFSDIR` v2
 root descriptor replaces the v1 payload for indexed directories:
 
 ```
@@ -56,5 +56,5 @@ objects; an [offline collector](garbage-collection.md) can reclaim them.
 
 ## Compatibility
 
-Header v12/inode v15 require a fresh volume. Directory payload v1/v2 and file-index
+Header v13/inode v16 require a fresh volume. Directory payload v1/v2 and file-index
 payloads retain their encodings; directory page v2 and namespace v10 require the new client.

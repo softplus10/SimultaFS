@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Derive synthetic header-v12/inode-v15 serialization fixtures independently.
+"""Derive synthetic header-v13/inode-v16 serialization fixtures independently.
 
 These are serialization test vectors, not encrypted volumes or a migration tool.
 The plaintext fixtures track schema changes to the header and inode.
@@ -61,3 +61,13 @@ for old, new, version in [
         encoded[-1:-1] = bytes([0])  # No writeback receipt.
     encoded[12:16] = (len(encoded)-16).to_bytes(4, 'little')
     (fixtures/(new+'.hex')).write_text(encoded.hex(' ')+'\n')
+
+for name, version in [('header', 13), ('header-config', 13),
+                      ('inode-inline', 16), ('inode-chunks', 16), ('inode-object', 16)]:
+    encoded = bytearray.fromhex((fixtures / f'{name}-v{version-1}.hex').read_text())
+    encoded[8:10] = version.to_bytes(2, 'little')
+    if name in ('inode-inline', 'inode-chunks'):
+        assert encoded[-1] == 0
+        encoded[-1:-1] = bytes(3)  # Empty user map, absent access and default ACLs.
+        encoded[12:16] = (len(encoded)-16).to_bytes(4, 'little')
+    (fixtures / f'{name}-v{version}.hex').write_text(encoded.hex(' ')+'\n')

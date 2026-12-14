@@ -250,6 +250,9 @@ impl Server {
                 nlink: 1,
 
                 mutations: vec![],
+                xattrs: Default::default(),
+                access_acl: None,
+                default_acl: None,
                 writeback_receipt: None,
                 content: InodeContent::Inline(vec![]),
                 extensions: vec![],

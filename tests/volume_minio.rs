@@ -1202,6 +1202,9 @@ async fn gc_reclaims_over_100k_retired_objects_with_more_than_4096_live_inodes()
                 deleted: false,
                 nlink: 1,
                 mutations: vec![],
+                xattrs: Default::default(),
+                access_acl: None,
+                default_acl: None,
                 writeback_receipt: None,
                 extensions: vec![],
             };
@@ -1216,6 +1219,9 @@ async fn gc_reclaims_over_100k_retired_objects_with_more_than_4096_live_inodes()
             deleted: false,
             nlink: 2,
             mutations: vec![],
+            xattrs: Default::default(),
+            access_acl: None,
+            default_acl: None,
             writeback_receipt: None,
             extensions: vec![],
         };

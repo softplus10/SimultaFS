@@ -168,6 +168,9 @@ fn password_header_inode_chunk_and_sharing_roundtrip_with_cow() {
             nlink: 1,
 
             mutations: vec![],
+            xattrs: Default::default(),
+            access_acl: None,
+            default_acl: None,
             writeback_receipt: None,
             content: InodeContent::Chunks(config),
             extensions: vec![],

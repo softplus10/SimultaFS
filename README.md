@@ -1,4 +1,4 @@
-> Shared B+Tree test branch. See [the common engine](docs/shared-btree.md), [packing/embedding tuning](docs/benchmarks/btree-policy-tuning-2026-12-10.md), [16 KiB namespace comparison](docs/benchmarks/btree-namespace-16k-2026-12-10.md), [initial comparison](docs/benchmarks/shared-btree-2026-12-10.md) and [clustered inode architecture](docs/design/clustered-inode-table.md). Header v12 requires fresh experimental volumes. This format is not deployed to the existing Drive volume.
+> Shared B+Tree test branch. See [the common engine](docs/shared-btree.md), [packing/embedding tuning](docs/benchmarks/btree-policy-tuning-2026-12-10.md), [16 KiB namespace comparison](docs/benchmarks/btree-namespace-16k-2026-12-10.md), [initial comparison](docs/benchmarks/shared-btree-2026-12-10.md) and [clustered inode architecture](docs/design/clustered-inode-table.md). Header v13 requires fresh experimental volumes. This format is not deployed to the existing Drive volume.
 
 # SimultaFS
 
@@ -168,9 +168,9 @@ compatibility requires running `s3 check` with that provider's endpoint and cred
 
 ## Object formats and encryption
 
-- [Header v12](docs/header-format.md): password keyslots, protected root inode ID
+- [Header v13](docs/header-format.md): password keyslots, protected root inode ID
   and filesystem-wide inode naming configuration.
-- [Inode v15/UUID data packs](docs/object-format.md): wrapped per-inode key, common
+- [Inode v16/UUID data packs](docs/object-format.md): wrapped per-inode key, common
   inode/data encryption profile, inline data or partial-record slice extents.
   UUID-named packs contain independent nonce/ciphertext/tag records; private
   metadata pages retain keyed allocation/index names.
@@ -286,7 +286,7 @@ Rename, rmdir, hard links, symlinks and object-free sparse ranges are implemente
 Whole-file [COW clones](docs/copy-on-write.md) use `simultafs clone SOURCE DESTINATION`
 within one volume, reusing committed data records with private inode keys/index pages.
 Cross-directory rename, mkdir and link-count changes commit atomically through the
-[namespace root CAS](docs/atomic-namespace.md). Header v12/inode v15 are a breaking
+[namespace root CAS](docs/atomic-namespace.md). Header v13/inode v16 are a breaking
 format change: recreate a fresh volume or export/import with separate old/new clients.
 Online orphan reclamation remains separate work.
 
