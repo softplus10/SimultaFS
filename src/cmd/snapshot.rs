@@ -21,16 +21,16 @@ pub(super) struct Args {
 }
 
 #[derive(ClapArgs)]
-struct Offline {
-    /// Assert ALL clients, mappings, uploaders, GC and other administrators are stopped.
-    #[arg(long, required = true)]
+struct RestoreArgs {
+    /// Accepted for compatibility with earlier clients.
+    #[arg(long, hide = true)]
     offline: bool,
     /// Bound the entire volume inventory, including snapshots and orphan objects.
     #[arg(long, default_value_t = 100_000, value_parser = clap::value_parser!(u64).range(1..))]
     max_objects: u64,
 }
-impl Offline {
-    fn options(&self) -> Result<SnapshotOptions, ConnectionError> {
+impl RestoreArgs {
+    fn snapshot_options(&self) -> Result<SnapshotOptions, ConnectionError> {
         Ok(SnapshotOptions {
             offline: self.offline,
             max_objects: usize::try_from(self.max_objects)?,
@@ -51,7 +51,7 @@ enum Command {
         snapshot: String,
         destination: String,
         #[command(flatten)]
-        offline: Offline,
+        options: RestoreArgs,
     },
     /// List one directory in a read-only snapshot; symlinks are not followed.
     Ls {
@@ -148,14 +148,14 @@ pub(super) fn run(args: Args) -> Result<(), ConnectionError> {
             Command::Restore {
                 snapshot,
                 destination,
-                offline,
+                options,
             } => {
                 let parts = components(&destination)?;
                 let (name, parents) = parts.split_last().ok_or("missing restore destination")?;
                 let parent = resolve(&volume, parents).await?;
                 let id = select(&volume, &snapshot).await?;
                 volume
-                    .restore_snapshot(id, parent, name, offline.options()?)
+                    .restore_snapshot(id, parent, name, options.snapshot_options()?)
                     .await?;
                 println!("Restored snapshot {snapshot} into {destination}");
             }

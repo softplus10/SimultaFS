@@ -180,7 +180,7 @@ compatibility requires running `s3 check` with that provider's endpoint and cred
 - [Whole-file COW clones](docs/copy-on-write.md): independent inode keys with shared
   immutable-record capabilities; `clone SOURCE DESTINATION` in one volume.
 - [Online snapshots](docs/offline-snapshots.md): immutable tree references, shared
-  metadata/data, catalog-based GC retention and offline subtree restore.
+  metadata/data, catalog-based GC retention and online directory restore.
 - [Crypto profiles and key hierarchy](docs/crypto.md): XChaCha20-Poly1305,
   AES-256-GCM-SIV, Argon2id, HKDF-SHA256, HMAC-SHA256; explicit stable algorithm IDs.
 

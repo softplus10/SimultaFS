@@ -142,10 +142,13 @@ async fn restore_preserves_metadata_hardlinks_symlinks_and_sparse_files_with_fre
     let info = v.create_snapshot("saved", offline()).await.unwrap();
     let puts = server.state.pack_puts.load(Ordering::SeqCst);
     let gets = server.state.pack_get_bytes.load(Ordering::SeqCst);
+    let namespace = v.store.namespace_store().unwrap();
+    let before = namespace.gc_root().await.unwrap().0.generation;
     let restored = v
         .restore_snapshot(info.id, v.root, "restored", offline())
         .await
         .unwrap();
+    assert_eq!(namespace.gc_root().await.unwrap().0.generation, before + 1);
     assert_ne!(restored.body.id, v.root);
     assert_eq!(server.state.pack_puts.load(Ordering::SeqCst), puts);
     assert_eq!(server.state.pack_get_bytes.load(Ordering::SeqCst), gets);
@@ -230,7 +233,7 @@ async fn indexed_file_and_directory_pages_remain_private_and_readable_after_sour
 }
 
 #[tokio::test]
-async fn capture_and_delete_are_online_but_restore_requires_offline() {
+async fn capture_restore_and_delete_are_online() {
     let server = Server::new();
     let v = volume(&server, 1).await;
     assert!(
@@ -603,24 +606,97 @@ async fn unknown_optional_extensions_are_preserved_across_inode_and_catalog_upda
     assert_eq!(saved.body.extensions, vec![body_ext]);
 }
 
-#[tokio::test]
-async fn restore_fails_on_a_concurrent_commit_without_repeating_its_inventory() {
-    let server = Server::new();
-    let v = volume(&server, 1).await;
-    let other = v.create(v.root, "other", inode::FILE).await.unwrap();
-    let saved = v.create_snapshot("saved", offline()).await.unwrap();
-    server.externalize(&v, v.root).await;
+async fn pause_restore_at_publication(
+    server: &Server,
+    v: &Arc<Volume>,
+    id: [u8; 16],
+) -> tokio::task::JoinHandle<crate::volume::Result<crate::volume::Loaded>> {
+    server.externalize(v, v.root).await;
     *server.state.inode.lock().unwrap() = v.inode_name(&v.root).unwrap();
     *server.state.block_inode.lock().unwrap() = true;
     let started = server.state.inode_started.load(Ordering::SeqCst);
     let restore = {
         let v = v.clone();
         tokio::spawn(async move {
-            v.restore_snapshot(saved.id, v.root, "restored", offline())
+            v.restore_snapshot(id, v.root, "restored", SnapshotOptions::default())
                 .await
         })
     };
     wait_for(|| server.state.inode_started.load(Ordering::SeqCst) > started).await;
+    // Let the competing writer update the same parent while this PUT waits.
+    server.state.inode.lock().unwrap().clear();
+    restore
+}
+
+#[tokio::test]
+async fn restore_rejects_deleted_snapshot_even_if_name_is_reused() {
+    let server = Server::new();
+    let v = volume(&server, 1).await;
+    let saved = v
+        .create_snapshot("saved", SnapshotOptions::default())
+        .await
+        .unwrap();
+    let restore = pause_restore_at_publication(&server, &v, saved.id).await;
+    v.delete_snapshot(saved.id, SnapshotOptions::default())
+        .await
+        .unwrap();
+    v.create_snapshot("saved", SnapshotOptions::default())
+        .await
+        .unwrap();
+    server.release();
+    assert!(matches!(restore.await.unwrap(), Err(Error::Conflict)));
+    assert!(v.lookup(v.root, "restored").await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn restore_does_not_replace_a_concurrent_create() {
+    let server = Server::new();
+    let v = volume(&server, 1).await;
+    let saved = v
+        .create_snapshot("saved", SnapshotOptions::default())
+        .await
+        .unwrap();
+    let restore = pause_restore_at_publication(&server, &v, saved.id).await;
+    let winner = v.create(v.root, "restored", inode::FILE).await.unwrap();
+    server.release();
+    assert!(matches!(restore.await.unwrap(), Err(Error::Exists)));
+    assert_eq!(
+        v.lookup(v.root, "restored").await.unwrap().unwrap().id,
+        winner.body.id
+    );
+}
+
+#[tokio::test]
+async fn restore_retries_a_changed_parent_without_repeating_its_inventory() {
+    let server = Server::new();
+    let v = volume(&server, 1).await;
+    let saved = v
+        .create_snapshot("saved", SnapshotOptions::default())
+        .await
+        .unwrap();
+    let restore = pause_restore_at_publication(&server, &v, saved.id).await;
+    let sibling = v.create(v.root, "sibling", inode::FILE).await.unwrap();
+    let scans = server.state.list_requests.load(Ordering::SeqCst);
+    server.release();
+    let restored = restore.await.unwrap().unwrap();
+    assert_eq!(server.state.list_requests.load(Ordering::SeqCst), scans);
+    assert_eq!(
+        v.lookup(v.root, "sibling").await.unwrap().unwrap().id,
+        sibling.body.id
+    );
+    assert_eq!(
+        v.lookup(v.root, "restored").await.unwrap().unwrap().id,
+        restored.body.id
+    );
+}
+
+#[tokio::test]
+async fn restore_rebases_a_concurrent_commit_without_repeating_its_inventory() {
+    let server = Server::new();
+    let v = volume(&server, 1).await;
+    let other = v.create(v.root, "other", inode::FILE).await.unwrap();
+    let saved = v.create_snapshot("saved", offline()).await.unwrap();
+    let restore = pause_restore_at_publication(&server, &v, saved.id).await;
     let scans = server.state.list_requests.load(Ordering::SeqCst);
     v.update_metadata(
         other.body.id,
@@ -633,9 +709,12 @@ async fn restore_fails_on_a_concurrent_commit_without_repeating_its_inventory() 
     .await
     .unwrap();
     server.release();
-    assert!(matches!(restore.await.unwrap(), Err(Error::Conflict)));
+    let restored = restore.await.unwrap().unwrap();
     assert_eq!(server.state.list_requests.load(Ordering::SeqCst), scans);
-    assert!(v.lookup(v.root, "restored").await.unwrap().is_none());
+    assert_eq!(
+        v.lookup(v.root, "restored").await.unwrap().unwrap().id,
+        restored.body.id
+    );
     assert_eq!(v.list_snapshots().await.unwrap().len(), 1);
 }
 
@@ -693,6 +772,60 @@ async fn capture_exceeds_the_former_copy_limit_without_scanning_or_copying_inode
             .len(),
         1100
     );
+    let namespace = v.store.namespace_store().unwrap();
+    let before = namespace.gc_root().await.unwrap().0.generation;
+    let restored = v
+        .restore_snapshot(
+            info.id,
+            v.root,
+            "restored-large",
+            SnapshotOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert!(namespace.gc_root().await.unwrap().0.generation >= before + 2);
+    assert_eq!(v.list(restored.body.id).await.unwrap().len(), 1100);
+    let copied = v
+        .lookup(restored.body.id, "file-1099")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(copied.id, last.id);
+    assert_eq!(v.load(copied.id).await.unwrap().body.kind, FILE);
+}
+
+#[tokio::test]
+async fn interrupted_batched_restore_leaves_no_destination_and_offline_gc_can_clean_up() {
+    let server = Server::new();
+    let v = volume(&server, 1).await;
+    for batch in 0..11 {
+        v.transaction(|view| async move {
+            for index in 0..100 {
+                view.create(view.root, &format!("file-{}", batch * 100 + index), FILE)
+                    .await?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+    let info = v.create_snapshot("saved", offline()).await.unwrap();
+    let namespace = v.store.namespace_store().unwrap();
+    let before = namespace.gc_root().await.unwrap().0.generation;
+    // The restore commits detached inodes, then
+    // encounters the denied root update when publishing the next batch.
+    *server.state.deny_put_once.lock().unwrap() = Some(("unit/namespace/root".into(), 2));
+    assert!(
+        v.restore_snapshot(info.id, v.root, "failed", offline())
+            .await
+            .is_err()
+    );
+    assert_eq!(namespace.gc_root().await.unwrap().0.generation, before + 1);
+    assert!(v.lookup(v.root, "failed").await.unwrap().is_none());
+    assert_eq!(v.list_snapshots().await.unwrap(), [info]);
+    let report = sweep(&v).await;
+    assert!(report.unreferenced_objects >= 1024);
+    assert_eq!(v.list(v.root).await.unwrap().len(), 1100);
 }
 
 #[tokio::test]
@@ -814,7 +947,7 @@ async fn native_acl_and_full_user_map_survive_clone_and_restore() {
     v.remove_acl(id, acl::ACCESS, 0).await.unwrap();
     v.remove_xattr(id, b"user.x").await.unwrap();
     let restored = v
-        .restore_snapshot(saved.id, v.root, "restored", offline())
+        .restore_snapshot(saved.id, v.root, "restored", SnapshotOptions::default())
         .await
         .unwrap();
     let copy = v.lookup(restored.body.id, "source").await.unwrap().unwrap();
