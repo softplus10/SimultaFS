@@ -1,4 +1,5 @@
 use super::*;
+use crate::storage::ObjectStore;
 use crate::volume::{OnlineGcOptions, SnapshotOptions};
 
 async fn volume(server: &Server) -> Arc<Volume> {
@@ -555,7 +556,7 @@ async fn background_gc_collects_without_a_manual_command() {
 }
 
 #[tokio::test]
-async fn only_one_client_owns_a_resumable_gc_scan() {
+async fn collectors_share_a_checkpoint_and_only_one_plan_wins() {
     let server = Server::new();
     let v = volume(&server).await;
     let other = Volume::open(
@@ -568,19 +569,61 @@ async fn only_one_client_owns_a_resumable_gc_scan() {
     .await
     .unwrap();
     let ns = v.store.namespace_store().unwrap();
-    let id = [1; 16];
-    ns.gc_claim(id).await.unwrap();
-    let captured = ns.gc_begin(id).await.unwrap();
     let second = other.store.namespace_store().unwrap();
-    let e = second.gc_claim([2; 16]).await.unwrap_err();
-    assert_eq!(
-        e.downcast_ref::<std::io::Error>().unwrap().kind(),
-        std::io::ErrorKind::WouldBlock
+    let captured = ns.gc_begin().await.unwrap();
+    let peer = second.gc_begin().await.unwrap();
+    assert_eq!(peer.gc.scanning, captured.gc.scanning);
+    let guard = ns.begin().await.unwrap();
+    assert!(guard.require_gc_scan(captured.gc.scanning.as_ref().unwrap()));
+    guard.put("unit/late", vec![1], None).await.unwrap();
+    let keys = BTreeSet::from([ns.gc_key("scans", captured.gc.scanning.as_ref().unwrap())]);
+    let (a, b) = tokio::join!(
+        ns.gc_install(&captured, &[], &keys),
+        second.gc_install(&peer, &[], &keys)
     );
+    assert_ne!(a.unwrap(), b.unwrap());
+    assert!(!ns.commit(&guard).await.unwrap());
+    assert!(ns.gc_begin().await.unwrap().gc.pending.is_some());
+    let (a, b) = tokio::join!(ns.gc_resume(100), second.gc_resume(100));
+    assert_eq!(a.unwrap() + b.unwrap(), 1);
+    assert!(ns.gc_root().await.unwrap().0.gc.pending.is_none());
+    assert!(!second.gc_install(&peer, &[], &keys).await.unwrap());
+}
+
+#[tokio::test]
+async fn only_retired_manifest_pages_can_disappear_during_resume() {
+    let server = Server::new();
+    let v = volume(&server).await;
+    let ns = v.store.namespace_store().unwrap();
+    let captured = ns.gc_begin().await.unwrap();
+    let keys = BTreeSet::from([ns.gc_key("scans", captured.gc.scanning.as_ref().unwrap())]);
+    assert!(ns.gc_install(&captured, &[], &keys).await.unwrap());
+    let head = ns.gc_root().await.unwrap().0.gc.pending.unwrap();
+    let key = ns.gc_key("deletions", &head);
+    let page = server.state.objects.lock().unwrap().remove(&key).unwrap();
+    assert!(ns.gc_resume(100).await.is_err());
     assert_eq!(
-        ns.gc_root().await.unwrap().0.gc.scanning,
-        captured.gc.scanning
+        ns.gc_root().await.unwrap().0.gc.pending.as_ref(),
+        Some(&head)
     );
+    server
+        .state
+        .objects
+        .lock()
+        .unwrap()
+        .insert(key.clone(), page);
+
+    let started = server.state.get_started.load(Ordering::SeqCst);
+    *server.state.block_get.lock().unwrap() = Some(key);
+    let peer = ns.with_empty_caches();
+    let delayed = tokio::spawn(async move { peer.gc_resume(100).await });
+    wait_for(|| server.state.get_started.load(Ordering::SeqCst) > started).await;
+    // The first GET stays asleep until release. Let the second client finish.
+    *server.state.block_get.lock().unwrap() = None;
+    assert_eq!(ns.gc_resume(100).await.unwrap(), 1);
+    server.release();
+    assert_eq!(delayed.await.unwrap().unwrap(), 0);
+    assert!(ns.gc_root().await.unwrap().0.gc.pending.is_none());
 }
 
 async fn many_packs(
@@ -727,7 +770,7 @@ async fn clock_skew_cannot_expire_a_later_lifetime_before_an_older_death() {
 }
 
 #[tokio::test]
-async fn completed_collector_releases_election_with_an_open_file() {
+async fn completed_collector_leaves_no_lease_with_an_open_file() {
     let server = Server::new();
     let v = volume(&server).await;
     let id = v.create(v.root, "open", FILE).await.unwrap().body.id;
@@ -738,6 +781,5 @@ async fn completed_collector_releases_election_with_an_open_file() {
     let root = ns.gc_root().await.unwrap().0;
     assert!(root.gc.worker.is_none());
     let other = ns.with_empty_caches();
-    other.gc_claim([1; 16]).await.unwrap();
-    other.gc_begin([1; 16]).await.unwrap();
+    other.gc_begin().await.unwrap();
 }

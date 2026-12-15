@@ -171,7 +171,14 @@ async fn online_gc_runs_with_an_independent_minio_writer() {
     // every actual deletion already has a persistent fenced manifest.
     let first = v.collect_garbage_online(true).await;
     let writer = task.await.unwrap();
-    let second = v.collect_garbage_online(true).await.unwrap();
+    // Either client can take over immediately, even if the first scan stopped.
+    // Both must tolerate losing a checkpoint or manifest completion race.
+    let (second, peer) = tokio::join!(
+        v.collect_garbage_online(true),
+        writer.collect_garbage_online(true)
+    );
+    let second = second.unwrap();
+    peer.unwrap();
     assert_eq!(v.list(v.root).await.unwrap().len(), 33);
     assert_eq!(writer.list(writer.root).await.unwrap().len(), 33);
     let mut f = writer.file(writer.load(id).await.unwrap(), &cache).unwrap();

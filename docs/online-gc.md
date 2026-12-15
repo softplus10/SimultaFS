@@ -10,7 +10,10 @@ simultafs gc --prefix test/ --password-file /private/password --online
 simultafs gc --prefix test/ --password-file /private/password --online --delete
 ```
 
-Mounts elect a background collector. The default interval is 300 seconds.
+Each mount can collect in the background. The default interval is 300 seconds.
+Each poll adds random delay up to 10% of the interval, capped at 30 seconds.
+The shared last-collection timestamp skips redundant polls. Unfinished scans
+and pending deletion manifests bypass that check.
 Run `gc --online --delete` to collect immediately. Both paths use the
 volume's authenticated, encrypted header. Set the initial policy using
 `format --gc-interval-seconds N --gc-retention-seconds N --gc-max-objects N`.
@@ -32,13 +35,19 @@ stopped until the update finishes, then remount to load the new policy. The
 retention window applies to future deletion plans. An installed deletion
 manifest keeps its recorded keys and must fit the object budget when resumed.
 
-The worker operates on committed state, independently of the
-foreground commit queue and the local encrypted WAL overlay. Dropping its task
-can interrupt preparation/deletion; the persisted checkpoint or manifest is resumed
-by the next worker. A root CAS claims a bounded collector lease and releases
-it on completion. A crashed worker's lease expires, allowing takeover.
-A shared last-collection timestamp avoids duplicate periodic scans. Pending
-work bypasses that delay. Reader activity does not write to the root.
+Collectors read committed state independently of the foreground commit
+queue and the local encrypted WAL overlay. Any client can join a scan or
+resume a deletion immediately after another collector stops. The namespace
+v10 encoding retains its legacy worker field for decoding existing roots.
+Collectors ignore it and clear it on checkpoint transitions. Flock leases
+are independent and unchanged.
+
+Multiple collectors can read the same checkpoint and prepare competing plans.
+The first successful root CAS consumes the checkpoint. Late plans cannot
+replace the winner. Release cursors, inode pruning and pack sealing also
+check the scan reference on every transaction rebase. A peer can reclaim
+old history during planning, so a failed scan checks whether the checkpoint
+changed before retrying. Errors on the current checkpoint propagate.
 
 Online mode defaults to retaining retired roots for 24 hours. Registered
 snapshots remain protected until they are deleted. The object budget bounds
@@ -132,17 +141,20 @@ publish. This prevents a delayed transaction from reviving collected data.
    deaths. Revival or a later lifetime invalidates that pack candidate through OCC.
    Upload compacted sealed history and encrypted deletion-manifest pages. A short
    root CAS preserves the latest live tree and active append chain,
-   swaps the sealed heads, installs the manifest and advances the generation floor.
+   swaps the sealed heads and installs the manifest at the captured generation floor.
    New content commits do not require a rescan. A changed collector checkpoint
    prevents installation. The captured live, retained, and snapshot trees
    protect sources usable by future writers. New uploads have fresh UUIDs.
    Every rebase checks the publication floor before using older references.
 4. Delete only the UUID objects named by that installed plan, with at most four
-   requests in flight. Ordinary writers preserve the pending-manifest pointer.
+   requests in flight per collector. Ordinary writers preserve the pending-manifest pointer.
    A failed or killed collector leaves the manifest for the next `--delete` run.
    Repeated DELETEs are safe because physical names are immutable and sealed
-   packs cannot be republished. Completion clears the pointer by CAS, drops sealed empty sharing records
-   in bounded OCC batches, then removes its manifest pages. A crash in this final cleanup can leak a manifest page.
+   packs cannot be republished. Only the collector that clears the manifest
+   pointer by CAS cleans up sealed empty records and manifest pages. If a
+   page disappears during a concurrent read, the reader verifies the pointer
+   changed. A missing page in a current manifest stops collection. A crash
+   during final cleanup can leave unreferenced manifest pages.
 
 Online GC deliberately does **not** enumerate uncommitted uploads. A writer can
 upload data and pause before publication; age alone does not make that object
@@ -163,7 +175,7 @@ describes how a future protocol could also sweep abandoned uploads online.
 
 ### Gateways with delayed writeback
 
-The root register carries content commits, collector ownership, and collection checkpoints. Durable remote backup depends on the gateway flushing those
+The root register carries content commits and collection checkpoints. Durable remote backup depends on the gateway flushing those
 objects. Gateway patches and regression checks are maintained in the independent
 [rclone-s3-gateway repository](https://github.com/softplus10/rclone-s3-gateway).
 
@@ -171,6 +183,7 @@ objects. Gateway patches and regression checks are maintained in the independent
 
 The online regressions exercise open old baselines, shared-pack last-reference
 contention, registered and retained snapshots, stale unlinked files, materialized mappings,
+competing collectors, delayed manifest reads, stale maintenance commits,
 interrupted deletion with independent new writes, retained roots, dry runs,
 unpublished preparations, and the publication floor. The ignored MinIO tests run these protocols
 against a real conditional S3 endpoint and an independent concurrent writer:

@@ -1,4 +1,4 @@
-//! Immutable history and collector ownership controlled by the namespace root.
+//! Immutable history and collection checkpoints controlled by the namespace root.
 use super::*;
 use crate::format::gc::{self, History, PackDeath, Unlinked};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -8,48 +8,6 @@ pub(crate) fn now() -> Result<u64> {
 }
 
 impl NamespaceStore {
-    pub(crate) async fn gc_activity(&self) -> tokio::sync::OwnedMutexGuard<()> {
-        self.inner.gc_run.clone().lock_owned().await
-    }
-
-    pub(crate) async fn gc_claim(&self, id: [u8; 16]) -> Result<()> {
-        for _ in 0..ATTEMPTS {
-            let snapshot = self.snapshot("gc_claim").await?;
-            let clock = now()?;
-            if snapshot.root.gc.worker.as_ref().is_some_and(|worker| {
-                worker.id != id && worker.expires.saturating_add(gc::CLOCK_MARGIN) >= clock
-            }) {
-                return Err(std::io::Error::from(std::io::ErrorKind::WouldBlock).into());
-            }
-            let mut root = snapshot.root.clone();
-            root.gc.worker = Some(gc::Worker {
-                id,
-                expires: clock.saturating_add(gc::LEASE_SECONDS),
-            });
-            if self.replace_register(&snapshot, &root).await? {
-                return Ok(());
-            }
-        }
-        Err("GC worker acquisition CAS budget exhausted".into())
-    }
-
-    pub(crate) async fn release_gc_worker(&self, id: [u8; 16]) -> Result<()> {
-        for _ in 0..ATTEMPTS {
-            let (mut root, etag) = self.gc_root().await?;
-            if root.gc.worker.as_ref().map(|w| w.id) != Some(id) {
-                return Ok(());
-            }
-            let old = root.clone();
-            root.gc.worker = None;
-            if self
-                .replace_register(&Snapshot { root: old, etag }, &root)
-                .await?
-            {
-                return Ok(());
-            }
-        }
-        Err("GC worker release CAS budget exhausted".into())
-    }
     pub(crate) fn generation_lower_bound(&self) -> u64 {
         self.inner
             .known_root
@@ -207,38 +165,31 @@ impl NamespaceStore {
     /// Rotate the active append chain by one short control CAS. Writers append
     /// to the new chain while the persistent captured tree/archives are scanned.
     /// Another collector can resume this exact checkpoint after process failure.
-    pub(crate) async fn gc_begin(&self, id: [u8; 16]) -> Result<Root> {
+    pub(crate) async fn gc_begin(&self) -> Result<Root> {
         for _ in 0..ATTEMPTS {
             let (mut root, etag) = self.gc_root().await?;
-            let clock = now()?;
-            if root
-                .gc
-                .worker
-                .as_ref()
-                .is_none_or(|worker| worker.id != id || worker.expires < clock)
-            {
-                return Err(std::io::Error::from(std::io::ErrorKind::WouldBlock).into());
+            // A concurrent collector may have installed a manifest since
+            // our last resume. Always finish it before rotating history.
+            if root.gc.pending.is_some() {
+                return Ok(root);
+            }
+            if let Some(reference) = &root.gc.scanning {
+                let bytes = match self.get_gc("scans", reference).await {
+                    Ok(bytes) => bytes,
+                    Err(e) => {
+                        // The winner can retire the checkpoint during our GET.
+                        if self.gc_root().await?.0.gc.scanning.as_ref() != Some(reference) {
+                            continue;
+                        }
+                        return Err(e);
+                    }
+                };
+                let mut captured = Root::decode(&bytes)?;
+                captured.gc.scanning = Some(reference.clone());
+                return Ok(captured);
             }
             let old = root.clone();
-            root.gc.worker = Some(gc::Worker {
-                id,
-                expires: clock.saturating_add(gc::LEASE_SECONDS),
-            });
-            if let Some(reference) = &root.gc.scanning {
-                let mut captured = Root::decode(&self.get_gc("scans", reference).await?)?;
-                captured.gc.scanning = Some(reference.clone());
-                captured.gc.worker = root.gc.worker.clone();
-                if self
-                    .replace_register(&Snapshot { root: old, etag }, &root)
-                    .await?
-                {
-                    return Ok(captured);
-                }
-                continue;
-            }
-            if root.gc.pending.is_some() {
-                return Err("finish pending GC manifest before capturing a scan".into());
-            }
+            root.gc.worker = None;
             if let Some(head) = root.gc.history.take() {
                 root.gc.archives.push(head);
             }
@@ -262,13 +213,11 @@ impl NamespaceStore {
         };
         for _ in 0..ATTEMPTS {
             let (mut root, etag) = self.gc_root().await?;
-            if root.gc.scanning.as_ref() != Some(reference)
-                || root.gc.worker.as_ref().map(|w| w.id)
-                    != captured.gc.worker.as_ref().map(|w| w.id)
-            {
+            if root.gc.scanning.as_ref() != Some(reference) {
                 return Ok(());
             }
             let old = root.clone();
+            root.gc.worker = None;
             root.gc.scanning = None;
             root.gc.last_collection = now()?;
             if self
@@ -406,14 +355,7 @@ impl NamespaceStore {
         for _ in 0..ATTEMPTS {
             let (fresh, etag) = self.gc_root().await?;
             let clock = now()?;
-            if fresh
-                .gc
-                .worker
-                .as_ref()
-                .filter(|w| w.expires >= clock)
-                .map(|w| w.id)
-                != root.gc.worker.as_ref().map(|w| w.id)
-                || fresh.gc.scanning != root.gc.scanning
+            if fresh.gc.scanning != root.gc.scanning
                 || fresh.gc.archives != root.gc.archives
                 || fresh.gc.pending.is_some()
                 || fresh.gc.floor != root.gc.floor
@@ -422,6 +364,7 @@ impl NamespaceStore {
             }
             let mut updated = fresh.clone();
             updated.gc.archives = previous.clone().into_iter().collect();
+            updated.gc.worker = None;
             updated.gc.scanning = None;
             updated.gc.last_collection = clock;
             updated.gc.pending = pending.clone();
@@ -447,7 +390,18 @@ impl NamespaceStore {
             if manifests.len() >= limit || !seen.insert(reference.id) {
                 return Err("GC manifest limit/cycle".into());
             }
-            let record = gc::Deletions::decode(&self.get_gc("deletions", &reference).await?)?;
+            let bytes = match self.get_gc("deletions", &reference).await {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    // Only the winner clears pending and frees manifest pages.
+                    // A missing page in the current manifest is still fatal.
+                    if self.gc_root().await?.0.gc.pending.as_ref() != Some(&head) {
+                        return Ok(0);
+                    }
+                    return Err(e);
+                }
+            };
+            let record = gc::Deletions::decode(&bytes)?;
             for key in record.keys {
                 if !self.safe_gc_key(&key) || !keys.insert(key) || keys.len() > limit {
                     return Err("GC invalid deletion manifest".into());
@@ -473,10 +427,10 @@ impl NamespaceStore {
         for _ in 0..ATTEMPTS {
             let (mut root, etag) = self.gc_root().await?;
             if root.gc.pending.as_ref() != Some(&head) {
-                self.gc_forget_seals(&keys).await;
-                return Ok(keys.len());
+                return Ok(0);
             }
             let old = root.clone();
+            root.gc.worker = None;
             root.gc.pending = None;
             if self
                 .replace_register(&Snapshot { root: old, etag }, &root)
