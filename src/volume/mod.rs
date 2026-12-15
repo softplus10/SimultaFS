@@ -639,11 +639,13 @@ impl Volume {
             uuid::Uuid::from_bytes(*object).simple()
         )
     }
+    fn data_record_len(piece: &Piece, suite: &Algorithm) -> Result<usize> {
+        Ok(piece.chunk_len as usize + encryption::nonce_size(suite)? + encryption::TAG_SIZE)
+    }
     async fn read_data_record(
         &self,
         piece: &Piece,
         suite: &Algorithm,
-        expected_etag: Option<&str>,
     ) -> Result<zeroize::Zeroizing<Vec<u8>>> {
         let name = self.data_name(&piece.object);
         let record = self
@@ -651,17 +653,23 @@ impl Volume {
             .get_data_range(
                 &name,
                 u64::from(piece.record_offset),
-                piece.chunk_len as usize + encryption::nonce_size(suite)? + encryption::TAG_SIZE,
+                Self::data_record_len(piece, suite)?,
             )
             .await?
             .ok_or(Error::ChunkMissing)?;
-        if expected_etag.is_some_and(|etag| record.etag != etag) {
-            return Err(Error::Conflict);
-        }
+        self.open_data_record(&name, piece, suite, &record.bytes)
+    }
+    fn open_data_record(
+        &self,
+        name: &str,
+        piece: &Piece,
+        suite: &Algorithm,
+        bytes: &[u8],
+    ) -> Result<zeroize::Zeroizing<Vec<u8>>> {
         let context = crate::format::data_chunk::RecordContext {
             filesystem_id: &self.fs_id,
             data_id: &piece.data.id,
-            object_key: &name,
+            object_key: name,
             offset: piece.record_offset,
         };
         let key = SecretKey::from_bytes(piece.data.key);
@@ -670,7 +678,7 @@ impl Volume {
             &context,
             suite,
             piece.chunk_len,
-            &record.bytes,
+            bytes,
         )?)
     }
     pub async fn inode_etag(&self, id: [u8; 16]) -> Result<String> {

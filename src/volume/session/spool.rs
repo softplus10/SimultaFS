@@ -336,7 +336,7 @@ impl SpoolStore {
                 let memory = task_volume
                     .resources
                     .work_memory(resources::record_buffer_bytes(piece.chunk_len))?;
-                let plaintext = task_volume.read_data_record(piece, &suite, None).await?;
+                let plaintext = task_volume.read_data_record(piece, &suite).await?;
                 Ok::<_, Error>((group, plaintext, memory))
             });
             if tasks.len() >= volume.writer.parallelism {

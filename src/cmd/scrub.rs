@@ -37,7 +37,12 @@ pub(super) fn run(args: Args) -> Result<(), ConnectionError> {
             WriterPolicy::default(),
         )
         .await?;
-        volume.scrub(options).await
+        match volume.scrub(options).await {
+            Err(simultafs::volume::Error::Conflict) => {
+                Err("volume changed during scrub; retry on a quiet volume".into())
+            }
+            result => result.map_err(ConnectionError::from),
+        }
     })?;
     println!(
         "Checked {} live inodes and {} inodes across {} snapshots",
