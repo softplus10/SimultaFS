@@ -104,13 +104,7 @@ async fn user_xattrs_survive_local_journal_publication_and_file_commit() {
     finish(&q, worker).await;
 }
 
-#[tokio::test]
-async fn posix_acl_create_and_chmod_survive_local_journal_publication() {
-    use crate::{
-        format::{acl, header::FormatError},
-        volume::XattrSetMode,
-    };
-
+fn named_user_acl() -> Vec<u8> {
     let mut default = 2_u32.to_le_bytes().to_vec();
     for (tag, permissions, id) in [
         (1_u16, 7_u16, u32::MAX),
@@ -123,6 +117,63 @@ async fn posix_acl_create_and_chmod_survive_local_journal_publication() {
         default.extend(permissions.to_le_bytes());
         default.extend(id.to_le_bytes());
     }
+    default
+}
+
+#[tokio::test]
+async fn only_access_acl_changes_clear_sgid_for_an_owner_outside_the_group() {
+    use crate::{
+        format::{acl, metadata::Metadata},
+        volume::XattrSetMode::Set,
+    };
+    let server = Server::new();
+    let v = configured(&server).await;
+    let q = v.enable_commit_queue().unwrap();
+    let dir = v
+        .create_with_metadata(
+            v.root,
+            "shared",
+            inode::DIRECTORY,
+            Metadata::new(1000, 2000, 0o2770),
+        )
+        .await
+        .unwrap()
+        .body
+        .id;
+    let owner = (1000, 1001);
+    let bytes = named_user_acl();
+    v.set_acl(dir, acl::DEFAULT, &bytes, Set, owner)
+        .await
+        .unwrap();
+    assert_eq!(v.load(dir).await.unwrap().body.metadata.mode, 0o2770);
+    v.set_acl(dir, acl::ACCESS, &bytes, Set, owner)
+        .await
+        .unwrap();
+    assert_eq!(v.load(dir).await.unwrap().body.metadata.mode, 0o770);
+    let worker = tokio::spawn(q.clone().run());
+    q.barrier().await.unwrap();
+    assert_eq!(
+        remote(&server)
+            .await
+            .load(dir)
+            .await
+            .unwrap()
+            .body
+            .metadata
+            .mode,
+        0o770
+    );
+    finish(&q, worker).await;
+}
+
+#[tokio::test]
+async fn posix_acl_create_and_chmod_survive_local_journal_publication() {
+    use crate::{
+        format::{acl, header::FormatError},
+        volume::XattrSetMode,
+    };
+
+    let default = named_user_acl();
     assert!(matches!(
         acl::Acl::decode(&default[..default.len() - 1]),
         Err(FormatError::Invalid(_))

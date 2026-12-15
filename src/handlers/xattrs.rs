@@ -72,8 +72,18 @@ impl S3Filesystem {
                 name,
                 b"system.posix_acl_access" | b"system.posix_acl_default"
             ) {
-                let loaded = self.runtime.block_on(self.volume.load(node.id))?;
-                let actor = super::permissions::actor(req, Some(loaded.body.metadata.gid))?;
+                let group = if name == b"system.posix_acl_access" {
+                    Some(
+                        self.runtime
+                            .block_on(self.volume.load(node.id))?
+                            .body
+                            .metadata
+                            .gid,
+                    )
+                } else {
+                    None
+                };
+                let actor = super::permissions::actor(req, group)?;
                 self.runtime
                     .block_on(self.volume.set_acl(node.id, name, value, mode, actor))?
             } else {

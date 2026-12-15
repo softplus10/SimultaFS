@@ -36,7 +36,7 @@ impl Acl {
         if u32::from_le_bytes(*version) != VERSION || !trailing.is_empty() || encoded.len() < 3 {
             return Err(invalid());
         }
-        if encoded.len() / 8 > MAX_ENTRIES {
+        if encoded.len() > MAX_ENTRIES {
             return Err(FormatError::TooLarge);
         }
         let mut entries = Vec::with_capacity(encoded.len());
@@ -145,5 +145,31 @@ impl Acl {
 
     pub(crate) fn inherit(&mut self, mode: u16) {
         self.apply_mode(mode, true);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn linux_acl_limit_counts_entries_after_chunking() {
+        let mut bytes = VERSION.to_le_bytes().to_vec();
+        let mut push = |tag: u16, id: u32| {
+            bytes.extend(tag.to_le_bytes());
+            bytes.extend(7u16.to_le_bytes());
+            bytes.extend(id.to_le_bytes());
+        };
+        push(USER_OBJ, UNDEFINED);
+        for id in 0..(MAX_ENTRIES - 4) as u32 {
+            push(USER, id);
+        }
+        for tag in [GROUP_OBJ, MASK, OTHER] {
+            push(tag, UNDEFINED);
+        }
+        assert_eq!(Acl::decode(&bytes).unwrap().encode(), bytes);
+        // Reject the size before interpreting a malformed extra entry.
+        bytes.extend([0; 8]);
+        assert!(matches!(Acl::decode(&bytes), Err(FormatError::TooLarge)));
     }
 }

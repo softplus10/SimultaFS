@@ -202,14 +202,14 @@ impl Volume {
                     if actor.0 != 0 && actor.0 != body.metadata.uid {
                         return Err(Error::Permission);
                     }
-                    if actor.0 != 0 && actor.1 != body.metadata.gid {
-                        body.metadata.mode &= !0o2000;
-                    }
                     let access = Acl::decode(value).map_err(|_| Error::Invalid)?;
                     if name == acl::DEFAULT && body.kind != inode::DIRECTORY {
                         return Err(std::io::Error::from_raw_os_error(libc::EACCES).into());
                     }
                     if name == acl::ACCESS {
+                        if actor.0 != 0 && actor.1 != body.metadata.gid {
+                            body.metadata.mode &= !0o2000;
+                        }
                         body.metadata.mode = access.changes_mode(body.metadata.mode);
                         body.access_acl = access.is_extended().then_some(access);
                     } else {
