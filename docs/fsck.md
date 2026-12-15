@@ -25,8 +25,9 @@ Read-only consistency check (modifies nothing; exits non-zero if any issue is fo
 simultafs fsck --prefix test/ --password-file /private/password
 ```
 
-Read-only checks observe one immutable metadata-root snapshot. Definitive pack
-integrity checks and all repairs require stopping writers and collectors.
+Read-only checks observe one immutable metadata-root snapshot and check pack
+presence and record bounds. Use [`simultafs scrub`](scrub.md) to authenticate
+packed data. All repairs require stopping writers and collectors.
 
 Offline repair (stop ALL mounts, mappings, uploaders, GC, and snapshot jobs first):
 

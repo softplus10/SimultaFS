@@ -7,10 +7,9 @@
 //! Never deletes data packs; run offline GC after repair to reclaim orphans.
 use super::{Error, Loaded, Result, Volume, gc::Inventory, pieces};
 use crate::{
-    crypto::{encryption, kdf},
+    crypto::encryption,
     format::{
         directory::Directory,
-        header::{Header, ProtectedConfig},
         inode::{self, InodeContent},
     },
 };
@@ -65,40 +64,6 @@ impl FsckReport {
 }
 
 impl Volume {
-    async fn validate_fsck_header(&self, inventory: &Inventory) -> Result<()> {
-        let header_key = format!("{}header", self.prefix);
-        let stored = self
-            .store
-            .get(&header_key, crate::format::header::MAX_SIZE)
-            .await?
-            .ok_or(Error::Missing)?;
-        let header = Header::decode(&stored.bytes)?;
-        if header.filesystem_id != self.fs_id {
-            return Err(Error::Conflict);
-        }
-        let key = kdf::derive(&self.master, &self.fs_id, kdf::Purpose::Header)?;
-        let plain = encryption::open(&header.protected, &key, &header.protected_aad()?)?;
-        let config = ProtectedConfig::decode(&plain)?;
-        if config.root_inode != self.root || config.naming != self.names {
-            return Err(Error::Conflict);
-        }
-        if inventory
-            .get(&header_key)
-            .is_none_or(|o| o.etag != stored.etag)
-        {
-            return Err(Error::Conflict);
-        }
-        let catalog = self.read_snapshot_catalog().await?;
-        let catalog_key = self.snapshot_catalog_name();
-        if inventory
-            .get(&catalog_key)
-            .is_none_or(|o| o.etag != catalog.etag)
-        {
-            return Err(Error::Conflict);
-        }
-        Ok(())
-    }
-
     async fn check_file_references(
         &self,
         loaded: &Loaded,
@@ -162,7 +127,7 @@ impl Volume {
             return Err(Error::Invalid);
         }
         let inventory = self.gc_inventory(options.max_objects).await?;
-        self.validate_fsck_header(&inventory).await?;
+        self.read_inventory_catalog(&inventory).await?;
 
         let mut report = FsckReport {
             listed_objects: inventory.len(),

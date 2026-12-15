@@ -15,6 +15,7 @@ mod mount_test;
 mod password_input;
 mod remove_key;
 mod s3;
+mod scrub;
 mod set_gc_policy;
 #[cfg(feature = "sharing")]
 mod share;
@@ -64,6 +65,8 @@ enum Command {
     HeaderRestore(header_restore::Args),
     /// Check namespace consistency; repairs require all clients to be stopped.
     Fsck(fsck::Args),
+    /// Authenticate data in the live tree and saved snapshots.
+    Scrub(scrub::Args),
     /// Inspect objects or collect them in online or exclusive offline mode.
     Gc(gc::Args),
     /// Update the encrypted online GC policy while mounts and collectors are stopped.
@@ -94,6 +97,7 @@ pub(crate) fn run() -> Result<(), ConnectionError> {
         Command::HeaderBackup(args) => header_backup::run(args),
         Command::HeaderRestore(args) => header_restore::run(args),
         Command::Fsck(args) => fsck::run(args),
+        Command::Scrub(args) => scrub::run(args),
         Command::Gc(args) => gc::run(args),
         Command::SetGcPolicy(args) => set_gc_policy::run(args),
         Command::Mount(args) => mount::run(args),

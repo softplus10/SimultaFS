@@ -162,6 +162,8 @@ mod namespace;
 
 pub mod inode_cache;
 mod packs;
+mod scrub;
+pub use scrub::{ScrubOptions, ScrubReport};
 mod session;
 mod snapshots;
 pub use crate::format::snapshot::SnapshotInfo;
@@ -636,6 +638,48 @@ impl Volume {
             self.data_prefix,
             uuid::Uuid::from_bytes(*object).simple()
         )
+    }
+    fn data_record_len(piece: &Piece, suite: &Algorithm) -> Result<usize> {
+        Ok(piece.chunk_len as usize + encryption::nonce_size(suite)? + encryption::TAG_SIZE)
+    }
+    async fn read_data_record(
+        &self,
+        piece: &Piece,
+        suite: &Algorithm,
+    ) -> Result<zeroize::Zeroizing<Vec<u8>>> {
+        let name = self.data_name(&piece.object);
+        let record = self
+            .store
+            .get_data_range(
+                &name,
+                u64::from(piece.record_offset),
+                Self::data_record_len(piece, suite)?,
+            )
+            .await?
+            .ok_or(Error::ChunkMissing)?;
+        self.open_data_record(&name, piece, suite, &record.bytes)
+    }
+    fn open_data_record(
+        &self,
+        name: &str,
+        piece: &Piece,
+        suite: &Algorithm,
+        bytes: &[u8],
+    ) -> Result<zeroize::Zeroizing<Vec<u8>>> {
+        let context = crate::format::data_chunk::RecordContext {
+            filesystem_id: &self.fs_id,
+            data_id: &piece.data.id,
+            object_key: name,
+            offset: piece.record_offset,
+        };
+        let key = SecretKey::from_bytes(piece.data.key);
+        Ok(objects::open_record(
+            &key,
+            &context,
+            suite,
+            piece.chunk_len,
+            bytes,
+        )?)
     }
     pub async fn inode_etag(&self, id: [u8; 16]) -> Result<String> {
         Ok(self.store.head_etag(&self.inode_name(&id)?).await?)
