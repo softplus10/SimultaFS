@@ -1,4 +1,4 @@
-//! One elected collector per volume. The task never owns the mount it serves.
+//! Opportunistic collection on mounted volumes. The task never owns the mount it serves.
 use super::*;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -31,7 +31,13 @@ impl Volume {
         let counter = completed.clone();
         let task = tokio::spawn(async move {
             loop {
-                tokio::time::sleep(interval).await;
+                // Spread simultaneous mounts over up to 10% of the interval.
+                let jitter = u32::from_le_bytes(crypto::random_array().unwrap_or_default());
+                let window = (interval.as_millis() / 10).min(30_000) as u64;
+                tokio::time::sleep(
+                    interval + Duration::from_millis(u64::from(jitter) % (window + 1)),
+                )
+                .await;
                 let Some(volume) = weak.upgrade() else { break };
                 let Some(namespace) = volume.store.namespace_store() else {
                     break;
@@ -57,9 +63,6 @@ impl Volume {
                         counter.fetch_add(1, Ordering::Relaxed);
                         log::debug!("background online GC: {report:?}");
                     }
-                    Err(Error::Other(e))
-                        if e.downcast_ref::<std::io::Error>()
-                            .is_some_and(|e| e.kind() == std::io::ErrorKind::WouldBlock) => {}
                     Err(e) => log::warn!("background online GC deferred: {e}"),
                 }
             }

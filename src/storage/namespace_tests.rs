@@ -1536,9 +1536,7 @@ async fn rebase_reuses_a_prepared_leaf_when_a_winner_collapses_the_root() {
 async fn online_gc_prepared_segment_survives_new_content_commits() {
     let (_, ns) = setup().await;
     ns.put("unit/a", vec![1], None).await.unwrap();
-    let worker = [1; 16];
-    ns.gc_claim(worker).await.unwrap();
-    let captured = ns.gc_begin(worker).await.unwrap();
+    let captured = ns.gc_begin().await.unwrap();
     let history = ns.gc_history(&captured, 100).await.unwrap();
     let records: Vec<_> = history.iter().map(|(_, h)| h.clone()).collect();
     ns.put("unit/new", vec![2], None).await.unwrap();

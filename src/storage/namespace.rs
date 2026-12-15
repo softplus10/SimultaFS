@@ -119,7 +119,6 @@ struct Inner {
     known_root: Mutex<Option<(Snapshot, std::time::Instant)>>,
     read_cache_ms: AtomicU64,
     read_refresh: tokio::sync::Mutex<()>,
-    gc_run: Arc<tokio::sync::Mutex<()>>,
 }
 #[derive(Clone)]
 pub struct NamespaceStore {
@@ -146,6 +145,7 @@ struct Staging {
     writes: BTreeMap<String, Option<Arc<Value>>>,
     bytes: usize,
     full_scan: bool,
+    gc_scan: Option<Reference>,
     delete_budget: usize,
     data_deletes: BTreeMap<String, Option<String>>,
     closed: bool,
@@ -253,7 +253,6 @@ impl NamespaceStore {
                 known_root: Mutex::default(),
                 read_cache_ms: AtomicU64::new(0),
                 read_refresh: tokio::sync::Mutex::default(),
-                gc_run: Arc::new(tokio::sync::Mutex::default()),
             }),
         }
     }
@@ -764,6 +763,16 @@ impl NamespaceStore {
         reads: &BTreeMap<String, Option<Reference>>,
         full_scan: bool,
     ) -> Result<bool> {
+        if transaction
+            .stage
+            .lock()
+            .unwrap()
+            .gc_scan
+            .as_ref()
+            .is_some_and(|scan| snapshot.root.gc.scanning.as_ref() != Some(scan))
+        {
+            return Ok(false);
+        }
         if transaction.snapshot.root.generation < snapshot.root.gc.floor {
             return Ok(false);
         }
@@ -1735,6 +1744,13 @@ impl ObjectStore for Transaction {
     }
     fn capture_tree(&self) -> Option<Reference> {
         self.snapshot.root.tree.clone()
+    }
+    fn require_gc_scan(&self, scan: &Reference) -> bool {
+        if self.snapshot.root.gc.scanning.as_ref() != Some(scan) {
+            return false;
+        }
+        self.stage.lock().unwrap().gc_scan = Some(scan.clone());
+        true
     }
     fn require_unchanged_root(&self) {
         let mut stage = self.stage.lock().unwrap();

@@ -21,6 +21,7 @@ pub struct State {
     #[serde(deserialize_with = "codec::bounded::<_, _, 16>")]
     pub archives: Vec<Reference>,
     pub scanning: Option<Reference>,
+    /// Legacy v10 wire slot. New collectors never acquire a worker lease.
     pub worker: Option<Worker>,
     pub last_collection: u64,
     pub pending: Option<Reference>,

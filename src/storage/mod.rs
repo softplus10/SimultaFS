@@ -64,6 +64,10 @@ pub trait ObjectStore: Send + Sync {
     }
     /// Guard offline scans by the entire pinned root, without per-key read tracking.
     fn require_unchanged_root(&self) {}
+    /// Fence GC maintenance writes against checkpoint retirement.
+    fn require_gc_scan(&self, _scan: &crate::format::namespace::Reference) -> bool {
+        false
+    }
     /// Providers with hierarchical listing can prune reserved subtrees before recursion.
     /// Flat fallback remains bounded by the consumer's object/directory budgets.
     fn list_directory<'a>(
