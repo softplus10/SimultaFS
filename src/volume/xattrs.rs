@@ -76,7 +76,8 @@ impl Volume {
         if loaded.body.default_acl.is_some() {
             names.push(acl::DEFAULT.to_vec());
         }
-        names.extend(loaded.body.xattrs.into_keys());
+        let inode::UserXattrs::Inline(values) = loaded.body.xattrs;
+        names.extend(values.into_keys());
         Ok(names)
     }
 
@@ -185,12 +186,13 @@ impl Volume {
         validate_inode(&loaded)?;
 
         let mut body = loaded.body.clone();
+        let inode::UserXattrs::Inline(values) = &mut body.xattrs;
         match edit {
             XattrEdit::Set { value, mode } | XattrEdit::SetAcl { value, mode, .. } => {
                 let exists = match name {
                     acl::ACCESS => body.access_acl.is_some(),
                     acl::DEFAULT => body.default_acl.is_some(),
-                    _ => body.xattrs.contains_key(name),
+                    _ => values.contains_key(name),
                 };
                 if exists && matches!(mode, XattrSetMode::Create) {
                     return Err(Error::Exists);
@@ -216,7 +218,7 @@ impl Volume {
                         body.default_acl = Some(access);
                     }
                 } else {
-                    body.xattrs.insert(name.to_vec(), value.clone());
+                    values.insert(name.to_vec(), value.clone());
                 }
             }
             XattrEdit::Remove | XattrEdit::RemoveAcl { .. } => {
@@ -234,7 +236,7 @@ impl Volume {
                         body.default_acl.take().ok_or_else(no_xattr)?;
                     }
                     _ => {
-                        body.xattrs.remove(name).ok_or_else(no_xattr)?;
+                        values.remove(name).ok_or_else(no_xattr)?;
                     }
                 }
             }

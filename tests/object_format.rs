@@ -423,3 +423,12 @@ fn sparse_gaps_and_partial_object_references_roundtrip() {
     c.size = u64::MAX;
     assert!(c.validate().is_err());
 }
+
+#[test]
+fn inline_user_attributes_have_a_stable_tag_and_reject_unknown_storage() {
+    let attrs = UserXattrs::Inline([(b"user.x".to_vec(), vec![0xff])].into());
+    let mut wire = postcard::to_allocvec(&attrs).unwrap();
+    assert_eq!(wire, b"\x00\x01\x06user.x\x01\xff");
+    wire[0] = 1;
+    assert!(postcard::from_bytes::<UserXattrs>(&wire).is_err());
+}

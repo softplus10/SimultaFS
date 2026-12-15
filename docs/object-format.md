@@ -39,11 +39,12 @@ InodeBody {
   metadata: Metadata,
   deleted:bool, nlink:u32,
   mutations:Vec<Mutation>,
-  xattrs:BTreeMap<Vec<u8>,Vec<u8>>,
+  xattrs:UserXattrs,
   access_acl:Option<Acl>, default_acl:Option<Acl>,
   writeback_receipt:Option<[u8;16]>,
   extensions: Vec<Extension>,
 }
+UserXattrs = Inline(BTreeMap<Vec<u8>,Vec<u8>>)
 DataContext { id:[u8;16], key:[u8;32] }
 Mutation { generation:u64, size_changed:bool, attribute_fields:u8, ranges:Vec<(u64,u64)> }
 InodeContent = Inline(Vec<u8>) | Chunks(ChunkedContent) | Indexed(FileRoot)
@@ -62,12 +63,13 @@ ChunkSlice {
 
 The encrypted body stores a canonical, byte-sorted map of Linux `user.*` names
 and binary values. Names are 6–255 bytes including the prefix and exclude NUL.
-The encoded map fits in 16 KiB. Each ACL independently holds up to 256 ordered
+The Inline variant uses Postcard tag 0. The encoded map fits in 16 KiB excluding
+the tag. Each ACL independently holds up to 256 ordered
 entries, encoded as a Postcard vector of (tag u16, permissions u16, id u32).
 Linux xattr version 2 framing is used only at the API boundary. Access ACLs
 must agree with the mode. A three-entry access ACL folds into the mode.
 Only directories can carry default ACLs. Symlinks carry neither ACLs nor user
-attributes. Empty attributes and two absent ACLs cost three bytes per inode.
+attributes. Empty attributes and two absent ACLs cost four bytes per inode.
 
 Postcard enum tags: Inline=0, Chunks=1, Indexed=2. Kind: file=1, directory=2,
 symlink=3 (special device/FIFO/socket kinds via `mknod` are not part of the

@@ -68,6 +68,6 @@ for name, version in [('header', 13), ('header-config', 13),
     encoded[8:10] = version.to_bytes(2, 'little')
     if name in ('inode-inline', 'inode-chunks'):
         assert encoded[-1] == 0
-        encoded[-1:-1] = bytes(3)  # Empty user map, absent access and default ACLs.
+        encoded[-2:-2] = bytes(4)  # Inline tag, empty map, absent access and default ACLs.
         encoded[12:16] = (len(encoded)-16).to_bytes(4, 'little')
     (fixtures / f'{name}-v{version}.hex').write_text(encoded.hex(' ')+'\n')

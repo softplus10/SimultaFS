@@ -799,7 +799,8 @@ async fn native_acl_and_full_user_map_survive_clone_and_restore() {
     v.set_acl(id, acl::ACCESS, &acl, Set, (0, 0)).await.unwrap();
     let original = v.load(id).await.unwrap().body;
     assert!(original.extensions.is_empty());
-    assert_eq!(original.xattrs[b"user.x".as_slice()], data);
+    let inode::UserXattrs::Inline(values) = &original.xattrs;
+    assert_eq!(values[b"user.x".as_slice()], data);
     assert!(original.access_acl.is_some());
     let mut invalid = original.clone();
     invalid.metadata.mode ^= 0o040;
