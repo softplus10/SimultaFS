@@ -245,7 +245,7 @@ mod tests {
     }
 
     #[test]
-    fn only_snapshot_restore_requires_explicit_offline() {
+    fn snapshot_operations_support_online_use() {
         let args = [
             "simultafs",
             "snapshot",
@@ -255,11 +255,7 @@ mod tests {
             "saved",
             "copy",
         ];
-        let error = Cli::try_parse_from(args)
-            .err()
-            .expect("must require offline assertion");
-        assert_eq!(error.kind(), ErrorKind::MissingRequiredArgument);
-        assert!(error.to_string().contains("--offline"));
+        assert!(Cli::try_parse_from(args).is_ok());
         assert!(Cli::try_parse_from(args.into_iter().chain(["--offline"])).is_ok());
         for operation in [
             vec!["create", "saved"],

@@ -48,7 +48,7 @@ write still validates against the actual root. For example, create cannot succee
 over an unseen remote create of the same name: CAS/revalidation returns EEXIST.
 Local create/rename/delete results use the newly committed root immediately.
 
-Offline GC/fsck/restore keep their existing exclusive/offline requirements. The
+Offline GC/fsck keep their existing exclusive/offline requirements. The
 metadata read cache does not make online physical reclamation safe. Data-pack
 streaming, resource budgets and writeback durability boundaries are unchanged.
 

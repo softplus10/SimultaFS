@@ -5,8 +5,8 @@ are online catalog edits, published through the same root CAS as mkdir and fsync
 They do not scan or copy inodes, file indexes or directory pages. Capturing a
 large volume therefore does not consume one staged write per metadata object.
 
-Reclamation now supports [online GC](online-gc.md); subtree restore and orphan
-sweeping retain their exclusive offline contract. Snapshot records also store
+Directory restore and [online GC](online-gc.md) can run while mounted.
+Orphan sweeping still requires exclusive offline access. Snapshot records also store
 the captured content generation for pack-lifetime checks.
 
 ## Commands
@@ -20,10 +20,10 @@ simultafs snapshot --prefix test/ --password-file /private/password list
 simultafs snapshot --prefix test/ --password-file /private/password ls before-update /
 simultafs snapshot --prefix test/ --password-file /private/password cat before-update documents/file.bin \
   --cache-dir /private/snapshot-cache > recovered.bin
+simultafs snapshot --prefix test/ --password-file /private/password restore before-update recovered
 simultafs snapshot --prefix test/ --password-file /private/password delete before-update
 
 # Stop ALL mounts, snapshot readers, mappings, uploaders and administrators first.
-simultafs snapshot --prefix test/ --password-file /private/password restore before-update recovered --offline
 simultafs gc --prefix test/ --password-file /private/password --offline --delete
 ```
 
@@ -49,10 +49,10 @@ There is one publication CAS, plus catalog revision and COW path writes. Work is
 independent of volume inode count, but depends on bounded catalog size/tree depth
 and contention; this is not a claim of one HTTP request or constant latency.
 
-Deleting an entry is also online. An already open view retains a distributed
-generation pin, so online GC preserves its tree and packs until the view closes
-or its lease expires. Exclusive offline orphan collection still requires stopping
-snapshot readers, writers and upload workers.
+Deleting an entry is also online. After deletion, an open snapshot view
+can return ESTALE if online GC reclaims its objects. Exclusive offline
+orphan collection still requires stopping snapshot readers, writers and upload
+workers.
 
 ## Format and retention
 
@@ -103,25 +103,35 @@ a newer snapshot cannot accidentally pin a snapshot already deleted from the
 current registry. Whole packs survive while any retained file references a record;
 dead records in a live pack are not compacted.
 
-Online collection additionally protects catalogs visible to pinned retained roots,
-including deleted-but-open snapshots; it uses committed history without physical
-LIST requests. See [online GC](online-gc.md) for retention and lease rules.
+Online collection protects registered snapshots and uses committed history
+without physical LIST requests. See [online GC](online-gc.md) for retention rules.
 
 ## Restore and durability boundary
 
-Subtree restore remains an exclusive, single-attempt metadata copy beneath a new
-directory, preserving hard links, sparse files, symlinks and POSIX metadata with
-fresh inode IDs/keys. It uses the saved tree as source and shares data-record
-capabilities. It remains O(N), subject to 1,024 staged writes, 32 MiB staged ciphertext and
-the inventory budget. Offline restore/GC guard the pinned root ETag instead of
-accumulating individual read keys, so they have no 4,096-key read-set ceiling.
-Concurrent metadata changes abort publication.
-Large batched restores and whole-volume rollback are not implemented.
+Restore creates a new directory containing the whole snapshot. The parent
+must exist. The CLI resolves it to an inode before starting, so a concurrent
+rename of that parent moves the destination with it. The legacy `--offline`
+flag is optional and has no effect. Restore preserves hard links, sparse files,
+symlinks and POSIX metadata with fresh inode IDs and keys. It shares immutable
+data records with the saved tree. A small restore publishes in one transaction.
+A larger restore prepares detached inodes and their pack references in bounded
+batches, then publishes the destination directory entry once. Each batch is
+limited to 1,024 staged writes and 32 MiB of staged ciphertext. Each new inode,
+including its private index and pack-reference changes, must fit a transaction.
+The inventory budget applies to the complete scan.
+
+Each batch checks the original snapshot entry against the live catalog.
+Unrelated edits can rebase. A changed read set retries only the uncommitted
+batch with the same inode IDs and a bounded retry count. Deleting the snapshot
+before publication aborts restore, even if the name is reused. A competing
+create at the destination wins if it commits first. Restore never overwrites it.
+A failed or interrupted restore can leave detached metadata for exclusive
+offline GC. The destination appears only when the final attachment commits.
+Whole-volume rollback remains unimplemented.
 
 Whole-volume rollback must preserve current catalog semantics, monotonic generation
 and commit receipts, and fence stale writers before resurrecting old revision IDs.
-Simply publishing an old root blob is unsafe. Physical GC also remains offline:
-there is no distributed writer epoch or maintenance fence in this implementation.
+Simply publishing an old root blob is unsafe. Orphan sweeping remains offline.
 
 Snapshots provide committed/crash-consistent state, not application quiescence.
 With asynchronous rclone writeback, root acknowledgement may precede Drive flush;
