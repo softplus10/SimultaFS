@@ -28,11 +28,11 @@ pub trait ObjectStore: Send + Sync {
     ) -> Result<(), ConnectionError> {
         Err("snapshot retirement outside a namespace transaction".into())
     }
-    fn reader_pin(&self) -> Option<Arc<namespace::ReaderPin>> {
-        None
-    }
     fn capture_generation(&self) -> Option<u64> {
         None
+    }
+    fn flock_lease(&self, _session: [u8; 16]) -> Result<Option<u64>, ConnectionError> {
+        Err("flock lease lookup outside the publication transaction".into())
     }
     fn retire_pack(
         &self,

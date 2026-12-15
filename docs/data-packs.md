@@ -1,4 +1,4 @@
-# UUID data packs (inode v12)
+# UUID data packs (inode v16)
 
 Current pack reference tracking and reclamation are specified in [online GC](online-gc.md).
 That protocol supersedes the older offline-only reclamation discussion below.
@@ -6,7 +6,7 @@ That protocol supersedes the older offline-only reclamation discussion below.
 File data lives in immutable `packs/<uuid>` objects. The UUID is generated with a
 cryptographic RNG (UUID v4); it is stored in the encrypted inode's extent records.
 Inode and metadata-page object naming continues to use its existing keyed naming.
-There is no per-file data naming secret or allocation/index pair in inode v12.
+There is no per-file data naming secret or allocation/index pair in inode v16.
 
 ## Wire layout and references
 
@@ -123,8 +123,8 @@ access; it is not safe to sweep while mounts are active.
 
 ## Compatibility and validation
 
-Inode envelopes and bodies are v12; file-index pages are v4. Header v6 requires a fresh volume; directory payload encodings are unchanged. Metadata/index pages retain compact data-chunk v2 crypto;
-File data uses the record AAD above. Inode v1–v11 volumes and schema-1 data records
+Inode envelopes and bodies are v16; file-index pages are v5. Header v13 requires a fresh volume; directory payload encodings are unchanged. Metadata/index pages retain compact data-chunk v2 crypto;
+File data uses the record AAD above. Inode v1–v15 volumes and schema-1 data records
 are rejected, with no automatic migration, as permitted by the development format policy.
 
 Tests cover one pack for 32 disjoint patches, cross-inode sharing and range reads,

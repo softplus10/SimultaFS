@@ -1,5 +1,6 @@
 //! Versioned binary storage formats. Decoding does not authenticate ciphertext.
 
+pub mod acl;
 pub(crate) mod codec;
 mod common;
 pub mod data_chunk;
@@ -17,3 +18,4 @@ pub mod snapshot;
 
 pub mod gc;
 pub mod namespace;
+pub(crate) mod xattrs;

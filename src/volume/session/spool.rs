@@ -22,6 +22,7 @@ pub(super) struct SpoolStore {
     resources: Arc<resources::Resources>,
     memory_mode: bool,
     memory: Option<(Zeroizing<Vec<u8>>, resources::Memory)>,
+    materialized: bool,
 }
 
 impl SpoolStore {
@@ -50,6 +51,7 @@ impl SpoolStore {
             resources,
             memory_mode,
             memory,
+            materialized: false,
         })
     }
 
@@ -84,6 +86,22 @@ impl SpoolStore {
 
     pub fn cached_len(&self) -> usize {
         self.cached.len()
+    }
+
+    pub fn is_materialized(&self) -> bool {
+        self.materialized
+    }
+
+    pub fn finish_materialization(&mut self, size: u64) -> Result<()> {
+        if let Some((bytes, _)) = &self.memory {
+            self.file.write_all_at(bytes, 0)?;
+        }
+        // Set EOF even if the last extent is followed by a sparse hole.
+        self.file.set_len(size)?;
+        self.memory = None;
+        self.memory_mode = false;
+        self.materialized = true;
+        Ok(())
     }
 
     #[cfg(test)]
@@ -175,7 +193,7 @@ impl SpoolStore {
     /// Punch holes in the local spool when the session is clean.
     /// Returns true if holes were actually punched and cache entries evicted.
     pub fn evict_clean(&mut self, size: u64) -> bool {
-        if size <= inode::FILE_INLINE_SIZE as u64 {
+        if self.materialized || size <= inode::FILE_INLINE_SIZE as u64 {
             return false;
         }
         if let Some((bytes, reservation)) = &mut self.memory {
@@ -213,6 +231,9 @@ impl SpoolStore {
         working_memory: &mut resources::Memory,
         other_meta_count: usize,
     ) -> Result<()> {
+        if self.materialized {
+            return Ok(());
+        }
         let mut needed = IntervalSet::from_ranges([(start, end.min(self.visible_size))]);
         needed.subtract(&self.cached);
         if needed.is_empty() {
@@ -253,11 +274,38 @@ impl SpoolStore {
                 }
             }
         }
-        // Authenticate each physical object once, then scatter its slices into
+        self.cache_pieces(
+            volume,
+            base,
+            all.into_iter()
+                .filter(|p| wanted.contains(&(p.object, p.record_offset))),
+            working_memory,
+            other_meta_count,
+        )
+        .await
+    }
+
+    pub async fn cache_pieces(
+        &mut self,
+        volume: &Arc<Volume>,
+        base: &Loaded,
+        pieces: impl IntoIterator<Item = Piece>,
+        working_memory: &mut resources::Memory,
+        other_meta_count: usize,
+    ) -> Result<()> {
+        // Authenticate each physical record once per batch, then scatter its slices into
         // their logical positions. Never overwrite dirty or already cached bytes.
         let mut groups: BTreeMap<_, Vec<Piece>> = BTreeMap::new();
-        for p in all {
-            if wanted.contains(&(p.object, p.record_offset)) && p.offset < self.visible_size {
+        for p in pieces {
+            if p.offset < self.visible_size {
+                let mut missing = IntervalSet::from_ranges([(
+                    p.offset,
+                    (p.offset + u64::from(p.len)).min(self.visible_size),
+                )]);
+                missing.subtract(&self.cached);
+                if missing.is_empty() {
+                    continue;
+                }
                 let group = groups.entry((p.object, p.record_offset)).or_default();
                 if group
                     .first()

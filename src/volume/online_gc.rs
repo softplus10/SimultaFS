@@ -6,17 +6,18 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 type PackBaseline = ([u8; 16], Option<String>, BTreeMap<[u8; 16], PackStamp>);
 
 #[derive(Clone, Copy, Debug)]
-pub struct OnlineGcOptions {
+pub(super) struct OnlineGcOptions {
     pub delete: bool,
     pub retention: Duration,
     pub max_objects: usize,
 }
+#[cfg(test)]
 impl Default for OnlineGcOptions {
     fn default() -> Self {
         Self {
             delete: false,
-            retention: Duration::from_secs(86400),
-            max_objects: 100_000,
+            retention: Duration::from_secs(GcPolicy::DEFAULT.retention_seconds),
+            max_objects: GcPolicy::DEFAULT.max_objects as usize,
         }
     }
 }
@@ -479,30 +480,50 @@ impl Volume {
     }
     /// Collect only committed retirements. Failed/unpublished uploads require an
     /// exclusive offline orphan sweep; an age threshold cannot make those safe.
-    pub async fn collect_garbage_online(&self, options: OnlineGcOptions) -> Result<OnlineGcReport> {
+    pub async fn collect_garbage_online(&self, delete: bool) -> Result<OnlineGcReport> {
+        let policy = self.gc_policy();
+        self.collect_garbage_online_with_options(OnlineGcOptions {
+            delete,
+            retention: Duration::from_secs(policy.retention_seconds),
+            max_objects: policy.max_objects as usize,
+        })
+        .await
+    }
+    pub(super) async fn collect_garbage_online_with_options(
+        &self,
+        options: OnlineGcOptions,
+    ) -> Result<OnlineGcReport> {
         let namespace = self.store.namespace_store().ok_or(Error::Invalid)?;
-        let _activity = namespace.gc_activity().await?;
-        let result = self.collect_online_inner(options).await;
-        if let Err(e) = namespace.release_gc_worker().await {
-            log::debug!("GC worker cleanup deferred: {e}");
+        if options.max_objects == 0
+            || options.retention.subsec_nanos() != 0
+            || self.store.is_transaction_view()
+            || self.local_namespace_enabled()
+        {
+            return Err(Error::Invalid);
         }
-        if let Some(namespace) = self.store.namespace_store() {
-            // Release even on an error; an independent mount's live pins prevent release.
-            if let Err(e) = namespace.release_idle_reader_fence().await {
-                log::debug!("GC reader cleanup deferred: {e}");
-            }
+        let _activity = namespace.gc_activity().await;
+        let worker = if options.delete {
+            let id = crate::crypto::random_uuid()?;
+            namespace.gc_claim(id).await?;
+            Some(id)
+        } else {
+            None
+        };
+        let result = self.collect_online_inner(options, worker).await;
+        if let Some(id) = worker
+            && let Err(e) = namespace.release_gc_worker(id).await
+        {
+            log::debug!("GC worker cleanup deferred: {e}");
         }
         result
     }
-    async fn collect_online_inner(&self, options: OnlineGcOptions) -> Result<OnlineGcReport> {
-        if options.max_objects == 0 || options.retention.subsec_nanos() != 0 {
-            return Err(Error::Invalid);
-        }
-        if self.store.is_transaction_view() || self.local_namespace_enabled() {
-            return Err(Error::Invalid);
-        }
+    async fn collect_online_inner(
+        &self,
+        options: OnlineGcOptions,
+        worker: Option<[u8; 16]>,
+    ) -> Result<OnlineGcReport> {
         let namespace = self.store.namespace_store().ok_or(Error::Invalid)?;
-        let mut resumed = if options.delete {
+        let mut resumed = if worker.is_some() {
             namespace.gc_resume(options.max_objects).await?
         } else {
             0
@@ -512,16 +533,12 @@ impl Volume {
         // On a conflict all plans remain non-destructive until a matching root
         // CAS installs their persistent deletion manifest and generation fence.
         for _ in 0..16 {
-            let transaction = namespace.begin().await?;
-            let root = if options.delete {
-                namespace.gc_begin().await?
+            let root = if let Some(id) = worker {
+                namespace.gc_begin(id).await?
             } else {
                 namespace.gc_root().await?.0
             };
-            let view = self.view(namespace.frozen_with_pin(
-                root.tree.clone().ok_or(Error::Invalid)?,
-                transaction.reader_pin(),
-            ));
+            let view = self.view(namespace.frozen(root.tree.clone().ok_or(Error::Invalid)?));
             if root.gc.pending.is_some() {
                 if !options.delete {
                     return Err(Error::Other(
@@ -533,26 +550,14 @@ impl Volume {
             }
             let history = namespace.gc_history(&root, options.max_objects).await?;
             let now = now()?;
-            let floor = namespace
-                .gc_root()
-                .await?
-                .0
-                .gc
-                .clients
-                .iter()
-                .filter(|c| c.expires.saturating_add(gc::CLOCK_MARGIN) >= now)
-                .map(|c| c.generation)
-                .min()
-                .unwrap_or(root.generation);
             // Expire a generation prefix, never timestamp-selected holes. Clock
             // skew cannot leave an older death behind a collected later lifetime.
             let mut expired_before = 0;
             for (_, record) in history.iter().rev() {
-                if record.generation >= floor
-                    || record
-                        .retired_at
-                        .saturating_add(options.retention.as_secs())
-                        > now
+                if record
+                    .retired_at
+                    .saturating_add(options.retention.as_secs())
+                    > now
                 {
                     break;
                 }
@@ -589,44 +594,50 @@ impl Volume {
                     )
                     .await?;
             }
-            // A reader of a deleted snapshot pins its opening catalog, not the
-            // historical snapshot generation. Mark those catalogs before
-            // considering any expired pack intervals.
+            // Historical roots retained by time still protect their catalogs.
+            let mut catalogs = Vec::new();
             for (_, record) in &history {
-                let expired = record.generation < expired_before;
-                if !expired && let Some(tree) = &record.tree {
-                    let old = self
-                        .view(namespace.frozen_with_pin(tree.clone(), transaction.reader_pin()));
-                    let revision = old.store.head_etag(&old.snapshot_catalog_name()).await?;
-                    if !catalog_versions.insert(revision) {
-                        continue;
-                    }
-                    for snapshot in old.read_snapshot_catalog().await?.catalog.snapshots {
-                        if let Some(existing) = protected_snapshots.get(&snapshot.id) {
-                            if existing.tree != snapshot.tree
-                                || existing.generation != snapshot.generation
-                                || existing.root != snapshot.root
-                            {
-                                return Err(Error::Invalid);
-                            }
-                            continue;
-                        }
-                        namespace
-                            .gc_mark_tree(
-                                &snapshot.tree,
-                                &mut live,
-                                &mut visited,
-                                options.max_objects,
-                                None,
-                            )
-                            .await?;
-                        if protected_snapshots.len() >= options.max_objects {
-                            return Err(Error::TooLarge);
-                        }
-                        protected_snapshots.insert(snapshot.id, snapshot);
-                    }
+                if record.generation >= expired_before
+                    && let Some(tree) = &record.tree
+                {
+                    catalogs.push(tree);
                 }
             }
+            for tree in catalogs {
+                let old = self.view(namespace.frozen(tree.clone()));
+                let revision = old.store.head_etag(&old.snapshot_catalog_name()).await?;
+                if !catalog_versions.insert(revision) {
+                    continue;
+                }
+                for snapshot in old.read_snapshot_catalog().await?.catalog.snapshots {
+                    if let Some(existing) = protected_snapshots.get(&snapshot.id) {
+                        if existing.tree != snapshot.tree
+                            || existing.generation != snapshot.generation
+                            || existing.root != snapshot.root
+                        {
+                            return Err(Error::Invalid);
+                        }
+                        continue;
+                    }
+                    namespace
+                        .gc_mark_tree(
+                            &snapshot.tree,
+                            &mut live,
+                            &mut visited,
+                            options.max_objects,
+                            None,
+                        )
+                        .await?;
+                    if protected_snapshots.len() >= options.max_objects {
+                        return Err(Error::TooLarge);
+                    }
+                    protected_snapshots.insert(snapshot.id, snapshot);
+                }
+            }
+            let protected_snapshot_trees: BTreeSet<_> = protected_snapshots
+                .values()
+                .map(|snapshot| snapshot.tree.id)
+                .collect();
             let protected_generations: BTreeSet<_> =
                 protected_snapshots.values().map(|s| s.generation).collect();
             let mut job_budget = 64;
@@ -657,7 +668,12 @@ impl Volume {
                         report.retained_roots += 1;
                     }
                 } else {
+                    keep.retired_snapshots.clear();
                     for tree in &record.retired_snapshots {
+                        if protected_snapshot_trees.contains(&tree.id) {
+                            keep.retired_snapshots.push(tree.clone());
+                            continue;
+                        }
                         namespace
                             .gc_mark_tree(
                                 tree,
@@ -668,7 +684,6 @@ impl Volume {
                             )
                             .await?;
                     }
-                    keep.retired_snapshots.clear();
                     if let Some(tree) = &record.tree {
                         namespace
                             .gc_mark_tree(
@@ -708,8 +723,7 @@ impl Volume {
                             // Revived packs acquire a new death record later.
                         }
                     }
-                    prune.extend(record.unlinked.iter().cloned());
-                    keep.unlinked.clear();
+                    prune.append(&mut keep.unlinked);
                 }
                 if keep.tree.is_some()
                     || !keep.deaths.is_empty()
@@ -741,7 +755,6 @@ impl Volume {
             // Inode pruning and pack sealing are ordinary OCC transactions. A
             // competing relink/clone wins or loses at the same root CAS.
             drop(view);
-            drop(transaction);
             let mut changed = false;
             for event in &prune {
                 if self.prune_unlinked_online(event).await? {
@@ -750,7 +763,7 @@ impl Volume {
                 }
             }
             let sealed = self.seal_dead_packs(&packs).await?;
-            let (fresh, fresh_etag) = namespace.gc_root().await?;
+            let (fresh, _) = namespace.gc_root().await?;
             if fresh.gc.scanning != root.gc.scanning || fresh.gc.archives != root.gc.archives {
                 continue;
             }
@@ -763,13 +776,7 @@ impl Volume {
             if keys.len() > options.max_objects {
                 return Err(Error::TooLarge);
             }
-            // A second collector must not advance the floor behind an active
-            // client. Only generations strictly older than every pin expire.
-            let new_floor = root.gc.floor.max(expired_before);
-            if namespace
-                .gc_install(&root, &fresh_etag, &retained, &keys, new_floor)
-                .await?
-            {
+            if namespace.gc_install(&root, &retained, &keys).await? {
                 deleted_total += namespace.gc_resume(options.max_objects).await?;
                 report.deleted_objects = deleted_total;
                 if changed || job_budget < 64 {

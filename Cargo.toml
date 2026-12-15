@@ -19,7 +19,7 @@ clap = { version = "4.5", features = ["derive", "env"] }
 rpassword = "7.5"
 env_logger = "0.11"
 log = "0.4"
-fuser = { version = "0.19", default-features = false }
+fuser = { path = "vendor/fuser", default-features = false }
 libc = "0.2"
 signal-hook = "0.4"
 bytes = "1"

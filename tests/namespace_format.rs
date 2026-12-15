@@ -17,6 +17,7 @@ fn namespace_envelopes_authenticate_context_and_reject_tampering() {
         tree: None,
         recent: vec![],
         gc: Default::default(),
+        flock_leases: Vec::new(),
     }
     .encode()
     .unwrap();
@@ -45,6 +46,7 @@ fn root_history_is_bounded_unique_and_matches_generation() {
         tree: Some(reference()),
         recent: vec![[1; 16], [2; 16]],
         gc: Default::default(),
+        flock_leases: Vec::new(),
     };
     assert!(Root::decode(&root.encode().unwrap()).is_ok());
     for root in [
@@ -159,14 +161,15 @@ fn bundled_leaves_validate_bytes_lengths_paths_and_versions() {
 }
 
 #[test]
-fn rejects_copy_based_namespace_versions_before_reading_canonical_values() {
+fn rejects_older_namespace_versions_before_reading_canonical_values() {
     let root = Root {
         generation: 0,
         tree: None,
         recent: vec![],
         gc: Default::default(),
+        flock_leases: Vec::new(),
     };
-    for version in [1u16, 2, 3, 4] {
+    for version in 1..simultafs::format::namespace::VERSION {
         let mut bytes = root.encode().unwrap();
         bytes[8..10].copy_from_slice(&version.to_le_bytes());
         assert!(
@@ -176,42 +179,18 @@ fn rejects_copy_based_namespace_versions_before_reading_canonical_values() {
 }
 
 #[test]
-fn reader_fences_reject_invalid_floors_and_duplicate_client_identities() {
-    use simultafs::format::gc::{Client, State};
-    let client = Client {
-        id: [3; 16],
-        generation: 1,
-        expires: 1000,
-    };
+fn gc_control_rejects_invalid_floors_and_worker_identities() {
+    use simultafs::format::gc::{State, Worker};
     for gc in [
         State {
             floor: 2,
             ..Default::default()
         },
         State {
-            clients: vec![client.clone(), client.clone()],
-            ..Default::default()
-        },
-        State {
-            clients: vec![Client {
+            worker: Some(Worker {
                 id: [0; 16],
-                ..client.clone()
-            }],
-            ..Default::default()
-        },
-        State {
-            clients: vec![Client {
-                generation: 2,
-                ..client.clone()
-            }],
-            ..Default::default()
-        },
-        State {
-            floor: 1,
-            clients: vec![Client {
-                generation: 0,
-                ..client
-            }],
+                expires: 120,
+            }),
             ..Default::default()
         },
     ] {
@@ -220,6 +199,7 @@ fn reader_fences_reject_invalid_floors_and_duplicate_client_identities() {
             tree: None,
             recent: vec![[1; 16]],
             gc,
+            flock_leases: Vec::new(),
         };
         assert!(Root::decode(&root.encode().unwrap()).is_err());
     }

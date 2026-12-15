@@ -1,20 +1,13 @@
-//! Encrypted root history, deferred pack deaths and reader fences.
+//! Encrypted root history, deferred pack deaths and collector state.
 use super::{codec, header::FormatError, namespace::Reference};
 use serde::{Deserialize, Serialize};
 
-pub const MAX_CLIENTS: usize = 128;
 pub const MAX_ITEMS: usize = 4096;
 pub const MAX_RECORD: usize = 512 * 1024;
 pub const LEASE_SECONDS: u64 = 180;
 /// Supported maximum wall-clock skew. Clients stop before the remote expiry.
 pub const CLOCK_MARGIN: u64 = 30;
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Client {
-    pub id: [u8; 16],
-    pub generation: u64,
-    pub expires: u64,
-}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Worker {
     pub id: [u8; 16],
@@ -31,9 +24,8 @@ pub struct State {
     pub worker: Option<Worker>,
     pub last_collection: u64,
     pub pending: Option<Reference>,
+    /// Oldest transaction generation allowed to publish after a GC capture.
     pub floor: u64,
-    #[serde(deserialize_with = "codec::bounded::<_, _, MAX_CLIENTS>")]
-    pub clients: Vec<Client>,
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PackStamp {
@@ -95,18 +87,8 @@ pub struct Deletions {
 
 impl State {
     pub fn validate(&self, generation: u64) -> Result<(), FormatError> {
-        if self.floor > generation || self.clients.len() > MAX_CLIENTS {
-            return Err(FormatError::Invalid("GC generation/client limit"));
-        }
-        let mut ids = std::collections::BTreeSet::new();
-        for c in &self.clients {
-            if c.id == [0; 16]
-                || c.generation < self.floor
-                || c.generation > generation
-                || !ids.insert(c.id)
-            {
-                return Err(FormatError::Invalid("GC client fence"));
-            }
+        if self.floor > generation || self.worker.as_ref().is_some_and(|w| w.id == [0; 16]) {
+            return Err(FormatError::Invalid("GC generation/worker"));
         }
         for r in [&self.history, &self.pending].into_iter().flatten() {
             r.validate(MAX_RECORD)?;

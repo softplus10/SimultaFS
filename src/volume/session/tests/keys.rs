@@ -1,5 +1,108 @@
 use super::*;
-use crate::volume::{HeaderSession, RestoreOptions};
+use crate::volume::{GcPolicy, GcPolicyUpdate, HeaderSession, RestoreOptions};
+
+#[tokio::test]
+async fn gc_policy_edit_preserves_keys_and_rejects_a_stale_header() {
+    let server = Server::new();
+    let connection = Connection::test_client(&server.endpoint);
+    let prefix = "policy/";
+    let writer = WriterPolicy::default();
+    let volume = Volume::format(connection.clone(), prefix.into(), b"password", writer)
+        .await
+        .unwrap();
+    let root = volume.root;
+    let policy = volume.gc_policy();
+    assert_eq!(policy.interval_seconds, 300);
+    drop(volume);
+
+    let mut header = HeaderSession::open(connection.clone(), prefix)
+        .await
+        .unwrap();
+    let mut stale = HeaderSession::open(connection.clone(), prefix)
+        .await
+        .unwrap();
+    let prior = header.header().clone();
+    let update = GcPolicyUpdate {
+        max_objects: Some(250_000),
+        ..Default::default()
+    };
+    assert!(header.set_gc_policy(None, b"wrong", update).await.is_err());
+    assert!(
+        header
+            .set_gc_policy(
+                None,
+                b"password",
+                GcPolicyUpdate {
+                    max_objects: Some(0),
+                    ..Default::default()
+                }
+            )
+            .await
+            .is_err()
+    );
+    assert_eq!(header.etag(), stale.etag());
+
+    let applied = header
+        .set_gc_policy(None, b"password", update)
+        .await
+        .unwrap();
+    assert_eq!(
+        applied,
+        GcPolicy {
+            max_objects: 250_000,
+            ..policy
+        }
+    );
+    assert_eq!(header.header().keyslots, prior.keyslots);
+    assert_eq!(header.header().filesystem_id, prior.filesystem_id);
+    assert_ne!(header.header().protected.nonce, prior.protected.nonce);
+    assert!(matches!(
+        stale
+            .set_gc_policy(
+                None,
+                b"password",
+                GcPolicyUpdate {
+                    interval_seconds: Some(0),
+                    retention_seconds: Some(172_800),
+                    ..Default::default()
+                }
+            )
+            .await,
+        Err(Error::Conflict)
+    ));
+
+    let mut refreshed = HeaderSession::open(connection.clone(), prefix)
+        .await
+        .unwrap();
+    assert_eq!(refreshed.verify(None, b"password").unwrap(), applied);
+    let final_policy = refreshed
+        .set_gc_policy(
+            None,
+            b"password",
+            GcPolicyUpdate {
+                interval_seconds: Some(0),
+                retention_seconds: Some(172_800),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        final_policy,
+        GcPolicy {
+            interval_seconds: 0,
+            retention_seconds: 172_800,
+            max_objects: 250_000,
+        }
+    );
+
+    let reopened = Volume::open(connection, prefix.into(), b"password", None, writer)
+        .await
+        .unwrap();
+    assert_eq!(reopened.root, root);
+    assert_eq!(reopened.gc_policy(), final_policy);
+    assert!(reopened.start_background_gc().unwrap().is_none());
+}
 
 #[tokio::test]
 async fn multiple_keyslots_select_change_remove_and_preserve_existing_data() {
@@ -96,13 +199,12 @@ async fn multiple_keyslots_select_change_remove_and_preserve_existing_data() {
     header.verify(None, b"new").unwrap();
     assert!(header.remove_key(None, b"new", second).await.is_err());
     {
-        let after = server.state.objects.lock().unwrap();
-        assert_eq!(before.len(), after.len());
-        for (name, value) in &before {
-            if name != "keys/header" && name != "keys/namespace/root" {
-                assert_eq!(after.get(name), Some(value));
-            }
-        }
+        let mut after =
+            fixture::without_reader_registration(server.state.objects.lock().unwrap().clone());
+        let mut before = fixture::without_reader_registration(before);
+        before.remove("keys/header");
+        after.remove("keys/header");
+        assert_eq!(before, after);
     }
     let content_after = v
         .store

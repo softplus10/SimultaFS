@@ -81,8 +81,8 @@ impl SnapshotView {
     }
 }
 
-/// Read-only view of the metadata committed when it was pinned. Later
-/// commits stay invisible, so readers see one consistent tree.
+/// Read-only view of a committed tree. Later commits stay invisible, and
+/// objects reclaimed by online GC yield ESTALE.
 pub struct CommittedView {
     volume: Arc<Volume>,
 }
@@ -183,8 +183,7 @@ impl Volume {
             .store
             .namespace_store()
             .expect("namespace-backed volume");
-        let mut volume =
-            self.view(namespace.frozen_with_pin(info.tree.clone(), self.store.reader_pin()));
+        let mut volume = self.view(namespace.frozen(info.tree.clone()));
         volume.root = info.root;
         Arc::new(volume)
     }
@@ -227,7 +226,7 @@ impl Volume {
         })
         .await
     }
-    /// Pin the currently committed namespace tree without publishing a snapshot.
+    /// Open a view of the currently committed tree without publishing a snapshot.
     pub async fn pin_committed(&self) -> Result<CommittedView> {
         let namespace = self.store.namespace_store().ok_or(Error::Invalid)?;
         let volume = Arc::new(self.view(namespace.read_view().await?));
@@ -306,7 +305,7 @@ impl Volume {
                 etag: String::new(),
                 index: None,
                 _memory: memory,
-                _pin: self.store.reader_pin(),
+
                 _reader: None,
             };
             if let Some(directory) = &mut directory {

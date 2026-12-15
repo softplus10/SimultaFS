@@ -252,7 +252,7 @@ async fn multi_chunk_share_copy_batches_inode_publications_and_preserves_bytes()
         .unwrap();
     // Intermediate generations are staged locally; one root CAS publishes
     // final child/parent headers without individual revision PUTs.
-    assert_eq!(server.state.root_puts.load(Ordering::SeqCst) - before, 2); // reader fence + content CAS
+    assert_eq!(server.state.root_puts.load(Ordering::SeqCst) - before, 1); // content CAS
     assert_eq!(
         v.store
             .namespace_store()

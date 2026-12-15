@@ -24,7 +24,7 @@ unverified volume ID query, not a UUID setter.
 
 A single slot is selected automatically. With multiple slots, explicitly supply
 `--slot UUID` to `mount`, `gc`, `change-key`, `add-key`, `remove-key`,
-`inspect --verify`, or `header-restore`. This selects exactly one KDF; passwords
+`inspect --verify`, `set-gc-policy`, or `header-restore`. This selects exactly one KDF; passwords
 are never tried against every slot. `inspect` without verification and
 `header-backup` do not need passwords. `--password-file` retains the existing
 file/TTY input policy; it does not select a slot.

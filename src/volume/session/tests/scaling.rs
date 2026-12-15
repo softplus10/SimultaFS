@@ -46,7 +46,7 @@ async fn repeated_large_directory_attributes_reuse_immutable_revisions() {
 }
 
 #[tokio::test]
-async fn directory_attribute_batches_pin_one_root_independent_of_upload_parallelism() {
+async fn directory_attribute_batches_read_one_root_independent_of_upload_parallelism() {
     let server = Server::new();
     let v = Volume::format(
         Connection::test_client(&server.endpoint),
@@ -74,9 +74,9 @@ async fn directory_attribute_batches_pin_one_root_independent_of_upload_parallel
     for (entry, loaded) in &entries {
         assert_eq!(entry.id, loaded.as_ref().unwrap().body.id);
     }
-    let pinned = v.fresh_read_view().await.unwrap();
+    let old_view = v.fresh_read_view().await.unwrap();
     v.unlink(v.root, "file-0000").await.unwrap();
-    let old = pinned
+    let old = old_view
         .directory_after_with_inodes(v.root, None, 32)
         .await
         .unwrap();

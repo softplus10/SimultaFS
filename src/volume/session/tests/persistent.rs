@@ -175,7 +175,7 @@ async fn recovery_refuses_a_same_inode_remote_edit_and_keeps_the_local_intent() 
         v.recover_persistent_writeback(&server.cache).await.unwrap(),
         0
     );
-    assert_eq!(server.state.root_puts.load(Ordering::SeqCst), before + 1); // reader registration only
+    assert_eq!(server.state.root_puts.load(Ordering::SeqCst), before);
     assert_eq!(
         v.store
             .namespace_store()
@@ -228,7 +228,7 @@ async fn lost_local_ack_does_not_replay_over_a_later_remote_commit() {
         v.recover_persistent_writeback(&server.cache).await.unwrap(),
         1
     );
-    assert_eq!(server.state.root_puts.load(Ordering::SeqCst), before + 1); // reader registration only
+    assert_eq!(server.state.root_puts.load(Ordering::SeqCst), before);
     assert_eq!(
         v.store
             .namespace_store()
@@ -742,4 +742,47 @@ async fn adopting_pending_bytes_in_an_indexed_base_preserves_writes_into_sparse_
     drop(resumed);
     let mut reader = v.file(v.load(id).await.unwrap(), &server.cache).unwrap();
     assert_eq!(reader.read(50, 7).await.unwrap(), b"durable");
+}
+
+#[tokio::test]
+async fn flock_data_wal_cannot_relabel_a_revoked_grant_during_recovery() {
+    use crate::volume::flock::{LockMode, LockSession};
+    let server = Server::new();
+    let (v, mut file) = configured(&server).await;
+    let id = file.base.body.id;
+    let owner = LockSession::new(v.clone()).unwrap();
+    let held = owner
+        .try_acquire(id, LockMode::Exclusive)
+        .await
+        .unwrap()
+        .unwrap();
+    file.write_guarded(0, b"pending", Some(held.fence))
+        .await
+        .unwrap();
+    let journal = v.journal().unwrap();
+    assert_eq!(
+        journal.intent(file.persistent.unwrap()).unwrap().fence,
+        Some(held.fence)
+    );
+    drop(journal);
+    drop(file);
+    owner.expire_for_test().await.unwrap();
+    let other = LockSession::new(fresh(&v)).unwrap();
+    other
+        .try_acquire(id, LockMode::Exclusive)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let recovered = restart(&v, options(&server));
+    assert_eq!(
+        recovered
+            .recover_persistent_writeback(&server.cache)
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(recovered.journal().unwrap().pending(), 1);
+    assert!(recovered.journal().unwrap().conflict(id).unwrap().is_some());
+    assert_eq!(recovered.load(id).await.unwrap().body.size().unwrap(), 0);
 }

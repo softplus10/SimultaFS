@@ -16,6 +16,10 @@ fn body() -> InodeBody {
         nlink: 1,
 
         mutations: vec![],
+        xattrs: Default::default(),
+        access_acl: None,
+        default_acl: None,
+        writeback_receipt: None,
         content: InodeContent::Inline(b"hello".to_vec()),
         extensions: vec![],
     }
@@ -154,6 +158,24 @@ fn slice_bounds_and_reference_limits_are_checked_on_decode_too() {
 }
 
 #[test]
+fn writeback_receipt_roundtrips_in_the_file_inode_body() {
+    let mut value = body();
+    value.writeback_receipt = Some([0x42; 16]);
+    assert_eq!(InodeBody::decode(&value.encode().unwrap()).unwrap(), value);
+    value.kind = simultafs::format::inode::DIRECTORY;
+    assert!(value.encode().is_err());
+    assert_eq!(
+        InodeBody::decode(
+            &include_str!("fixtures/inode-inline-v14.hex")
+                .split_whitespace()
+                .map(|byte| u8::from_str_radix(byte, 16).unwrap())
+                .collect::<Vec<_>>()
+        ),
+        Err(FormatError::UnsupportedVersion(14))
+    );
+}
+
+#[test]
 fn inline_limit_kind_extensions_and_debug_redaction() {
     let mut b = body();
     b.kind = 0;
@@ -202,7 +224,7 @@ fn inode_aad_binds_filesystem_location_and_wrapped_key() {
 }
 
 #[test]
-fn v14_matches_independently_encoded_fixtures_and_rejects_old_versions() {
+fn v16_matches_independently_encoded_fixtures_and_rejects_old_versions() {
     fn hex(s: &str) -> Vec<u8> {
         s.split_whitespace()
             .map(|v| u8::from_str_radix(v, 16).unwrap())
@@ -213,12 +235,20 @@ fn v14_matches_independently_encoded_fixtures_and_rejects_old_versions() {
         Err(FormatError::UnsupportedVersion(13))
     );
     assert_eq!(
+        InodeBody::decode(&hex(include_str!("fixtures/inode-inline-v15.hex"))),
+        Err(FormatError::UnsupportedVersion(15))
+    );
+    assert_eq!(
+        InodeObject::decode(&hex(include_str!("fixtures/inode-object-v15.hex"))),
+        Err(FormatError::UnsupportedVersion(15))
+    );
+    assert_eq!(
         body().encode().unwrap(),
-        hex(include_str!("fixtures/inode-inline-v14.hex"))
+        hex(include_str!("fixtures/inode-inline-v16.hex"))
     );
     assert_eq!(
         object().encode().unwrap(),
-        hex(include_str!("fixtures/inode-object-v14.hex"))
+        hex(include_str!("fixtures/inode-object-v16.hex"))
     );
     let b = InodeBody {
         content: InodeContent::Chunks(chunks()),
@@ -226,7 +256,7 @@ fn v14_matches_independently_encoded_fixtures_and_rejects_old_versions() {
     };
     assert_eq!(
         b.encode().unwrap(),
-        hex(include_str!("fixtures/inode-chunks-v14.hex"))
+        hex(include_str!("fixtures/inode-chunks-v16.hex"))
     );
     assert_eq!(
         InodeBody::decode(&hex(include_str!("fixtures/inode-chunks-v7.hex"))),
@@ -392,4 +422,13 @@ fn sparse_gaps_and_partial_object_references_roundtrip() {
     assert!(c.validate().is_ok());
     c.size = u64::MAX;
     assert!(c.validate().is_err());
+}
+
+#[test]
+fn inline_user_attributes_have_a_stable_tag_and_reject_unknown_storage() {
+    let attrs = UserXattrs::Inline([(b"user.x".to_vec(), vec![0xff])].into());
+    let mut wire = postcard::to_allocvec(&attrs).unwrap();
+    assert_eq!(wire, b"\x00\x01\x06user.x\x01\xff");
+    wire[0] = 1;
+    assert!(postcard::from_bytes::<UserXattrs>(&wire).is_err());
 }

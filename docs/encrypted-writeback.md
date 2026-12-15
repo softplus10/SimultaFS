@@ -83,7 +83,7 @@ metadata). Quota/storage errors are reported. As with any fsync-backed store,
 power-loss durability requires a local filesystem and device honoring sync.
 OS swap and process dumps are outside the queue encryption boundary.
 
-A data intent's optional inode marker 0xb001 (`SMTFSWB1` + UUID) proves its exact
+A data intent's optional `writeback_receipt` UUID in the encrypted inode proves its exact
 publication. A client-specific encrypted `writeback/<client UUID>` logical key
 stores the last processed namespace sequence in the same root CAS. This is a
 reserved logical namespace, not an independent mutable root. Together these

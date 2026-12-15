@@ -427,14 +427,6 @@ impl Volume {
             report.namespace_versions_deleted = namespace
                 .sweep_versions(&roots, Some(&guard), options.max_objects)
                 .await?;
-            drop(view);
-            drop(transaction);
-            namespace.release_idle_reader_fence().await?;
-            self.store
-                .namespace_store()
-                .ok_or(Error::Invalid)?
-                .release_idle_reader_fence()
-                .await?;
         }
         Ok(report)
     }

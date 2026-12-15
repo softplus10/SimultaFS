@@ -16,6 +16,7 @@ mod password_input;
 mod remove_key;
 mod s3;
 mod scrub;
+mod set_gc_policy;
 #[cfg(feature = "sharing")]
 mod share;
 mod snapshot;
@@ -49,7 +50,7 @@ enum Command {
     #[command(name = "mount_test")]
     MountTest(mount_test::Args),
     /// Initialize a new encrypted volume in an unused S3 prefix.
-    Format(args::VolumeArgs),
+    Format(format::Args),
     /// Replace the password wrapping a selected keyslot.
     ChangeKey(change_key::Args),
     /// Add another password for this volume.
@@ -66,8 +67,10 @@ enum Command {
     Fsck(fsck::Args),
     /// Authenticate data in the live tree and saved snapshots.
     Scrub(scrub::Args),
-    /// Inspect unreachable objects; deletion requires all clients to be stopped.
+    /// Inspect objects or collect them in online or exclusive offline mode.
     Gc(gc::Args),
+    /// Update the encrypted online GC policy while mounts and collectors are stopped.
+    SetGcPolicy(set_gc_policy::Args),
     /// Mount an encrypted S3 volume with experimental writable FUSE support.
     Mount(mount::Args),
     /// Inspect S3 connectivity without modifying the bucket.
@@ -96,6 +99,7 @@ pub(crate) fn run() -> Result<(), ConnectionError> {
         Command::Fsck(args) => fsck::run(args),
         Command::Scrub(args) => scrub::run(args),
         Command::Gc(args) => gc::run(args),
+        Command::SetGcPolicy(args) => set_gc_policy::run(args),
         Command::Mount(args) => mount::run(args),
         Command::S3 { command } => s3::run(command),
     }
@@ -177,7 +181,7 @@ mod tests {
         let Command::Format(args) = cli.command else {
             panic!()
         };
-        assert_eq!(args.pack_size, simultafs::volume::DEFAULT_PACK_SIZE);
+        assert_eq!(args.volume.pack_size, simultafs::volume::DEFAULT_PACK_SIZE);
 
         let cli = Cli::try_parse_from([
             "simultafs",
@@ -336,6 +340,79 @@ mod tests {
     }
 
     #[test]
+    fn online_gc_policy_flags_belong_to_volume_creation() {
+        let gc_flags = [
+            "--gc-interval-seconds",
+            "600",
+            "--gc-retention-seconds",
+            "172800",
+            "--gc-max-objects",
+            "50000",
+        ];
+        assert!(
+            Cli::try_parse_from(
+                ["simultafs", "format", "--bucket", "b"]
+                    .into_iter()
+                    .chain(gc_flags),
+            )
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from(
+                [
+                    "simultafs",
+                    "mount",
+                    "--bucket",
+                    "b",
+                    "--cache-dir",
+                    "/cache",
+                    "/mnt"
+                ]
+                .into_iter()
+                .chain(gc_flags),
+            )
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "simultafs",
+                "gc",
+                "--bucket",
+                "b",
+                "--online",
+                "--max-objects",
+                "50000",
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn gc_policy_edit_requires_offline_assertion_and_a_valid_update() {
+        let command = ["simultafs", "set-gc-policy", "--bucket", "b"];
+        for flags in [
+            vec!["--max-objects", "200000"],
+            vec!["--offline"],
+            vec!["--offline", "--max-objects", "0"],
+            vec!["--offline", "--interval-seconds", "4294967296"],
+        ] {
+            assert!(Cli::try_parse_from(command.into_iter().chain(flags)).is_err());
+        }
+        assert!(
+            Cli::try_parse_from(command.into_iter().chain([
+                "--offline",
+                "--max-objects",
+                "200000",
+                "--interval-seconds",
+                "0",
+                "--retention-seconds",
+                "172800",
+            ]))
+            .is_ok()
+        );
+    }
+
+    #[test]
     fn gc_deletion_requires_an_explicit_collection_mode() {
         let error = Cli::try_parse_from(["simultafs", "gc", "--bucket", "test-bucket", "--delete"])
             .err()
@@ -361,8 +438,6 @@ mod tests {
                 "test-bucket",
                 "--delete",
                 "--online",
-                "--retention-seconds",
-                "60"
             ])
             .is_ok()
         );

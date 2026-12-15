@@ -2,14 +2,31 @@
 pub mod development;
 mod directory;
 mod file;
+mod flock;
 mod handles;
 mod inodes;
 mod permissions;
 mod state;
+mod xattrs;
 use fuser::*;
 pub use state::S3Filesystem;
 use std::{ffi::OsStr, time::SystemTime};
 impl Filesystem for S3Filesystem {
+    fn flock(
+        &self,
+        req: &Request,
+        _ino: INodeNo,
+        fh: FileHandle,
+        typ: i32,
+        wait: bool,
+        reply: ReplyEmpty,
+    ) {
+        self.handle_flock(req.unique(), fh, typ, wait, reply);
+    }
+
+    fn interrupt(&self, unique: RequestId) {
+        self.flock.interrupt(unique)
+    }
     fn statfs(&self, _req: &Request, _ino: INodeNo, reply: ReplyStatfs) {
         let _trace = simultafs::request_trace::operation("statfs");
         // Virtual display capacity only; no usage requests or remote quota.
@@ -37,11 +54,20 @@ impl Filesystem for S3Filesystem {
         // Keep normal I/O direct, but let the kernel manage mapped pages.
         // The high capability bit is carried in the extended INIT reply.
         config
-            .add_capabilities(InitFlags::FUSE_INIT_EXT | InitFlags::FUSE_DIRECT_IO_ALLOW_MMAP)
+            .add_capabilities(
+                InitFlags::FUSE_INIT_EXT
+                    | InitFlags::FUSE_DIRECT_IO_ALLOW_MMAP
+                    | InitFlags::FUSE_FLOCK_LOCKS,
+            )
             .map_err(|_| {
-                log::error!("S3 mounts require Linux FUSE DIRECT_IO_ALLOW_MMAP support");
+                log::error!(
+                    "S3 mounts require Linux FUSE DIRECT_IO_ALLOW_MMAP and FLOCK_LOCKS support"
+                );
                 std::io::Error::from_raw_os_error(libc::EOPNOTSUPP)
             })?;
+        config
+            .add_capabilities(InitFlags::FUSE_POSIX_ACL | InitFlags::FUSE_DONT_MASK)
+            .map_err(|_| std::io::Error::from_raw_os_error(libc::EOPNOTSUPP))?;
         Ok(())
     }
     fn forget(&self, _req: &Request, ino: INodeNo, nlookup: u64) {
@@ -55,6 +81,34 @@ impl Filesystem for S3Filesystem {
     fn getattr(&self, _req: &Request, ino: INodeNo, _fh: Option<FileHandle>, reply: ReplyAttr) {
         let _trace = simultafs::request_trace::operation("getattr");
         self.handle_getattr(_req, ino, _fh, reply)
+    }
+    fn getxattr(&self, _req: &Request, ino: INodeNo, name: &OsStr, size: u32, reply: ReplyXattr) {
+        let _trace = simultafs::request_trace::operation("getxattr");
+        self.handle_getxattr(ino, name, size, reply);
+    }
+    fn listxattr(&self, _req: &Request, ino: INodeNo, size: u32, reply: ReplyXattr) {
+        let _trace = simultafs::request_trace::operation("listxattr");
+        self.handle_listxattr(ino, size, reply);
+    }
+    fn setxattr(
+        &self,
+        req: &Request,
+        ino: INodeNo,
+        name: &OsStr,
+        value: &[u8],
+        flags: i32,
+        position: u32,
+        reply: ReplyEmpty,
+    ) {
+        let _trace = simultafs::request_trace::operation("setxattr");
+        if position != 0 {
+            return reply.error(Errno::EINVAL);
+        }
+        self.handle_setxattr(req, ino, name, value, flags, reply);
+    }
+    fn removexattr(&self, req: &Request, ino: INodeNo, name: &OsStr, reply: ReplyEmpty) {
+        let _trace = simultafs::request_trace::operation("removexattr");
+        self.handle_removexattr(req, ino, name, reply);
     }
     fn create(
         &self,

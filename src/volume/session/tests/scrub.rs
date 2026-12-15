@@ -57,10 +57,7 @@ async fn scrub_authenticates_shared_records_once_across_live_and_snapshot_trees(
         server.state.chunk_gets.lock().unwrap()[&pack] - reads.get(&pack).copied().unwrap_or(0),
         2
     );
-    assert_eq!(
-        fixture::without_root_register(server.state.objects.lock().unwrap().clone()),
-        fixture::without_root_register(before),
-    );
+    assert!(*server.state.objects.lock().unwrap() == before);
     let error = volume
         .scrub(ScrubOptions {
             max_records: 1,

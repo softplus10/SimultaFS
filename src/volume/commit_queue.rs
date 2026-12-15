@@ -19,7 +19,7 @@ pub(crate) enum Mutation {
         name: String,
         kind: u8,
         metadata: Metadata,
-        inherit: bool,
+        inherit: Option<u16>,
     },
     Symlink {
         parent: Id,
@@ -52,6 +52,12 @@ pub(crate) enum Mutation {
         update: MetadataUpdate,
         actor: (u32, u32),
     },
+    UserXattr {
+        id: Id,
+        name: Vec<u8>,
+        edit: super::xattrs::XattrEdit,
+        changed: crate::format::metadata::Timestamp,
+    },
     /// Built by `Volume::prepare_publish`; its revisions are already uploaded.
     Publish(Box<PreparedPublish>),
     Local(Arc<super::local_namespace::Record>),
@@ -59,6 +65,7 @@ pub(crate) enum Mutation {
 }
 #[derive(Clone)]
 pub(crate) struct PreparedPublish {
+    pub(super) fence: Option<super::flock::WriteFence>,
     pub(super) loaded: Loaded,
     pub(super) writes: Vec<crate::storage::namespace::PreparedWrite>,
     pub(super) before: std::collections::BTreeMap<[u8; 16], crate::format::gc::PackStamp>,
@@ -467,9 +474,12 @@ impl CommitQueue {
                 }
             }
             let optimistic = attempt == 0
-                && !batch
-                    .iter()
-                    .any(|t| matches!(t.operation, Mutation::Metadata { .. }));
+                && !batch.iter().any(|t| {
+                    matches!(
+                        t.operation,
+                        Mutation::Metadata { .. } | Mutation::UserXattr { .. }
+                    )
+                });
             let transaction = if optimistic {
                 namespace.begin_optimistic().await?
             } else {
@@ -624,8 +634,8 @@ async fn apply(
             kind,
             metadata,
             inherit,
-        } => Reply::inode(if *inherit {
-            view.create_inheriting_metadata_inner(*parent, name, *kind, metadata.clone())
+        } => Reply::inode(if let Some(umask) = inherit {
+            view.create_inheriting_metadata_inner(*parent, name, *kind, metadata.clone(), *umask)
                 .await?
         } else {
             view.create_with_metadata_inner(*parent, name, *kind, metadata.clone())
@@ -671,8 +681,22 @@ async fn apply(
                     .await?,
             )
         }
+        UserXattr {
+            id,
+            name,
+            edit,
+            changed,
+        } => {
+            view.edit_user_xattr_inner(*id, name, edit, *changed)
+                .await?;
+            Reply::Done
+        }
         // Revisions were uploaded outside the lane; stage their references only.
         Publish(prepared) => {
+            if !transaction.is_workspace() {
+                view.check_write_fence(prepared.loaded.body.id, prepared.fence)
+                    .await?;
+            }
             if !transaction.stage_prepared(&prepared.writes).await? {
                 return Err(Error::Conflict);
             }

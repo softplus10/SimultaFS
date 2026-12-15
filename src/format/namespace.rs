@@ -1,11 +1,11 @@
-//! Atomic namespace v6: shared COW metadata, retained roots and online GC fences.
+//! Atomic namespace v10: shared COW metadata, retained roots and online GC fences.
 use super::{
     codec,
     header::{Algorithm, FormatError, SealedRegion},
 };
 use serde::{Deserialize, Serialize};
 
-pub const VERSION: u16 = 6;
+pub const VERSION: u16 = 10;
 pub const MAX_INLINE: usize = 4096;
 pub const MAX_PAGE: usize = 64 * 1024;
 pub const MAX_ROOT: usize = 16 * 1024;
@@ -13,6 +13,7 @@ pub const LEAF_ENTRIES: usize = crate::btree::MAX_ITEMS;
 pub const FANOUT: usize = crate::btree::MAX_ITEMS;
 pub const TARGET_PAGE: usize = crate::btree::TARGET_BYTES;
 pub const RECENT_COMMITS: usize = 256;
+pub const MAX_FLOCK_LEASES: usize = 256;
 pub const MAX_DEPTH: usize = 64;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -38,7 +39,15 @@ pub struct Root {
     #[serde(deserialize_with = "codec::bounded::<_, _, RECENT_COMMITS>")]
     pub recent: Vec<[u8; 16]>,
     pub gc: super::gc::State,
+    #[serde(deserialize_with = "codec::bounded::<_, _, MAX_FLOCK_LEASES>")]
+    pub flock_leases: Vec<FlockLease>,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FlockLease {
+    pub session: [u8; 16],
+    pub expires: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Entry {
     pub key: String,
@@ -121,6 +130,17 @@ impl Root {
     pub fn decode(bytes: &[u8]) -> Result<Self, FormatError> {
         let root: Self = codec::unframe(b"SMTFSNSR", VERSION, MAX_ROOT, bytes)?;
         root.gc.validate(root.generation)?;
+        if root
+            .flock_leases
+            .iter()
+            .any(|lease| lease.session == [0; 16])
+            || root
+                .flock_leases
+                .windows(2)
+                .any(|pair| pair[0].session >= pair[1].session)
+        {
+            return Err(FormatError::Invalid("flock lease registry"));
+        }
         if let Some(r) = &root.tree {
             r.validate(MAX_PAGE)?;
         }

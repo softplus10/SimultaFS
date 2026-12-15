@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Derive synthetic header-v11/inode-v14 serialization fixtures independently.
+"""Derive synthetic header-v13/inode-v16 serialization fixtures independently.
 
 These are serialization test vectors, not encrypted volumes or a migration tool.
-The envelopes retain their fields; the body removes its zero-valued lease option.
+The plaintext fixtures track schema changes to the header and inode.
 No Rust serializer is used. Old fixtures remain to exercise explicit rejection.
 """
 from pathlib import Path
@@ -42,3 +42,32 @@ for old, new in [('header-v10', 'header-v11'),
     encoded = bytearray.fromhex((fixtures/(old+'.hex')).read_text())
     encoded[8:10] = (11).to_bytes(2, 'little')
     (fixtures/(new+'.hex')).write_text(encoded.hex(' ')+'\n')
+
+for old, new, version in [
+    ('header-v11', 'header-v12', 12),
+    ('header-config-v11', 'header-config-v12', 12),
+    ('inode-inline-v14', 'inode-inline-v15', 15),
+    ('inode-chunks-v14', 'inode-chunks-v15', 15),
+    ('inode-object-v14', 'inode-object-v15', 15),
+]:
+    encoded = bytearray.fromhex((fixtures/(old+'.hex')).read_text())
+    encoded[8:10] = version.to_bytes(2, 'little')
+    if old == 'header-config-v11':
+        # Postcard unsigned varints for interval=300, retention=86400, budget=100000.
+        assert encoded[-1] == 0  # Empty extension list.
+        encoded[-1:-1] = bytes.fromhex('ac 02 80 a3 05 a0 8d 06')
+    elif old in ('inode-inline-v14', 'inode-chunks-v14'):
+        assert encoded[-1] == 0
+        encoded[-1:-1] = bytes([0])  # No writeback receipt.
+    encoded[12:16] = (len(encoded)-16).to_bytes(4, 'little')
+    (fixtures/(new+'.hex')).write_text(encoded.hex(' ')+'\n')
+
+for name, version in [('header', 13), ('header-config', 13),
+                      ('inode-inline', 16), ('inode-chunks', 16), ('inode-object', 16)]:
+    encoded = bytearray.fromhex((fixtures / f'{name}-v{version-1}.hex').read_text())
+    encoded[8:10] = version.to_bytes(2, 'little')
+    if name in ('inode-inline', 'inode-chunks'):
+        assert encoded[-1] == 0
+        encoded[-2:-2] = bytes(4)  # Inline tag, empty map, absent access and default ACLs.
+        encoded[12:16] = (len(encoded)-16).to_bytes(4, 'little')
+    (fixtures / f'{name}-v{version}.hex').write_text(encoded.hex(' ')+'\n')

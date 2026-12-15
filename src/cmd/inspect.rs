@@ -27,14 +27,16 @@ pub(super) fn run(args: Args) -> Result<(), ConnectionError> {
         connection(args.key.s3)?,
         &args.key.prefix,
     ))?;
-    if args.verify {
+    let gc_policy = if args.verify {
         let password = password_input::read(
             args.key.password_file.as_deref(),
             "Volume password: ",
             false,
         )?;
-        session.verify(args.key.slot.map(|id| *id.as_bytes()), &password)?;
-    }
+        Some(session.verify(args.key.slot.map(|id| *id.as_bytes()), &password)?)
+    } else {
+        None
+    };
     let h = session.header();
     if args.id_only {
         println!("{}", uuid::Uuid::from_bytes(h.filesystem_id));
@@ -52,6 +54,12 @@ pub(super) fn run(args: Args) -> Result<(), ConnectionError> {
     println!("Volume ID: {}", uuid::Uuid::from_bytes(h.filesystem_id));
     println!("ETag: {}", session.etag());
     println!("Header cipher ID: {}", h.protected.algorithm.id);
+    if let Some(policy) = gc_policy {
+        println!(
+            "Online GC: interval={} seconds (0 means manual), retention={} seconds, max objects={}",
+            policy.interval_seconds, policy.retention_seconds, policy.max_objects
+        );
+    }
     println!("Keyslots: {}", h.keyslots.len());
     for s in &h.keyslots {
         println!("Slot UUID: {}", uuid::Uuid::from_bytes(s.id));

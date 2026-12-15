@@ -1,5 +1,5 @@
 //! Requires a disposable S3 bucket. Run explicitly with --ignored --test-threads=1.
-use simultafs::volume::WriterPolicy;
+use simultafs::volume::{GcPolicy, WriterPolicy};
 use simultafs::{
     crypto,
     format::{
@@ -27,20 +27,43 @@ fn prefix() -> String {
     )
 }
 
+async fn format_online_gc_volume(
+    store: impl Into<Arc<dyn simultafs::storage::ObjectStore>>,
+    prefix: String,
+    password: &[u8],
+    writer: WriterPolicy,
+    interval_seconds: u64,
+) -> Arc<Volume> {
+    Volume::format_with_metadata_and_gc_policy(
+        store,
+        prefix,
+        password,
+        writer,
+        simultafs::format::metadata::Metadata::new(0, 0, 0o755),
+        GcPolicy {
+            interval_seconds,
+            retention_seconds: 0,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap()
+}
+
 #[tokio::test]
 #[ignore = "requires a disposable real S3/MinIO bucket"]
 async fn online_gc_shared_pack_snapshots_and_open_unlinked_files() {
-    use simultafs::volume::{OnlineGcOptions, SnapshotOptions};
+    use simultafs::volume::SnapshotOptions;
     let c = connection();
     let prefix = prefix();
-    let v = Volume::format(
+    let v = format_online_gc_volume(
         c.clone(),
         prefix.clone(),
         b"online gc",
         WriterPolicy::default(),
+        0,
     )
-    .await
-    .unwrap();
+    .await;
     let cache = std::env::temp_dir().join(format!(
         "simultafs-online-gc-{}",
         uuid::Uuid::from_bytes(crypto::random_uuid().unwrap()).simple()
@@ -73,16 +96,11 @@ async fn online_gc_shared_pack_snapshots_and_open_unlinked_files() {
     drop(f);
     let mut open = v.file(v.load(clone).await.unwrap(), &cache).unwrap();
     v.unlink(v.root, "clone").await.unwrap();
-    let opts = OnlineGcOptions {
-        delete: true,
-        retention: Duration::ZERO,
-        ..Default::default()
-    };
-    v.collect_garbage_online(opts).await.unwrap();
+    v.collect_garbage_online(true).await.unwrap();
     assert_eq!(open.read(0, 8192).await.unwrap(), vec![1; 8192]);
     drop(open);
-    v.collect_garbage_online(opts).await.unwrap();
-    v.collect_garbage_online(opts).await.unwrap();
+    v.collect_garbage_online(true).await.unwrap();
+    v.collect_garbage_online(true).await.unwrap();
     assert!(c.get(&shared[0].key, 10000).await.unwrap().is_some());
     let saved = v.open_snapshot(snapshot.id).await.unwrap();
     let mut sf = saved.file(saved.load(id).await.unwrap(), &cache).unwrap();
@@ -92,7 +110,7 @@ async fn online_gc_shared_pack_snapshots_and_open_unlinked_files() {
     v.delete_snapshot(snapshot.id, SnapshotOptions::default())
         .await
         .unwrap();
-    let report = v.collect_garbage_online(opts).await.unwrap();
+    let report = v.collect_garbage_online(true).await.unwrap();
     assert!(report.deleted_objects > 0);
     assert!(c.get(&shared[0].key, 10000).await.unwrap().is_none());
     let mut f = v.file(v.load(id).await.unwrap(), &cache).unwrap();
@@ -105,17 +123,16 @@ async fn online_gc_shared_pack_snapshots_and_open_unlinked_files() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires a disposable real S3/MinIO bucket"]
 async fn online_gc_runs_with_an_independent_minio_writer() {
-    use simultafs::volume::OnlineGcOptions;
     let c = connection();
     let prefix = prefix();
-    let v = Volume::format(
+    let v = format_online_gc_volume(
         c.clone(),
         prefix.clone(),
         b"online concurrency",
         WriterPolicy::default(),
+        0,
     )
-    .await
-    .unwrap();
+    .await;
     let id = v
         .create(v.root, "stable", inode::FILE)
         .await
@@ -150,16 +167,11 @@ async fn online_gc_runs_with_an_independent_minio_writer() {
         }
         writer
     });
-    let options = OnlineGcOptions {
-        delete: true,
-        retention: Duration::ZERO,
-        ..Default::default()
-    };
     // Continuous writers may exhaust one planning budget. Retrying is safe:
     // every actual deletion already has a persistent fenced manifest.
-    let first = v.collect_garbage_online(options).await;
+    let first = v.collect_garbage_online(true).await;
     let writer = task.await.unwrap();
-    let second = v.collect_garbage_online(options).await.unwrap();
+    let second = v.collect_garbage_online(true).await.unwrap();
     assert_eq!(v.list(v.root).await.unwrap().len(), 33);
     assert_eq!(writer.list(writer.root).await.unwrap().len(), 33);
     let mut f = writer.file(writer.load(id).await.unwrap(), &cache).unwrap();
@@ -172,12 +184,9 @@ async fn online_gc_runs_with_an_independent_minio_writer() {
 #[tokio::test]
 #[ignore = "requires a disposable real S3/MinIO bucket"]
 async fn online_gc_reopens_a_durable_manifest_after_delete_failure() {
-    use simultafs::{
-        storage::{
-            BoxFuture, ObjectStore,
-            s3::{ConnectionError, ObjectPage, StoredObject},
-        },
-        volume::OnlineGcOptions,
+    use simultafs::storage::{
+        BoxFuture, ObjectStore,
+        s3::{ConnectionError, ObjectPage, StoredObject},
     };
     use std::sync::atomic::{AtomicBool, Ordering};
     struct Interrupt {
@@ -244,14 +253,14 @@ async fn online_gc_reopens_a_durable_manifest_after_delete_failure() {
         fail: AtomicBool::new(false),
     });
     let store: Arc<dyn ObjectStore> = interrupted.clone();
-    let v = Volume::format(
+    let v = format_online_gc_volume(
         store,
         prefix.clone(),
         b"durable GC",
         WriterPolicy::default(),
+        0,
     )
-    .await
-    .unwrap();
+    .await;
     let cache = std::env::temp_dir().join(format!(
         "simultafs-gc-reopen-{}",
         uuid::Uuid::from_bytes(crypto::random_uuid().unwrap()).simple()
@@ -271,13 +280,8 @@ async fn online_gc_reopens_a_durable_manifest_after_delete_failure() {
     f.write(0, &vec![8; 8192]).await.unwrap();
     f.commit().await.unwrap();
     drop(f);
-    let options = OnlineGcOptions {
-        delete: true,
-        retention: Duration::ZERO,
-        ..Default::default()
-    };
     interrupted.fail.store(true, Ordering::SeqCst);
-    assert!(v.collect_garbage_online(options).await.is_err());
+    assert!(v.collect_garbage_online(true).await.is_err());
     v.create(v.root, "survivor", inode::FILE).await.unwrap();
     drop(v); // Lose every in-memory collector object; keep only real S3 state.
     let v = Volume::open(
@@ -289,7 +293,7 @@ async fn online_gc_reopens_a_durable_manifest_after_delete_failure() {
     )
     .await
     .unwrap();
-    let report = v.collect_garbage_online(options).await.unwrap();
+    let report = v.collect_garbage_online(true).await.unwrap();
     assert!(report.resumed_deletions > 0);
     assert!(c.get(&old[0].key, 10000).await.unwrap().is_none());
     assert!(v.lookup(v.root, "survivor").await.unwrap().is_some());
@@ -1198,6 +1202,10 @@ async fn gc_reclaims_over_100k_retired_objects_with_more_than_4096_live_inodes()
                 deleted: false,
                 nlink: 1,
                 mutations: vec![],
+                xattrs: Default::default(),
+                access_acl: None,
+                default_acl: None,
+                writeback_receipt: None,
                 extensions: vec![],
             };
             revisions.push(seal(&body, &SecretKey::generate().unwrap()));
@@ -1211,6 +1219,10 @@ async fn gc_reclaims_over_100k_retired_objects_with_more_than_4096_live_inodes()
             deleted: false,
             nlink: 2,
             mutations: vec![],
+            xattrs: Default::default(),
+            access_acl: None,
+            default_acl: None,
+            writeback_receipt: None,
             extensions: vec![],
         };
         revisions.push(seal(&body, &SecretKey::generate().unwrap()));
@@ -1535,7 +1547,7 @@ async fn canonical_revisions_rebase_across_root_collapse_without_reupload_and_su
         n.sweep_versions(&[snapshot_tree], None, 10000)
             .await
             .unwrap(),
-        5 // one old metadata page and four obsolete/prepared history objects
+        5 // one old metadata page and four history objects
     );
     assert_eq!(
         frozen.get(&key, 8).await.unwrap().unwrap().bytes,
@@ -1560,7 +1572,7 @@ async fn online_gc_background_makes_progress_while_an_independent_writer_keeps_c
     let _ = env_logger::builder().is_test(true).try_init();
     use simultafs::storage::s3::{ConnectionError, ObjectPage, StoredObject};
     use simultafs::storage::{BoxFuture, ObjectStore};
-    use simultafs::volume::{BackgroundGcOptions, MetadataUpdate};
+    use simultafs::volume::MetadataUpdate;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     struct SlowScan(Connection);
     impl ObjectStore for SlowScan {
@@ -1622,14 +1634,14 @@ async fn online_gc_background_makes_progress_while_an_independent_writer_keeps_c
     }
     let c = connection();
     let prefix = prefix();
-    let v = Volume::format(
+    let v = format_online_gc_volume(
         c.clone(),
         prefix.clone(),
         b"continuous gc",
         WriterPolicy::default(),
+        1,
     )
-    .await
-    .unwrap();
+    .await;
     let id = v.create(v.root, "data", inode::FILE).await.unwrap().body.id;
     let cache = std::env::temp_dir().join(format!(
         "simultafs-gc-continuous-{}",
@@ -1656,11 +1668,6 @@ async fn online_gc_background_makes_progress_while_an_independent_writer_keeps_c
             .await
             .unwrap();
     }
-    // Release the fixture builder's old reader registration before measuring
-    // the independently opened writer and collector.
-    v.collect_garbage_online(simultafs::volume::OnlineGcOptions::default())
-        .await
-        .unwrap();
     let writer = Volume::open(
         c.clone(),
         prefix.clone(),
@@ -1705,13 +1712,7 @@ async fn online_gc_background_makes_progress_while_an_independent_writer_keeps_c
             }
         })
     };
-    let gc = collector
-        .start_background_gc(BackgroundGcOptions {
-            interval: Duration::from_millis(20),
-            retention: Duration::ZERO,
-            max_objects: 100000,
-        })
-        .unwrap();
+    let gc = collector.start_background_gc().unwrap().unwrap();
     let completed = tokio::time::timeout(Duration::from_secs(90), async {
         while gc.completed_rounds() == 0 {
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1742,10 +1743,9 @@ async fn online_gc_background_makes_progress_while_an_independent_writer_keeps_c
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires a disposable real S3/MinIO bucket"]
 async fn online_gc_releases_more_than_a_transaction_of_real_packs() {
-    use simultafs::volume::OnlineGcOptions;
     let c = connection();
     let prefix = prefix();
-    let v = Volume::format(
+    let v = format_online_gc_volume(
         c.clone(),
         prefix.clone(),
         b"large release",
@@ -1754,9 +1754,9 @@ async fn online_gc_releases_more_than_a_transaction_of_real_packs() {
             pack_size: 65536,
             parallelism: 8,
         },
+        0,
     )
-    .await
-    .unwrap();
+    .await;
     let id = v
         .create(v.root, "large", inode::FILE)
         .await
@@ -1797,14 +1797,7 @@ async fn online_gc_releases_more_than_a_transaction_of_real_packs() {
     f.resize(0).unwrap();
     f.commit().await.unwrap();
     drop(f);
-    let report = v
-        .collect_garbage_online(OnlineGcOptions {
-            delete: true,
-            retention: Duration::ZERO,
-            max_objects: 100000,
-        })
-        .await
-        .unwrap();
+    let report = v.collect_garbage_online(true).await.unwrap();
     assert!(
         c.list_page(&format!("{prefix}packs/"), None)
             .await

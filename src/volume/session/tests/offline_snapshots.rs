@@ -775,3 +775,51 @@ async fn historical_catalog_entries_are_not_transitive_snapshot_pins() {
             .any(|key| key.starts_with("unit/packs/"))
     );
 }
+
+#[tokio::test]
+async fn native_acl_and_full_user_map_survive_clone_and_restore() {
+    use crate::{format::acl, volume::XattrSetMode::Set};
+    let server = Server::new();
+    let v = volume(&server, 1).await;
+    let id = v.create(v.root, "source", FILE).await.unwrap().body.id;
+    // One count byte, one name length byte, six name bytes and two value length bytes.
+    let data = vec![0xff; 16 * 1024 - 10];
+    v.set_xattr(id, b"user.x", &data, Set).await.unwrap();
+    assert!(matches!(
+        v.set_xattr(id, b"user.y", &[], Set).await,
+        Err(Error::NoSpace)
+    ));
+
+    let mut acl = 2_u32.to_le_bytes().to_vec();
+    for (tag, permissions) in [(1_u16, 6_u16), (4, 4), (16, 4), (32, 0)] {
+        acl.extend(tag.to_le_bytes());
+        acl.extend(permissions.to_le_bytes());
+        acl.extend(u32::MAX.to_le_bytes());
+    }
+    v.set_acl(id, acl::ACCESS, &acl, Set, (0, 0)).await.unwrap();
+    let original = v.load(id).await.unwrap().body;
+    assert!(original.extensions.is_empty());
+    let inode::UserXattrs::Inline(values) = &original.xattrs;
+    assert_eq!(values[b"user.x".as_slice()], data);
+    assert!(original.access_acl.is_some());
+    let mut invalid = original.clone();
+    invalid.metadata.mode ^= 0o040;
+    assert!(invalid.encode().is_err());
+    invalid = original;
+    invalid.default_acl = invalid.access_acl.clone();
+    assert!(invalid.encode().is_err());
+
+    let saved = v.create_snapshot("saved", offline()).await.unwrap();
+    let clone = v.clone_file(id, v.root, "clone").await.unwrap();
+    v.remove_acl(id, acl::ACCESS, 0).await.unwrap();
+    v.remove_xattr(id, b"user.x").await.unwrap();
+    let restored = v
+        .restore_snapshot(saved.id, v.root, "restored", offline())
+        .await
+        .unwrap();
+    let copy = v.lookup(restored.body.id, "source").await.unwrap().unwrap();
+    for target in [clone.body.id, copy.id] {
+        assert_eq!(v.get_xattr(target, acl::ACCESS).await.unwrap(), acl);
+        assert_eq!(v.get_xattr(target, b"user.x").await.unwrap(), data);
+    }
+}

@@ -1,13 +1,9 @@
-//! Opt-in, encrypted, fsync-backed local intents. Shared remote schemas stay v9/v13/v4.
-//! An authenticated inode extension proves publication after a lost local ACK.
+//! Opt-in, encrypted, fsync-backed local intents.
+//! An authenticated inode receipt proves publication after a lost local ACK.
 use super::{Error, Result, Volume};
 use crate::{
     crypto::{self, SecretKey, encryption, kdf},
-    format::{
-        header::{Extension, SealedRegion},
-        inode,
-        metadata::Metadata,
-    },
+    format::{header::SealedRegion, inode, metadata::Metadata},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -30,9 +26,7 @@ pub const SMALL_FILE_LIMIT: usize = 64 * 1024;
 const MAX_RECORD: usize = 256 * 1024;
 const MAX_ENTRIES: usize = 65_536;
 const MAX_ENVELOPE: usize = 128 * 1024 * 1024;
-const MARKER: u16 = 0xb001;
 const MAGIC: &[u8; 8] = b"SMTFSWJ1";
-const MARKER_MAGIC: &[u8; 8] = b"SMTFSWB1";
 type Id = [u8; 16];
 
 #[derive(Clone, Debug)]
@@ -83,6 +77,7 @@ pub(super) struct Intent {
     pub append: bool,
     pub fields: u8,
     pub actor: Option<(u32, u32)>,
+    pub fence: Option<super::flock::WriteFence>,
 }
 impl Intent {
     pub fn validate(&self) -> Result<()> {
@@ -167,6 +162,17 @@ impl Cipher {
         let mut aad = self.aad.clone();
         aad.extend_from_slice(name.as_bytes());
         Ok(encryption::open(&region, &self.key, &aad)?)
+    }
+}
+// Both old record layouts end immediately before the optional write fence.
+fn decode_journal_payload<T: serde::de::DeserializeOwned>(kind: i64, plain: &[u8]) -> Result<T> {
+    match postcard::from_bytes(plain) {
+        Err(postcard::Error::DeserializeUnexpectedEnd) if matches!(kind, DATA | NAMESPACE) => {
+            let mut legacy = Zeroizing::new(plain.to_vec());
+            legacy.push(0);
+            postcard::from_bytes(&legacy).map_err(|e| Error::Other(e.into()))
+        }
+        result => result.map_err(|e| Error::Other(e.into())),
     }
 }
 pub struct Journal {
@@ -417,8 +423,7 @@ impl Journal {
                 .into_bytes();
             let bytes = read_private(&entry.path())?;
             let plain = journal.cipher.open(name, &bytes)?;
-            let intent: Intent =
-                postcard::from_bytes(&plain).map_err(|e| Error::Other(e.into()))?;
+            let intent: Intent = decode_journal_payload(DATA, &plain)?;
             intent.validate()?;
             if intent.intent != id {
                 return Err(Error::Invalid);
@@ -492,8 +497,7 @@ impl Journal {
                 let bytes: Vec<u8> = row.get(3)?;
                 let plain = j.open_record(kind, &key, &bytes)?;
                 if kind == DATA {
-                    let intent: Intent =
-                        postcard::from_bytes(&plain).map_err(|e| Error::Other(e.into()))?;
+                    let intent: Intent = decode_journal_payload(DATA, &plain)?;
                     intent.validate()?;
                     if id_string(intent.intent) != key {
                         return Err(Error::Invalid);
@@ -508,7 +512,7 @@ impl Journal {
                     }
                 } else if kind == NAMESPACE {
                     let record: super::local_namespace::Record =
-                        postcard::from_bytes(&plain).map_err(|e| Error::Other(e.into()))?;
+                        decode_journal_payload(NAMESPACE, &plain)?;
                     if format!("{:020}", record.sequence) != key || record.sequence == 0 {
                         return Err(Error::Invalid);
                     }
@@ -582,7 +586,7 @@ impl Journal {
         bytes: &[u8],
     ) -> Result<T> {
         let plain = self.open_record(kind, key, bytes)?;
-        postcard::from_bytes(&plain).map_err(|e| Error::Other(e.into()))
+        decode_journal_payload(kind, &plain)
     }
     pub(super) fn put_record<T: Serialize>(
         &self,
@@ -1007,38 +1011,6 @@ fn is_temp(name: &str) -> bool {
         .is_some_and(|s| s.len() == 32 && uuid::Uuid::parse_str(s).is_ok())
 }
 
-pub(super) fn marker(body: &inode::InodeBody) -> Result<Option<Id>> {
-    let Some(extension) = body.extensions.iter().find(|e| e.kind == MARKER) else {
-        return Ok(None);
-    };
-    if extension.required
-        || extension.value.len() != 24
-        || !extension.value.starts_with(MARKER_MAGIC)
-    {
-        return Err(Error::Other(
-            "unsupported writeback receipt extension".into(),
-        ));
-    }
-    Ok(Some(extension.value[8..].try_into().unwrap()))
-}
-pub(super) fn mark(body: &mut inode::InodeBody, intent: Id) -> Result<()> {
-    marker(body)?;
-    let value = MARKER_MAGIC.iter().copied().chain(intent).collect();
-    if let Some(extension) = body.extensions.iter_mut().find(|e| e.kind == MARKER) {
-        extension.value = value;
-    } else {
-        if body.extensions.len() >= crate::format::header::MAX_EXTENSIONS {
-            return Err(Error::TooLarge);
-        }
-        body.extensions.push(Extension {
-            kind: MARKER,
-            required: false,
-            value,
-        });
-        body.extensions.sort_by_key(|e| e.kind);
-    }
-    Ok(())
-}
 impl Volume {
     pub fn persistent_writeback_enabled(&self) -> bool {
         self.journal.lock().unwrap().is_some()
@@ -1099,7 +1071,7 @@ impl Volume {
                     }
                     Err(error) => return Err(error),
                 };
-                if marker(&latest.body)? == Some(intent.intent) {
+                if latest.body.writeback_receipt == Some(intent.intent) {
                     journal.blocking(move |j| j.ack(receipt)).await?;
                     recovered += 1;
                     continue;
@@ -1140,7 +1112,10 @@ impl Volume {
             {
                 match result {
                     Ok(()) => recovered += 1,
-                    Err(Error::Conflict) => {
+                    Err(error)
+                        if matches!(error, Error::Conflict | Error::LockLost)
+                            || error.is_stale() =>
+                    {
                         journal
                             .blocking(move |j| {
                                 j.mark_conflicts(

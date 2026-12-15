@@ -34,7 +34,6 @@ struct Memory {
     value_gate: Mutex<Option<Arc<tokio::sync::Barrier>>>,
     reject_value: AtomicBool,
     ambiguous_conflict: AtomicBool,
-    expire_after_applied: Mutex<Option<NamespaceStore>>,
     forced_root_conflicts: AtomicU64,
     root_reads: AtomicU64,
     fence_on_root_read: Mutex<Option<(u64, NamespaceStore)>>,
@@ -164,9 +163,6 @@ impl ObjectStore for Memory {
             if root && self.lose_root.swap(false, Ordering::SeqCst) {
                 return Err("injected lost response".into());
             }
-            if root && let Some(ns) = self.expire_after_applied.lock().unwrap().take() {
-                ns.expire_reader_for_test();
-            }
             Ok(PutResult::Applied(etag))
         })
     }
@@ -279,71 +275,6 @@ async fn bytes(store: &dyn ObjectStore, key: &str) -> Option<Vec<u8>> {
 }
 
 #[tokio::test]
-async fn online_gc_expired_reader_cannot_publish_or_renew_after_resume() {
-    let (_, ns) = setup().await;
-    let tx = ns.begin().await.unwrap();
-    tx.put("unit/pending", vec![1], None).await.unwrap();
-    ns.expire_reader_for_test();
-    let e = ns.commit(&tx).await.unwrap_err();
-    assert_eq!(
-        e.downcast_ref::<std::io::Error>().unwrap().raw_os_error(),
-        Some(libc::ESTALE)
-    );
-    assert!(ns.renew_reader_fence().await.is_err());
-    assert!(ns.begin().await.is_err());
-}
-
-#[tokio::test]
-async fn online_gc_missing_client_registration_fences_a_stale_cas_rebase() {
-    let (_, ns) = setup().await;
-    let tx = ns.begin().await.unwrap();
-    tx.put("unit/pending", vec![1], None).await.unwrap();
-    ns.with_empty_caches()
-        .discard_history_offline()
-        .await
-        .unwrap();
-    let e = ns.commit(&tx).await.unwrap_err();
-    assert_eq!(
-        e.downcast_ref::<std::io::Error>().unwrap().raw_os_error(),
-        Some(libc::ESTALE)
-    );
-}
-
-#[tokio::test]
-async fn online_gc_heartbeats_preserve_full_scan_content_guards_and_prepared_plans() {
-    let (_, ns) = setup().await;
-    ns.put("unit/live", vec![1], None).await.unwrap();
-    let tx = ns.begin().await.unwrap();
-    tx.require_unchanged_root();
-    let value = tx.get("unit/live", 10).await.unwrap().unwrap();
-    tx.put("unit/live", vec![2], Some(&value.etag))
-        .await
-        .unwrap();
-    ns.renew_reader_fence().await.unwrap();
-    assert!(
-        ns.commit(&tx).await.unwrap(),
-        "heartbeat-only CAS must allow full-scan rebase"
-    );
-    drop(tx);
-    let root = ns.gc_begin().await.unwrap();
-    let etag = ns.gc_root().await.unwrap().1;
-    let history = ns.gc_history(&root, 100).await.unwrap();
-    let records: Vec<_> = history.iter().map(|(_, h)| h.clone()).collect();
-    let old: std::collections::BTreeSet<_> = history
-        .iter()
-        .map(|(r, _)| ns.gc_key("history", r))
-        .collect();
-    ns.renew_reader_fence().await.unwrap();
-    assert!(
-        ns.gc_install(&root, &etag, &records, &old, root.gc.floor)
-            .await
-            .unwrap(),
-        "reuse a plan after control-only updates"
-    );
-    assert_eq!(ns.gc_resume(100).await.unwrap(), old.len());
-    assert_eq!(bytes(&ns, "unit/live").await, Some(vec![2]));
-}
-#[tokio::test]
 async fn multiple_objects_publish_together_and_old_snapshots_remain_coherent() {
     let (_, n) = setup().await;
     let old = n.begin().await.unwrap();
@@ -370,7 +301,9 @@ async fn failed_root_publish_leaves_no_partial_metadata_and_offline_sweep_reclai
     assert!(bytes(&n, "unit/parent").await.is_none());
     assert!(bytes(&n, "unit/child").await.is_none());
     assert_eq!(n.sweep_versions(&[], None, 100_000).await.unwrap(), 2);
-    assert_eq!(m.objects.lock().unwrap().len(), 1);
+    let objects = m.objects.lock().unwrap();
+    assert_eq!(objects.len(), 1);
+    assert!(objects.contains_key("unit/namespace/root"));
 }
 #[tokio::test]
 async fn lost_root_response_resolves_via_authenticated_commit_receipt() {
@@ -605,6 +538,7 @@ async fn an_unresolved_put_still_fails_closed_after_its_receipt_window_expires()
         tree: None,
         recent: (1u128..=256).map(u128::to_le_bytes).collect(),
         gc: n.gc_root().await.unwrap().0.gc,
+        flock_leases: Vec::new(),
     };
     let bytes = crate::format::namespace::seal(
         &SecretKey::from_bytes([2; 32]),
@@ -760,6 +694,7 @@ async fn sweep_rejects_a_shared_page_before_listing_or_deleting_candidates() {
         tree: Some(reference),
         recent: vec![],
         gc: Default::default(),
+        flock_leases: Vec::new(),
     };
     let bytes = wire::seal(
         &SecretKey::from_bytes([2; 32]),
@@ -1392,7 +1327,7 @@ async fn prepared_embedded_replacements_publish_only_the_final_value() {
     assert_eq!(
         m.objects.lock().unwrap().len(),
         3,
-        "only the leaf, root register and retirement history persist"
+        "only the leaf, root register, and retirement history persist"
     );
     assert_eq!(
         bytes(&n.with_empty_caches(), "unit/key").await,
@@ -1479,6 +1414,7 @@ async fn sparse_tree(groups: &[(usize, usize)]) -> (Arc<Memory>, NamespaceStore,
         tree: Some(r),
         recent: vec![],
         gc: Default::default(),
+        flock_leases: Vec::new(),
     };
     let etag = m.head_etag("unit/namespace/root").await.unwrap();
     m.put(
@@ -1597,34 +1533,12 @@ async fn rebase_reuses_a_prepared_leaf_when_a_winner_collapses_the_root() {
 }
 
 #[tokio::test]
-async fn online_gc_an_applied_cas_is_success_even_if_lease_expires_before_response() {
-    let (memory, ns) = setup().await;
-    let tx = ns.begin().await.unwrap();
-    tx.put("unit/committed", vec![9], None).await.unwrap();
-    *memory.expire_after_applied.lock().unwrap() = Some(ns.clone());
-    assert!(ns.commit(&tx).await.unwrap());
-    assert!(ns.begin().await.is_err());
-    assert_eq!(
-        bytes(&ns.with_empty_caches(), "unit/committed").await,
-        Some(vec![9])
-    );
-}
-#[tokio::test]
-async fn online_gc_released_idle_readers_are_not_reregistered_by_heartbeat() {
-    let (_, ns) = setup().await;
-    let tx = ns.begin().await.unwrap();
-    drop(tx);
-    assert!(ns.release_idle_reader_fence().await.unwrap());
-    let (before, etag) = ns.gc_root().await.unwrap();
-    assert!(before.gc.clients.is_empty());
-    assert!(!ns.renew_existing_reader().await.unwrap());
-    assert_eq!(ns.gc_root().await.unwrap().1, etag);
-}
-#[tokio::test]
 async fn online_gc_prepared_segment_survives_new_content_commits() {
     let (_, ns) = setup().await;
     ns.put("unit/a", vec![1], None).await.unwrap();
-    let captured = ns.gc_begin().await.unwrap();
+    let worker = [1; 16];
+    ns.gc_claim(worker).await.unwrap();
+    let captured = ns.gc_begin(worker).await.unwrap();
     let history = ns.gc_history(&captured, 100).await.unwrap();
     let records: Vec<_> = history.iter().map(|(_, h)| h.clone()).collect();
     ns.put("unit/new", vec![2], None).await.unwrap();
@@ -1633,11 +1547,7 @@ async fn online_gc_prepared_segment_survives_new_content_commits() {
         .iter()
         .map(|(r, _)| ns.gc_key("history", r))
         .collect();
-    assert!(
-        ns.gc_install(&captured, "unused", &records, &keys, captured.gc.floor)
-            .await
-            .unwrap()
-    );
+    assert!(ns.gc_install(&captured, &records, &keys).await.unwrap());
     assert_eq!(ns.gc_root().await.unwrap().0.gc.history, active);
     ns.gc_resume(100).await.unwrap();
     assert_eq!(bytes(&ns, "unit/new").await, Some(vec![2]));
@@ -1651,20 +1561,33 @@ async fn online_gc_prepared_segment_survives_new_content_commits() {
 }
 
 #[tokio::test]
-async fn online_gc_backoff_refresh_rechecks_a_new_client_fence() {
+async fn online_gc_backoff_refresh_rechecks_the_publication_floor() {
     let (memory, ns) = setup().await;
     let tx = ns.begin().await.unwrap();
     tx.put("unit/pending", vec![8], None).await.unwrap();
+    ns.put("unit/unrelated", vec![1], None).await.unwrap();
     memory.root_reads.store(0, Ordering::SeqCst);
     memory.forced_root_conflicts.store(2, Ordering::SeqCst);
     *memory.fence_on_root_read.lock().unwrap() = Some((3, ns.with_empty_caches()));
-    let error = ns.commit(&tx).await.unwrap_err();
-    assert_eq!(
-        error
-            .downcast_ref::<std::io::Error>()
-            .unwrap()
-            .raw_os_error(),
-        Some(libc::ESTALE)
-    );
+    assert!(!ns.commit(&tx).await.unwrap());
     assert_eq!(bytes(&ns.with_empty_caches(), "unit/pending").await, None);
+}
+
+#[tokio::test]
+async fn committed_reads_do_not_register_or_write_to_the_root() {
+    let (memory, ns) = setup().await;
+    ns.put("unit/file", vec![7], None).await.unwrap();
+    let etag = ns.gc_root().await.unwrap().1;
+    let other = ns.with_empty_caches();
+    let view = other.read_view().await.unwrap();
+    assert_eq!(bytes(view.as_ref(), "unit/file").await, Some(vec![7]));
+    assert_eq!(other.gc_root().await.unwrap().1, etag);
+    assert!(
+        memory
+            .objects
+            .lock()
+            .unwrap()
+            .keys()
+            .all(|key| !key.contains("/pins/"))
+    );
 }

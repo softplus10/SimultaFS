@@ -43,18 +43,17 @@ impl S3Filesystem {
         let result = (|| {
             let p = self.node(parent)?;
             let name = name.to_str().ok_or(Error::Invalid)?;
-            let loaded = self
-                .runtime
-                .block_on(self.volume.create_inheriting_metadata(
-                    p.id,
-                    name,
-                    inode::FILE,
-                    simultafs::format::metadata::Metadata::new(
-                        owner.uid,
-                        owner.gid,
-                        (mode & !umask & 0o7777) as u16,
-                    ),
-                ))?;
+            let loaded = self.runtime.block_on(self.volume.create_with_umask(
+                p.id,
+                name,
+                inode::FILE,
+                simultafs::format::metadata::Metadata::new(
+                    owner.uid,
+                    owner.gid,
+                    (mode & 0o7777) as u16,
+                ),
+                (umask & 0o777) as u16,
+            ))?;
             let ino = self.register(
                 parent,
                 &Entry {
@@ -114,15 +113,21 @@ impl S3Filesystem {
         offset: u64,
         size: u32,
         _flags: OpenFlags,
-        _lock_owner: Option<LockOwner>,
+        lock_owner: Option<LockOwner>,
         reply: ReplyData,
     ) {
         let result = (|| {
             let s = self.handle(fh)?;
             let memory = self.volume.resources.work_memory(u64::from(size) + 256)?;
-            let bytes = self
-                .runtime
-                .block_on(s.lock().unwrap().read(offset, size as usize))?;
+            let mut session = s.lock().unwrap();
+            // Direct reads carry FUSE_READ_LOCKOWNER. Page faults and their
+            // readahead use the kernel page cache and omit the lock owner.
+            let bytes = if lock_owner.is_none() {
+                self.runtime
+                    .block_on(session.read_mapped(offset, size as usize))?
+            } else {
+                self.runtime.block_on(session.read(offset, size as usize))?
+            };
             Ok::<_, Error>((bytes, memory))
         })();
         match result {
@@ -147,19 +152,20 @@ impl S3Filesystem {
             // handle was opened O_APPEND/O_SYNC. The following FSYNC, including
             // msync(MS_SYNC), supplies the commit barrier for mapped writes.
             let page_writeback = write_flags.contains(WriteFlags::FUSE_WRITE_CACHE);
-            let (s, origin) = if page_writeback {
+            let (s, origin, lock) = if page_writeback {
                 let (session, generation) = self.cache_handle(fh)?;
-                (session, Some(generation))
+                (session, Some(generation), None)
             } else {
-                (self.handle(fh)?, None)
+                let (_, session, lock) = self.lock_handle(fh)?;
+                (session, None, Some(lock))
             };
+            let lock = lock.as_ref().map(|lock| self.runtime.block_on(lock.lock()));
+            let fence = lock
+                .as_ref()
+                .and_then(|lock| **lock)
+                .map(|grant| grant.fence);
             loop {
                 let mut session = s.lock().unwrap();
-                let position = if !page_writeback && flags.0 & libc::O_APPEND != 0 {
-                    session.size
-                } else {
-                    offset
-                };
                 // Strip privilege before an encrypted checkpoint can make the
                 // user's new data recoverable, including after a crash.
                 if self.volume.persistent_writeback_enabled()
@@ -171,8 +177,13 @@ impl S3Filesystem {
                 let result = match origin {
                     Some(generation) => self
                         .runtime
-                        .block_on(session.write_cached(position, data, generation)),
-                    None => self.runtime.block_on(session.write(position, data)),
+                        .block_on(session.write_cached(offset, data, generation)),
+                    None => self.runtime.block_on(session.write_guarded_at(
+                        offset,
+                        data,
+                        fence,
+                        flags.0 & libc::O_APPEND != 0,
+                    )),
                 };
                 let n = match result {
                     Err(error @ (Error::NoSpace | Error::NoMemory)) => {
@@ -322,11 +333,13 @@ impl S3Filesystem {
             )?;
             drop(session);
             if barrier {
-                if was_dirty {
+                if was_dirty && mode.is_none() {
                     // Copy tools commonly set timestamps before close. Keep
                     // those changes with the pending data without forcing fsync.
                     self.writeback.submit(node.id, &s)?;
                 } else {
+                    // Publish chmod and the ACL mask together, including when
+                    // another client installed an ACL after this file opened.
                     self.runtime.block_on(self.writeback.sync(node.id))?;
                 }
             }

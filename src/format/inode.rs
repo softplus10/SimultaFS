@@ -10,10 +10,10 @@ use serde::{Deserialize, Serialize};
 type Result<T> = std::result::Result<T, FormatError>;
 use super::data_chunk::MAX_CHUNK_PLAINTEXT;
 use codec::{bounded_bytes, serialize_bytes};
-use std::fmt;
+use std::{collections::BTreeMap, fmt};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
-pub const VERSION: u16 = 14;
+pub const VERSION: u16 = 16;
 pub const FILE: u8 = 1;
 pub const DIRECTORY: u8 = 2;
 pub const SYMLINK: u8 = 3;
@@ -35,6 +35,18 @@ pub struct InodeObject {
     pub extensions: Vec<Extension>,
 }
 
+/// Postcard tag 0 is the inline representation. Keep this variant first.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UserXattrs {
+    Inline(BTreeMap<Vec<u8>, Vec<u8>>),
+}
+
+impl Default for UserXattrs {
+    fn default() -> Self {
+        Self::Inline(BTreeMap::new())
+    }
+}
+
 /// Minimal plaintext inode. Its contents must be encrypted before upload.
 /// Includes numeric ownership, permissions, timestamps and optional file index roots.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -49,6 +61,10 @@ pub struct InodeBody {
 
     #[serde(deserialize_with = "bounded::<_, _, MAX_MUTATIONS>")]
     pub mutations: Vec<Mutation>,
+    pub xattrs: UserXattrs,
+    pub access_acl: Option<super::acl::Acl>,
+    pub default_acl: Option<super::acl::Acl>,
+    pub writeback_receipt: Option<[u8; 16]>,
     #[serde(deserialize_with = "bounded::<_, _, MAX_EXTENSIONS>")]
     pub extensions: Vec<Extension>,
 }
@@ -311,6 +327,9 @@ impl InodeBody {
         {
             return Err(FormatError::Invalid("symlink target"));
         }
+        if self.writeback_receipt.is_some() && self.kind != FILE {
+            return Err(FormatError::Invalid("file writeback receipt"));
+        }
         if self.mutations.len() > MAX_MUTATIONS {
             return Err(FormatError::TooLarge);
         }
@@ -360,7 +379,8 @@ impl InodeBody {
         }
         self.content.size()?;
         self.metadata.validate()?;
-        validate_extensions(&self.extensions)
+        validate_extensions(&self.extensions)?;
+        self.validate_xattrs()
     }
     pub fn size(&self) -> Result<u64> {
         self.content.size()

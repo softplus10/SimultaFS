@@ -10,8 +10,8 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 const MAGIC: &[u8; 8] = b"SMTFSHDR";
 const CONFIG_MAGIC: &[u8; 8] = b"SMTFSCFG";
-/// Version 11 requires namespace v6, 4 KiB embedding and retained-root GC fences.
-pub const VERSION: u16 = 11;
+/// Version 13 requires native xattrs and POSIX ACLs in inode v16.
+pub const VERSION: u16 = 13;
 pub const MAX_SIZE: usize = 1024 * 1024;
 pub const MAX_KEYSLOTS: usize = 64;
 pub const MAX_PARAMETERS: usize = 4096;
@@ -93,12 +93,43 @@ impl fmt::Debug for NamingConfig {
     }
 }
 
+/// Volume-wide online collection policy, authenticated with the protected header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GcPolicy {
+    pub interval_seconds: u64,
+    pub retention_seconds: u64,
+    pub max_objects: u32,
+}
+impl GcPolicy {
+    pub const DEFAULT: Self = Self {
+        interval_seconds: 300,
+        retention_seconds: 86_400,
+        max_objects: 100_000,
+    };
+    pub fn validate(self) -> Result<()> {
+        if self.max_objects == 0 {
+            return Err(FormatError::Invalid("GC object budget"));
+        }
+        // A fixed bound keeps monotonic scheduler deadlines representable.
+        if self.interval_seconds > u32::MAX as u64 {
+            return Err(FormatError::Invalid("GC interval"));
+        }
+        Ok(())
+    }
+}
+impl Default for GcPolicy {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
 /// Plaintext to encrypt into the protected region; never upload it directly.
 /// The root inode will carry its own wrapped inode key.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProtectedConfig {
     pub root_inode: [u8; 16],
     pub naming: NamingConfig,
+    pub gc: GcPolicy,
     #[serde(deserialize_with = "bounded::<_, _, MAX_EXTENSIONS>")]
     pub extensions: Vec<Extension>,
 }
@@ -275,6 +306,7 @@ impl Header {
 impl ProtectedConfig {
     fn validate(&self) -> Result<()> {
         self.naming.algorithm.validate()?;
+        self.gc.validate()?;
         validate_extensions(&self.extensions)
     }
     pub fn encode(&self) -> Result<Vec<u8>> {

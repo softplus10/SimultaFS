@@ -25,9 +25,8 @@ The command exits nonzero on the first failed reference, read or
 authentication check. Record errors identify the pack key, record offset and
 an inode that references it. It also fails if the namespace content root or
 object inventory changes during the scan. Use a quiet volume for a complete
-result. The existing reader lease protects the captured live tree and snapshot
-catalog from online GC while the check runs. The lease uses the namespace
-control register and requires conditional S3 PUT permission for that register.
-The scrub does not change or repair filesystem content.
+result. Scrub reads a captured metadata root without
+registering a reader lease or writing to the namespace control register.
+It does not change or repair filesystem content.
 Exclusive offline maintenance still requires all clients, including scrub
 readers, to finish or stop.

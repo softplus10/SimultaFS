@@ -94,7 +94,7 @@ already opened file.
 
 ## Persisted metadata and permissions
 
-Inode format **v12** retains encrypted `Metadata` in the inode body:
+Inode format **v16** retains encrypted `Metadata` in the inode body:
 
 ```
 Metadata {
@@ -136,16 +136,46 @@ trusted-client model, not remote per-user authentication: a holder of the volume
 keys and S3 write credentials can construct its own metadata. There is no account
 mapping, identity service, per-user key isolation or server-side numeric DAC.
 
-ACLs, xattrs, application file locks, fallocate, fixed-capacity statfs reporting,
-rollback protection and online orphan/inode reclamation are unsupported. An
-[offline collector](garbage-collection.md) inspects and sweeps unreachable objects. Superseded
-committed data packs are reclaimed by exclusive volume-wide offline GC. Namespace operations are
-specified in [atomic namespace transactions](atomic-namespace.md).
+Linux `user.*` attributes on regular files and directories follow the inode.
+The encrypted inode has a 16 KiB encoded user map and separate access and
+default ACLs of up to 256 entries each. Local create replay checks the parent's
+ACLs again before publication. See [inode format](object-format.md) and
+[online GC](online-gc.md) for storage and reclamation rules.
 
 ## Compatibility and namespace transactions
 
-Header v6 and inode v12 reject previous volumes. There is no compatibility path or
+Header v13 and inode v16 reject previous volumes. There is no compatibility path or
 automatic migration. Export with an old client and import into a new, separate volume.
 All metadata publication now uses [one namespace-root CAS](atomic-namespace.md).
 Rename, rmdir, create, link/unlink and private index-page changes commit together;
 file disjoint/overlap and ABA rules above still apply inside that transaction.
+
+## Distributed flock
+
+Linux mounts support whole-file advisory shared and exclusive locks across
+mounts of one volume. A lock belongs to an open file description. Duplicated
+descriptors share the lock, and explicit unlock or final release relinquishes
+it. Blocking requests poll while a remote owner holds the lock. Local releases
+wake waiters immediately, and the kernel can interrupt a blocked request.
+
+The namespace tree records lock ownership and inode epochs. The root register
+records mount leases. All transitions use the same namespace root CAS as file
+commits. A mount renews its lease every 20 seconds while it holds grants. A
+renewal updates the root control revision without publishing a new tree or
+history record. The last release removes the lease, and a later acquisition
+starts a fresh one. Lease updates and registrations prune expired entries.
+Leases last 180 seconds and use the same 30-second clock margin as online GC.
+
+If the mount loses its lease, new flock requests can fail with `ESTALE` while
+it still tracks grants from that lease. Close every open file description
+that held one of those grants, including any duplicated descriptors. Once
+FUSE processes the final releases, another flock request on the same mount
+can acquire a fresh lease, subject to the usual lock contention.
+
+Regular FUSE writes accepted under a lock carry its inode epoch and grant
+identity into writeback and the encrypted WAL. Namespace publication validates
+the original grant on retries and after WAL replay. A revoked grant causes
+a stale-write error, and pending WAL bytes remain available for recovery.
+Explicit unlock drains protected writes before handing off the lock.
+Advisory locking allows ordinary writes by programs that do not take a lock.
+Mapped-page writeback uses the existing mmap conflict checks.

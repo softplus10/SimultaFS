@@ -52,7 +52,49 @@ pub(super) enum Kind {
         after: BTreeMap<Id, crate::format::gc::PackStamp>,
         release: Option<crate::format::namespace::Reference>,
     },
+    // Append to preserve the on-disk discriminants of existing journal records.
+    UserXattr {
+        id: Id,
+        name: Vec<u8>,
+        edit: super::xattrs::XattrEdit,
+        changed: crate::format::metadata::Timestamp,
+        previous: Option<Vec<u8>>,
+    },
+    AclCreate {
+        parent: Id,
+        name: String,
+        id: Id,
+        kind: u8,
+        parent_access: Option<crate::format::acl::Acl>,
+        parent_default: Option<crate::format::acl::Acl>,
+    },
 }
+impl Kind {
+    async fn prepare_create(view: &Volume, parent: Id, name: &str, kind: u8) -> Result<Self> {
+        let body = view.load(parent).await?.body;
+        let parent_access = body.access_acl;
+        let parent_default = body.default_acl;
+        let name = name.to_owned();
+        if parent_access.is_some() || parent_default.is_some() {
+            Ok(Self::AclCreate {
+                parent,
+                name,
+                id: [0; 16],
+                kind,
+                parent_access,
+                parent_default,
+            })
+        } else {
+            Ok(Self::Create {
+                parent,
+                name,
+                id: [0; 16],
+                kind,
+            })
+        }
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 struct NameGuard {
     parent: Id,
@@ -79,6 +121,7 @@ pub(crate) struct Record {
     writes: Vec<PreparedWrite>,
     pub owner: Option<Receipt>,
     objects: Vec<Id>,
+    fence: Option<super::flock::WriteFence>,
 }
 pub(super) struct Prepared {
     transaction: Arc<Transaction>,
@@ -241,22 +284,12 @@ impl LocalNamespace {
             } => {
                 parents.insert(*parent);
                 names.push((*parent, name.clone()));
-                Kind::Create {
-                    parent: *parent,
-                    name: name.clone(),
-                    id: [0; 16],
-                    kind: *kind,
-                }
+                Kind::prepare_create(&view, *parent, name, *kind).await?
             }
             Mutation::Symlink { parent, name, .. } => {
                 parents.insert(*parent);
                 names.push((*parent, name.clone()));
-                Kind::Create {
-                    parent: *parent,
-                    name: name.clone(),
-                    id: [0; 16],
-                    kind: inode::SYMLINK,
-                }
+                Kind::prepare_create(&view, *parent, name, inode::SYMLINK).await?
             }
             Mutation::Link { id, parent, name } => {
                 parents.insert(*parent);
@@ -309,6 +342,21 @@ impl LocalNamespace {
                     actor: *actor,
                 }
             }
+            Mutation::UserXattr {
+                id,
+                name,
+                edit,
+                changed,
+            } => {
+                affected.push(*id);
+                Kind::UserXattr {
+                    id: *id,
+                    name: name.clone(),
+                    edit: edit.clone(),
+                    changed: *changed,
+                    previous: view.load(*id).await?.body.xattr(name),
+                }
+            }
             Mutation::Publish(p) => {
                 affected.push(p.loaded.body.id);
                 Kind::Publish {
@@ -352,6 +400,10 @@ impl LocalNamespace {
                 deleted: loaded.body.deleted,
             });
         }
+        let fence = match &operation {
+            Mutation::Publish(p) => p.fence,
+            _ => None,
+        };
         let point = transaction.savepoint();
         let reply = Box::pin(super::commit_queue::apply_local(
             &view,
@@ -359,7 +411,9 @@ impl LocalNamespace {
             operation,
         ))
         .await?;
-        if let (Kind::Create { id, .. }, Reply::Loaded(loaded)) = (&mut kind, &reply) {
+        if let (Kind::Create { id, .. } | Kind::AclCreate { id, .. }, Reply::Loaded(loaded)) =
+            (&mut kind, &reply)
+        {
             *id = loaded.body.id;
             affected.clear();
             affected.push(*id);
@@ -374,7 +428,7 @@ impl LocalNamespace {
                 keep.insert(volume.inode_name(id)?);
             }
         }
-        if let Kind::Create { id, .. } = &kind {
+        if let Kind::Create { id, .. } | Kind::AclCreate { id, .. } = &kind {
             keep.insert(volume.inode_name(id)?);
         }
         let writes = transaction
@@ -390,7 +444,7 @@ impl LocalNamespace {
         let owner = if let Reply::Loaded(loaded) = &reply
             && matches!(kind, Kind::Publish { .. })
         {
-            match super::persistent_writeback::marker(&loaded.body)? {
+            match loaded.body.writeback_receipt {
                 Some(intent) => {
                     self.journal
                         .blocking(move |j| j.find_receipt(intent))
@@ -418,7 +472,7 @@ impl LocalNamespace {
             affected
                 .iter()
                 .copied()
-                .filter(|_| !matches!(kind, Kind::Create { .. })),
+                .filter(|_| !matches!(kind, Kind::Create { .. } | Kind::AclCreate { .. })),
         );
         let record = Record {
             sequence: 0,
@@ -430,6 +484,7 @@ impl LocalNamespace {
             writes,
             owner,
             objects,
+            fence,
         };
         Ok(Prepared {
             transaction,
@@ -487,6 +542,28 @@ impl LocalNamespace {
                 return Err(Error::Conflict);
             }
         }
+        match &record.kind {
+            Kind::AclCreate {
+                parent,
+                parent_access,
+                parent_default,
+                ..
+            } => {
+                let body = volume.load(*parent).await?.body;
+                if body.access_acl.as_ref() != parent_access.as_ref()
+                    || body.default_acl.as_ref() != parent_default.as_ref()
+                {
+                    return Err(Error::Conflict);
+                }
+            }
+            Kind::Create { parent, .. } => {
+                let body = volume.load(*parent).await?.body;
+                if body.access_acl.is_some() || body.default_acl.is_some() {
+                    return Err(Error::Conflict);
+                }
+            }
+            _ => {}
+        }
         use Kind::*;
         let reply = match &record.kind {
             Create {
@@ -494,6 +571,13 @@ impl LocalNamespace {
                 name,
                 id,
                 kind,
+            }
+            | AclCreate {
+                parent,
+                name,
+                id,
+                kind,
+                ..
             } => {
                 if !tx.stage_journaled(&record.writes).await? {
                     return Err(Error::Conflict);
@@ -563,6 +647,23 @@ impl LocalNamespace {
                         update: update.clone(),
                         actor: *actor,
                     },
+                    UserXattr {
+                        id,
+                        name,
+                        edit,
+                        changed,
+                        previous,
+                    } => {
+                        if volume.load(*id).await?.body.xattr(name) != *previous {
+                            return Err(Error::Conflict);
+                        }
+                        Mutation::UserXattr {
+                            id: *id,
+                            name: name.clone(),
+                            edit: edit.clone(),
+                            changed: *changed,
+                        }
+                    }
                     _ => unreachable!(),
                 };
                 let result = super::commit_queue::apply_local(volume, tx, mutation).await?;
@@ -580,6 +681,9 @@ impl LocalNamespace {
     ) -> Result<Reply> {
         if self.journal.namespace_failed(record.sequence)? {
             return Err(Error::Conflict);
+        }
+        if let Kind::Publish { id, .. } = &record.kind {
+            volume.check_write_fence(*id, record.fence).await?;
         }
         let reply = self.replay(volume, tx, record).await?;
         // Journal replay preserves revision IDs after semantic edits. Retire
@@ -767,17 +871,20 @@ impl LocalNamespace {
 }
 const MAX_LEDGER: usize = 4096;
 fn definitive(error: &Error) -> bool {
-    matches!(
-        error,
-        Error::Conflict
-            | Error::Exists
-            | Error::Missing
-            | Error::NotEmpty
-            | Error::NotDirectory
-            | Error::IsDirectory
-            | Error::Permission
-            | Error::Invalid
-    ) || matches!(error,Error::Other(e)if e.downcast_ref::<std::io::Error>().is_some_and(|e|e.raw_os_error()==Some(libc::EREMOTEIO)))
+    error.is_stale()
+        || matches!(
+            error,
+            Error::Conflict
+                | Error::LockLost
+                | Error::Exists
+                | Error::Missing
+                | Error::NotEmpty
+                | Error::NotDirectory
+                | Error::IsDirectory
+                | Error::Permission
+                | Error::Invalid
+        )
+        || matches!(error,Error::Other(e)if e.downcast_ref::<std::io::Error>().is_some_and(|e|e.raw_os_error()==Some(libc::EREMOTEIO)))
 }
 
 struct LocalStore {
@@ -799,9 +906,6 @@ impl LocalStore {
     }
 }
 impl ObjectStore for LocalStore {
-    fn reader_pin(&self) -> Option<Arc<crate::storage::namespace::ReaderPin>> {
-        self.local.state.lock().unwrap().view.reader_pin()
-    }
     fn is_local_store(&self) -> bool {
         true
     }
