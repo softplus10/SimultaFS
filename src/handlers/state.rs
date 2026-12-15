@@ -7,7 +7,8 @@ use fuser::*;
 use simultafs::{
     format::{directory::Entry, inode, metadata::Metadata},
     volume::{
-        Error, Loaded, Volume, inode_cache::InodeCache, resources::Memory, writeback::Writeback,
+        Error, FileSession, Loaded, Volume, inode_cache::InodeCache, resources::Memory,
+        writeback::Writeback,
     },
 };
 use std::{
@@ -211,7 +212,7 @@ impl S3Filesystem {
         Ok(self.shared_session(ino, None)?.0)
     }
 
-    fn active_session(&self, id: &[u8; 16]) -> Option<Session> {
+    pub(super) fn active_session(&self, id: &[u8; 16]) -> Option<Session> {
         self.handles.lock().unwrap().active_session(id)
     }
 
@@ -408,14 +409,7 @@ impl S3Filesystem {
             && let Some(session) = self.active_session(&loaded.body.id)
         {
             let s = session.lock().unwrap();
-            return self.attr(
-                ino,
-                inode::FILE,
-                s.size,
-                &s.metadata,
-                loaded.body.nlink,
-                s.allocated_size(),
-            );
+            return self.current_session_attr(ino, &s, loaded);
         }
         self.attr(
             ino,
@@ -433,18 +427,36 @@ impl S3Filesystem {
 
     fn session_attr(&self, ino: INodeNo, session: &Session) -> Result<FileAttr, Error> {
         let s = session.lock().unwrap();
-        let nlink = self
-            .runtime
-            .block_on(self.volume.load(s.base.body.id))?
-            .body
-            .nlink;
+        let loaded = self.runtime.block_on(self.volume.load(s.base.body.id))?;
+        self.current_session_attr(ino, &s, &loaded)
+    }
+
+    fn current_session_attr(
+        &self,
+        ino: INodeNo,
+        session: &FileSession,
+        loaded: &Loaded,
+    ) -> Result<FileAttr, Error> {
+        let baseline = &session.base.body.metadata;
+        let committed = &loaded.body.metadata;
+        let mut metadata = session.metadata.clone();
+        if loaded.body.access_acl.is_some() || session.base.body.access_acl.is_some() {
+            // The kernel combines ACL entries with the inode's owner, group and
+            // mode. All authorization fields must describe the same revision.
+            let retained_special = committed.mode & metadata.mode & 0o7000;
+            metadata.mode = (committed.mode & 0o777) | retained_special;
+            metadata.uid = committed.uid;
+            metadata.gid = committed.gid;
+        } else if metadata.mode == baseline.mode {
+            metadata.mode = committed.mode;
+        }
         self.attr(
             ino,
             inode::FILE,
-            s.size,
-            &s.metadata,
-            nlink,
-            s.allocated_size(),
+            session.size,
+            &metadata,
+            loaded.body.nlink,
+            session.allocated_size(),
         )
     }
 

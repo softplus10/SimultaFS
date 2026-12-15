@@ -1,6 +1,6 @@
-# Inode v15 and data-chunk v2 formats
+# Inode v16 and data-chunk v2 formats
 
-Current inode and chunk schemas; previous inode v1–v14 are rejected. Inode v15 stores independent record
+Current inode and chunk schemas; previous inode v1–v15 are rejected. Inode v16 stores independent record
 IDs/keys in encrypted extent metadata so clones never retain a future-write key.
 It retains UUID packs, authenticated slice extents,
 encrypted file extent/version trees, sparse holes, link counts, symbolic links,
@@ -12,7 +12,7 @@ object publication and basic POSIX metadata. Multi-object metadata changes commi
 ## Inode envelope
 
 `SMTFSINO` + the 16-byte framing convention in [header format](header-format.md),
-version 15, followed by canonical Postcard:
+version 16, followed by canonical Postcard:
 
 ```
 InodeObject {
@@ -30,7 +30,7 @@ from that record key, never the inode key or a file-wide writer key. Wrapping
 and body profiles are independently described by the envelope. Creation currently
 uses the selected AEAD for both. Both supported AEADs are allowed for wrapping.
 
-Decrypted body has its own `SMTFSINB` frame, version 15:
+Decrypted body has its own `SMTFSINB` frame, version 16:
 
 ```
 InodeBody {
@@ -39,9 +39,12 @@ InodeBody {
   metadata: Metadata,
   deleted:bool, nlink:u32,
   mutations:Vec<Mutation>,
+  xattrs:UserXattrs,
+  access_acl:Option<Acl>, default_acl:Option<Acl>,
   writeback_receipt:Option<[u8;16]>,
   extensions: Vec<Extension>,
 }
+UserXattrs = Inline(BTreeMap<Vec<u8>,Vec<u8>>)
 DataContext { id:[u8;16], key:[u8;32] }
 Mutation { generation:u64, size_changed:bool, attribute_fields:u8, ranges:Vec<(u64,u64)> }
 InodeContent = Inline(Vec<u8>) | Chunks(ChunkedContent) | Indexed(FileRoot)
@@ -57,6 +60,16 @@ ChunkSlice {
   lifetime: { owner:[u8;16], birth:u64 }, // original owner and conservative birth generation
 }
 ```
+
+The encrypted body stores a canonical, byte-sorted map of Linux `user.*` names
+and binary values. Names are 6–255 bytes including the prefix and exclude NUL.
+The Inline variant uses Postcard tag 0. The encoded map fits in 16 KiB excluding
+the tag. Each ACL independently holds up to 256 ordered
+entries, encoded as a Postcard vector of (tag u16, permissions u16, id u32).
+Linux xattr version 2 framing is used only at the API boundary. Access ACLs
+must agree with the mode. A three-entry access ACL folds into the mode.
+Only directories can carry default ACLs. Symlinks carry neither ACLs nor user
+attributes. Empty attributes and two absent ACLs cost four bytes per inode.
 
 Postcard enum tags: Inline=0, Chunks=1, Indexed=2. Kind: file=1, directory=2,
 symlink=3 (special device/FIFO/socket kinds via `mknod` are not part of the
@@ -101,10 +114,10 @@ logical range. Adjacent slices of one record with contiguous source offsets merg
 ## Complete object hierarchy
 
 ```text
-Volume header (v10)
+Volume header (v13)
 ├── filesystem_id, keyslots -> master key
 └── encrypted config -> root_inode, global naming config
-    └── immutable inode revision (v15; mapped through namespace root CAS)
+    └── immutable inode revision (v16; mapped through namespace root CAS)
         ├── wrapped_inode_key
         ├── protected (encrypted InodeBody)
         │   ├── id, kind, generation
@@ -125,8 +138,8 @@ Data pack: independently encrypted records, each nonce | ciphertext | tag
 Directory payload: name -> child inode id/kind (inline or directory index)
 ```
 
-The v12 header requires namespace v10 with canonical embedded revisions and GC state;
-directory payload encodings are unchanged. Inode v1–v14 and file-index pages
+The v13 header requires namespace v10 with canonical embedded revisions and GC state;
+directory payload encodings are unchanged. Inode v1–v15 and file-index pages
 v1–v4 are rejected. Existing volumes require explicit offline conversion,
 recreation, or export/import using separate old and new clients. The filesystem
 client has no compatibility reader or automatic migration.
@@ -157,9 +170,9 @@ AAD is raw domain then canonical Postcard tuple. Version is u16; expected chunk
 plaintext length is u32. `metadata` in these contexts excludes the region's own
 ciphertext. Every context binds the trusted filesystem ID and exact S3 key.
 
-- `SimultaFS/inode-key\0`: `(15, fs_id, object_key,
+- `SimultaFS/inode-key\0`: `(16, fs_id, object_key,
   (wrapping_algorithm, wrapping_nonce, extensions))`.
-- `SimultaFS/inode-body\0`: `(15, fs_id, object_key,
+- `SimultaFS/inode-body\0`: `(16, fs_id, object_key,
   (full_wrapped_key_region, body_algorithm, body_nonce, extensions))`.
 - `SimultaFS/pack-record\0`: `(2, fs_id, object_key,
   (data_id, record_offset, common_algorithm, record_nonce, plaintext_length))`.

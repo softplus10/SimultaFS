@@ -170,9 +170,11 @@ mod local_namespace;
 pub mod persistent_writeback;
 pub mod writeback;
 mod writer_policy;
+mod xattrs;
 pub use metadata::MetadataUpdate;
 pub use session::FileSession;
 pub use writer_policy::{DEFAULT_CHUNK_SIZE, DEFAULT_PACK_SIZE, WriterPolicy};
+pub use xattrs::XattrSetMode;
 
 pub struct Volume {
     pub fs_id: [u8; 16],
@@ -750,6 +752,9 @@ impl Volume {
                 nlink: if kind == inode::DIRECTORY { 2 } else { 1 },
 
                 mutations: vec![],
+                xattrs: Default::default(),
+                access_acl: None,
+                default_acl: None,
                 writeback_receipt: None,
                 content: InodeContent::Inline(content),
                 extensions: vec![],
