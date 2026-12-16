@@ -1,6 +1,46 @@
 use super::*;
 
 #[tokio::test]
+async fn sparse_seek_observes_inline_truncation_and_staged_zero_writes() {
+    let server = Server::new();
+    let chunk = 128 * 1024;
+    let (volume, mut file) = server.file_with_single_record_packs(chunk).await;
+    use SparseSeek::{Data, Hole};
+
+    assert_eq!(file.seek_sparse(0, Data).await.unwrap(), None);
+    assert_eq!(file.seek_sparse(0, Hole).await.unwrap(), None);
+    file.write(0, b"abc").await.unwrap();
+    file.commit().await.unwrap();
+    assert_eq!(file.seek_sparse(1, Data).await.unwrap(), Some(1));
+    assert_eq!(file.seek_sparse(1, Hole).await.unwrap(), Some(3));
+
+    file.resize(1).unwrap();
+    file.resize(512).unwrap();
+    file.write(1024, &vec![0; chunk]).await.unwrap();
+    assert_eq!(file.uploads.staged_len(), 1);
+    assert_eq!(file.seek_sparse(0, Hole).await.unwrap(), Some(1));
+    assert_eq!(file.seek_sparse(1, Hole).await.unwrap(), Some(1));
+    assert_eq!(file.seek_sparse(1, Data).await.unwrap(), Some(1024));
+    let end = 1024 + chunk as u64;
+    assert_eq!(file.seek_sparse(1024, Hole).await.unwrap(), Some(end));
+    assert_eq!(file.seek_sparse(end, Hole).await.unwrap(), None);
+
+    file.resize(end - 4).unwrap();
+    file.resize(end + 200).unwrap();
+    assert_eq!(file.seek_sparse(1024, Hole).await.unwrap(), Some(end - 4));
+    assert_eq!(file.seek_sparse(end - 4, Data).await.unwrap(), None);
+    file.commit().await.unwrap();
+    let mut reopened = volume
+        .file(volume.load(file.base.body.id).await.unwrap(), &server.cache)
+        .unwrap();
+    assert_eq!(reopened.seek_sparse(1, Data).await.unwrap(), Some(1024));
+    assert_eq!(
+        reopened.seek_sparse(1024, Hole).await.unwrap(),
+        Some(end - 4)
+    );
+}
+
+#[tokio::test]
 async fn repeated_small_fsync_uploads_only_patches_and_cold_reads_fetch_objects_once() {
     let server = Server::new();
     let (volume, mut file) = server.file_with_single_record_packs(8 * 1024 * 1024).await;

@@ -252,6 +252,43 @@ pub(super) async fn large(server: &Server) -> (Arc<Volume>, [u8; 16]) {
     (v, id)
 }
 #[tokio::test]
+async fn sparse_seek_walks_indexed_extents_without_reading_pack_data() {
+    let server = Server::new();
+    let (volume, id) = large(&server).await;
+    let mut writer = volume
+        .file(volume.load(id).await.unwrap(), &server.cache)
+        .unwrap();
+    let original_end = writer.size;
+    let suffix = original_end + 4096;
+    writer.write(suffix, b"end").await.unwrap();
+    writer.commit().await.unwrap();
+    drop(writer);
+
+    let mut file = volume
+        .file(volume.load(id).await.unwrap(), &server.cache)
+        .unwrap();
+    assert!(matches!(file.base.body.content, InodeContent::Indexed(_)));
+    let before = server.state.pack_get_bytes.load(Ordering::SeqCst);
+    use SparseSeek::{Data, Hole};
+    assert_eq!(file.seek_sparse(0, Hole).await.unwrap(), Some(original_end));
+    assert_eq!(
+        file.seek_sparse(original_end, Data).await.unwrap(),
+        Some(suffix)
+    );
+    assert_eq!(
+        file.seek_sparse(original_end + 1, Hole).await.unwrap(),
+        Some(original_end + 1)
+    );
+    assert_eq!(
+        file.seek_sparse(suffix, Hole).await.unwrap(),
+        Some(suffix + 3)
+    );
+    assert_eq!(file.seek_sparse(suffix + 3, Data).await.unwrap(), None);
+    assert_eq!(server.state.pack_get_bytes.load(Ordering::SeqCst), before);
+    assert!(matches!(file.base.body.content, InodeContent::Indexed(_)));
+}
+
+#[tokio::test]
 async fn large_extent_and_version_trees_read_by_path_copy_edits_and_survive_gc() {
     let server = Server::new();
     let (v, id) = large(&server).await;

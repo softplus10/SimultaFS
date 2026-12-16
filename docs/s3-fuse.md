@@ -143,6 +143,10 @@ S3 request and inode-registry limits.
 - Create/open, read/write, partial overwrite, truncate, sparse zero-filled gaps,
   unlink (including open files), rename/replacement, rmdir, hard links, symlinks,
   directory listing, explicit fsync, asynchronous close and remount persistence.
+- `SEEK_DATA` and `SEEK_HOLE` use the open file's working view, including pending
+  writes and truncates. Inline bytes and explicit zero writes count as data.
+  `SEEK_HOLE` can return EOF as the first hole after data. A search starting at
+  or beyond EOF returns `ENXIO`.
 - Small files inline in inodes, larger files stored as independently encrypted
   records in immutable shared [UUID packs](data-packs.md). Separate derived keys
   for inode bodies and data.
