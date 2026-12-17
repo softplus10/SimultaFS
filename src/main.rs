@@ -1,6 +1,7 @@
 mod cmd;
 mod handlers;
 mod shutdown;
+mod writeback_control;
 
 use simultafs::storage::s3::ConnectionError;
 

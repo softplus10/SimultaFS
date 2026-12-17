@@ -178,6 +178,7 @@ async fn unmount_drains_successes_and_reports_failed_closed_files_without_retry(
     assert!(queue.shutdown().await.is_err());
     worker.await.unwrap();
     assert!(queue.shutdown_result().is_err());
+    assert!(queue.conflicts().is_empty());
     assert!(weak.upgrade().is_some());
     assert_eq!(server.state.inode_started.load(Ordering::SeqCst), 2); // create + one attempt
     assert!(queue.sync(id).await.is_err()); // a stopped mount cannot accept retries
@@ -507,4 +508,152 @@ async fn expired_pack_in_small_batch_keeps_open_sibling_and_fsync_succeeds() {
             worker.await.unwrap();
         }
     }
+}
+
+#[tokio::test]
+async fn conflict_export_preserves_sparse_losing_view_and_latched_error() {
+    use std::{
+        fs,
+        os::unix::fs::{FileExt, MetadataExt},
+    };
+    let server = Server::new();
+    let chunk = 128 * 1024;
+    let (volume, mut remote) = server.file_with_single_record_packs(chunk).await;
+    let mut expected: Vec<_> = (0..3 * chunk).map(|n| (n % 251) as u8).collect();
+    remote.write(0, &expected).await.unwrap();
+    remote.commit().await.unwrap();
+    let id = remote.base.body.id;
+    let mut losing = volume.file(remote.base.clone(), &server.cache).unwrap();
+    let generation = losing.base.body.generation;
+    let old_record = chunk_names(&volume, &losing.base.body)[1].clone();
+    losing.resize((2 * chunk + 17) as u64).unwrap();
+    expected.truncate(2 * chunk + 17);
+    let tail = 1_u64 << 34;
+    losing.resize(tail + 5).unwrap();
+    for (at, bytes) in [(123, b"local".as_slice()), (chunk - 3, b"overlap")] {
+        losing.write(at as u64, bytes).await.unwrap();
+        expected[at..at + bytes.len()].copy_from_slice(bytes);
+    }
+    losing.write(tail, b"tail!").await.unwrap();
+    remote.write(123, b"wins!").await.unwrap();
+    remote.write(4000, b"other").await.unwrap();
+    remote.commit().await.unwrap();
+    let (queue, worker) = start(&volume, 1);
+    let local = Arc::new(Mutex::new(losing));
+    queue.track(id, &local).unwrap();
+    assert!(queue.conflicts().is_empty());
+    assert!(matches!(queue.sync(id).await, Err(Error::Conflict)));
+    drop(local);
+    assert_eq!(queue.conflicts(), [id]);
+    assert_eq!(queue.conflict_info(id).unwrap().base_generation, generation);
+    let before = volume.resources.usage();
+    // Failure after some frames have been written must leave no partial archive.
+    *server.state.deny_get_once.lock().unwrap() = Some(old_record);
+    let dir = server.cache.clone();
+    let export = queue.clone();
+    let runtime = tokio::runtime::Handle::current();
+    assert!(
+        tokio::task::spawn_blocking(move || export.export_conflict(&runtime, id, &dir))
+            .await
+            .unwrap()
+            .is_err()
+    );
+    assert_eq!(fs::read_dir(&server.cache).unwrap().count(), 0);
+    assert_eq!(queue.conflicts(), [id]);
+    let dir = server.cache.clone();
+    let export = queue.clone();
+    let runtime = tokio::runtime::Handle::current();
+    let path = tokio::task::spawn_blocking(move || export.export_conflict(&runtime, id, &dir))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(before, volume.resources.usage());
+    assert!(fs::metadata(&path).unwrap().len() < (4 * chunk) as u64);
+    assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
+    assert_eq!(queue.conflicts(), [id]);
+    assert!(matches!(queue.shutdown().await, Err(Error::Conflict)));
+    worker.await.unwrap();
+    assert_eq!(volume.load(id).await.unwrap().etag, remote.base.etag);
+    let output = server.cache.join("new");
+    let info = export::recover(&volume.master, &volume.fs_id, &path, &output).unwrap();
+    assert_eq!(info.inode, id);
+    assert_eq!(info.size, tail + 5);
+    let file = File::open(&output).unwrap();
+    assert_eq!(file.metadata().unwrap().mode() & 0o777, 0o600);
+    assert_eq!(file.metadata().unwrap().len(), tail + 5);
+    let mut actual = vec![0; expected.len()];
+    file.read_exact_at(&mut actual, 0).unwrap();
+    assert_eq!(actual, expected);
+    let mut gap = [1; 12];
+    file.read_exact_at(&mut gap, expected.len() as u64).unwrap();
+    assert_eq!(gap, [0; 12]);
+    let mut last = [0; 5];
+    file.read_exact_at(&mut last, tail).unwrap();
+    assert_eq!(&last, b"tail!");
+    fs::remove_file(output).unwrap();
+    fs::remove_file(path).unwrap();
+}
+
+#[tokio::test]
+async fn shutdown_conflict_can_be_recovered_offline_without_clobbering_files() {
+    use crate::volume::{HeaderSession, recover_writeback};
+    use std::fs;
+    let server = Server::new();
+    let connection = Connection::test_client(&server.endpoint);
+    let volume = Volume::format(
+        connection.clone(),
+        "export/".into(),
+        b"pw",
+        WriterPolicy::default(),
+    )
+    .await
+    .unwrap();
+    let header = HeaderSession::open(connection, "export/").await.unwrap();
+    let mut remote = volume
+        .file(
+            volume.create(volume.root, "file", FILE).await.unwrap(),
+            &server.cache,
+        )
+        .unwrap();
+    let id = remote.base.body.id;
+    let mut losing = volume.file(remote.base.clone(), &server.cache).unwrap();
+    losing.write(0, b"private losing bytes").await.unwrap();
+    remote.write(0, b"winner").await.unwrap();
+    remote.commit().await.unwrap();
+    let (queue, worker) = start(&volume, 1);
+    let local = Arc::new(Mutex::new(losing));
+    queue.track(id, &local).unwrap();
+    queue.submit(id, &local).unwrap();
+    drop(local);
+    assert!(matches!(queue.shutdown().await, Err(Error::Conflict)));
+    worker.await.unwrap();
+    let dir = server.cache.clone();
+    let runtime = tokio::runtime::Handle::current();
+    let path = tokio::task::spawn_blocking(move || queue.export_conflict(&runtime, id, &dir))
+        .await
+        .unwrap()
+        .unwrap();
+    let bytes = fs::read(&path).unwrap();
+    assert!(!bytes.windows(7).any(|w| w == b"private"));
+    let output = server.cache.join("recovered");
+    assert!(recover_writeback(header.header(), None, b"bad", &path, &output).is_err());
+    assert!(!output.exists());
+    recover_writeback(header.header(), None, b"pw", &path, &output).unwrap();
+    assert!(export::recover(&volume.master, &volume.fs_id, &path, &output).is_err());
+    assert_eq!(fs::read(&output).unwrap(), b"private losing bytes");
+    fs::remove_file(&output).unwrap();
+    assert!(export::recover(&volume.master, &[9; 16], &path, &output).is_err());
+    let mut corrupt = bytes.clone();
+    corrupt[bytes.len() - 21] ^= 1;
+    for damaged in [
+        corrupt,
+        bytes[..bytes.len() - 20].to_vec(),
+        [bytes, vec![1]].concat(),
+    ] {
+        fs::write(&path, damaged).unwrap();
+        assert!(export::recover(&volume.master, &volume.fs_id, &path, &output).is_err());
+        assert!(!output.exists());
+        assert_eq!(fs::read_dir(&server.cache).unwrap().count(), 1);
+    }
+    fs::remove_file(path).unwrap();
 }

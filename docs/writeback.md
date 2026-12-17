@@ -153,6 +153,81 @@ have an ambiguous server-side outcome. No rollback or successful-notification
 claim is inferred from an error. A lost immutable PUT reply requires a new
 physical name on retry. A namespace CAS can be resolved by its history receipt.
 
+## Export and recover a conflict
+
+Opt in when starting the mount. Choose a separate local directory for each
+mount, outside the mountpoint, owned by the mounting user with mode 0700.
+SimultaFS creates the directory if needed. Keep it separate from the
+[encrypted persistent queue](encrypted-writeback.md) selected by
+`--writeback-cache-dir`. These commands operate on retained live sessions
+and their exported images. They do not read or resolve `EREMOTEIO` entries
+isolated during persistent queue replay.
+
+The example assumes S3 credentials,
+`S3_BUCKET` and `SIMULTAFS_PASSWORD_FILE` are set.
+
+```sh
+simultafs mount /mnt/work --prefix test/ --cache-dir /private/cache \
+  --writeback-dir /private/conflicts
+```
+
+In another terminal, stop writing to the affected file. List the retained
+conflicts, then use the inode UUID from the first column to save its local view.
+
+```sh
+simultafs writeback list --writeback-dir /private/conflicts
+# Set INODE to the UUID from the list.
+archive=$(simultafs writeback export --writeback-dir /private/conflicts "$INODE")
+simultafs writeback recover --input "$archive" --output ./my-copy --prefix test/
+```
+
+The listing shows the inode UUID, base generation, local size in bytes and
+the FUSE inode number. Match the last column against `stat -c %i FILE` or
+use `find /mnt/work -xdev -inum NUMBER` to locate names on this mount.
+An inode can have multiple names or have been unlinked. The control socket
+`writeback.sock` is private to the directory. Only queued inode commits that
+failed with `Conflict` are eligible, including closed files. Rejected writes,
+namespace conflicts and transport failures do not create exportable entries.
+The export holds that inode's mutex while copying the current local view.
+It preserves accepted changes since the failure, the original unchanged bytes,
+truncation and sparse holes. It can read uncached records from S3. If these
+are unavailable, export fails and the live session remains available for retry.
+Export never retries the commit, clears the error or changes the remote file.
+
+On orderly shutdown the mount also attempts a fresh export of each remaining
+conflict and logs its path or failure. This includes files exported manually,
+since the local view may have changed. The mount still exits unsuccessfully for
+uncommitted data. Allow time and disk space for the full contents of each file.
+A crash, forced deadline or export failure can lose unsaved data. Without
+`--writeback-dir`, shutdown keeps the original behavior. If a crash leaves a
+socket, verify that the old process has stopped before removing the stale
+socket or use a new private directory.
+
+Each `.smtwb` file contains an encrypted sparse image. Recovery needs the
+volume password and fetches only the header. For multiple keyslots pass
+`--slot UUID`. A trusted [header backup](key-management.md) also allows
+offline recovery with a password valid for that backup.
+
+```sh
+simultafs writeback recover --header /private/header.backup \
+  --input "$archive" --output ./my-offline-copy
+```
+
+Recovery verifies the encrypted stream before publishing a new mode-0600
+plaintext file. Use a trusted local destination that supports hard links.
+Existing paths are never replaced. Ownership, permissions and timestamps are
+not applied. Compare the recovered data with the committed version before
+merging. Keep the archive until the result is verified. A forced exit during
+recovery can leave a private temporary file in the destination directory.
+
+The local v1 format starts with `SMTFSWB1`, the volume UUID and a fresh
+16-byte nonce prefix. Each length-prefixed XChaCha20-Poly1305 frame uses the
+volume's dedicated HKDF writeback key, the format magic as associated data and
+a sequential 64-bit nonce suffix. Frames contain file metadata, ordered offset
+and data pairs (up to 1 MiB each), then an authenticated empty end marker.
+Names expose the inode UUID and archive lengths can reveal approximate data
+sizes. No key material or header backup is embedded.
+
 ## Close and shutdown
 
 FUSE `flush` schedules an inode commit and returns without acquiring its working

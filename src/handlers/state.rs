@@ -29,6 +29,7 @@ pub struct S3Filesystem {
     pub(super) cache: PathBuf,
     pub(super) inode_cache: Arc<InodeCache>,
     pub(super) writeback: Arc<Writeback>,
+    control: Option<crate::writeback_control::Control>,
     pub(super) capacity_bytes: u64,
     poller: tokio::task::JoinHandle<()>,
     writer: tokio::task::JoinHandle<()>,
@@ -82,6 +83,7 @@ impl S3Filesystem {
         Ok(Self {
             volume,
             runtime,
+            control: None,
             capacity_bytes: 1 << 50, // 1 PiB, display only.
             inodes: Mutex::new(InodeTable::new(root_id, DEFAULT_MAX_NODES)),
             handles: Mutex::new(HandleTable::new(DEFAULT_MAX_NODES)),
@@ -485,7 +487,16 @@ impl S3Filesystem {
         self.writeback.clone()
     }
 
-    pub(super) fn shutdown(&self) {
+    pub fn enable_writeback_export(&mut self, dir: PathBuf) -> std::io::Result<()> {
+        self.control = Some(crate::writeback_control::Control::start(
+            dir,
+            self.writeback.clone(),
+            self.runtime.handle().clone(),
+        )?);
+        Ok(())
+    }
+
+    pub(super) fn shutdown(&mut self) {
         self.flock.stop();
         self.shutdown.begin(crate::shutdown::Phase::Writeback);
         self.poller.abort();
@@ -496,6 +507,9 @@ impl S3Filesystem {
                 false
             }
         };
+        if let Some(control) = self.control.take() {
+            control.finish(&self.writeback, self.runtime.handle());
+        }
         self.runtime.block_on(self.commits.shutdown());
         self.heartbeat.abort();
         self.runtime.block_on(self.flock.release_session());

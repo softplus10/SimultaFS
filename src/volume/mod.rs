@@ -181,6 +181,7 @@ mod writer_policy;
 mod xattrs;
 pub use metadata::MetadataUpdate;
 pub use session::FileSession;
+pub use session::export::{ConflictInfo, recover_writeback};
 pub use writer_policy::{DEFAULT_CHUNK_SIZE, DEFAULT_PACK_SIZE, WriterPolicy};
 pub use xattrs::XattrSetMode;
 

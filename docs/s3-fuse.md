@@ -196,6 +196,10 @@ last handle closes; reopening joins them. An unmergeable generation is not disca
 or relocated automatically. Applications should use explicit fsync to observe
 conflicts. Already-known errors can also be reported by close. No application file lock or cross-client atomic append is provided.
 
+With `mount --writeback-dir DIR`, use [writeback list, export and recover](writeback.md#export-and-recover-a-conflict)
+to save a conflicting local version and recover it to a new file. Orderly
+shutdown also attempts to export outstanding conflicts.
+
 Directory insert/remove operations reload the latest parent and retry ETag CAS
 up to 16 times, preserving independent entry edits. New inode objects are staged
 before linking their directory entry. The history receipt resolves an uncertain

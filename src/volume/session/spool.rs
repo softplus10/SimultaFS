@@ -84,6 +84,10 @@ impl SpoolStore {
         self.visible_size
     }
 
+    pub(super) fn cached_ranges(&self) -> &[(u64, u64)] {
+        self.cached.as_slice()
+    }
+
     pub fn cached_len(&self) -> usize {
         self.cached.len()
     }
