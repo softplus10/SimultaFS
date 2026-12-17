@@ -72,8 +72,14 @@ pub(super) fn run(args: Args) -> Result<(), ConnectionError> {
             "Reservations: {} logs, {} expired",
             report.logs, report.expired_logs
         );
+        if report.mismatched > 0 {
+            eprintln!(
+                "Skipped {} mismatched reservation members and retained their logs.",
+                report.mismatched
+            );
+        }
         if report.deferred {
-            println!("Sweep deferred due to concurrent namespace or GC activity.");
+            println!("Sweep deferred due to concurrent GC activity.");
             return Ok(());
         }
         println!(

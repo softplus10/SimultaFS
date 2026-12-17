@@ -145,6 +145,7 @@ struct Value {
     /// A prepared ID: external ciphertext is durable; embedded ciphertext is
     /// published only with its leaf and needs no independent object.
     uploaded: bool,
+    journaled: bool,
 }
 #[derive(Clone, Default)]
 struct Staging {
@@ -160,7 +161,6 @@ struct Staging {
     data_deletes: BTreeMap<String, Option<String>>,
     closed: bool,
     rc_packs: BTreeMap<[u8; 16], (i64, bool)>,
-    replay_epoch: Option<u64>,
     rc_inodes: BTreeMap<[u8; 16], u32>,
     deaths: BTreeMap<[u8; 16], (u64, [u8; 16])>,
     unlinked: BTreeMap<[u8; 16], String>,
@@ -852,6 +852,7 @@ impl NamespaceStore {
                             v.as_ref().map(|v| {
                                 (
                                     v.reference.clone(),
+                                    v.journaled,
                                     (!v.uploaded
                                         && (v.object.bytes.is_empty()
                                             || v.object.bytes.len() > wire::MAX_INLINE))
@@ -894,7 +895,7 @@ impl NamespaceStore {
         let mut uploads = tokio::task::JoinSet::new();
         for (key, value) in writes {
             match value {
-                Some((reference, None, inline)) => {
+                Some((reference, _, None, inline)) => {
                     // Prepared or embedded: no separate revision PUT is needed.
                     changes.insert(
                         key.clone(),
@@ -905,13 +906,18 @@ impl NamespaceStore {
                         }),
                     );
                 }
-                Some((reference, Some(bytes), inline)) => {
+                Some((reference, journaled, Some(bytes), inline)) => {
                     let name = self.value_key(&key, &reference);
                     let owner = self.clone();
                     let etag = reference.etag();
                     let logical_key = format!("{}{}", owner.inner.prefix, key);
+                    let id = reference.id;
                     uploads.spawn(async move {
-                        owner.reserve_upload(&name, &bytes).await?;
+                        if journaled {
+                            owner.reserve_wal(id, &name, &bytes).await?;
+                        } else {
+                            owner.reserve_upload(&name, &bytes).await?;
+                        }
                         let uploaded = owner
                             .inner
                             .base
@@ -1244,7 +1250,7 @@ impl NamespaceStore {
             }) {
                 // Only a volume census understands jobs and the snapshot catalog.
                 // Preserve the suffix and all objects needed for its replay.
-                let (owned, controls) = self.gc_ownership(&snapshot.root, usize::MAX).await?;
+                let (owned, controls) = self.gc_ownership(&snapshot.root, usize::MAX, None).await?;
                 marked.extend(owned);
                 marked.extend(controls);
             } else {
@@ -1258,7 +1264,11 @@ impl NamespaceStore {
             }
         }
         let (gc, _) = self.gc_register().await?;
-        marked.extend(self.read_rc(&gc, usize::MAX, None).await?.pages);
+        marked.extend(
+            self.read_rc(&gc, usize::MAX, None, true, false)
+                .await?
+                .pages,
+        );
         // Finish the complete inventory on disk before deleting anything.
         // Offset-based continuation tokens are invalidated by removals mid-scan.
         let mut token = None;
@@ -1395,6 +1405,7 @@ impl Transaction {
                         .get_mut(self.owner.relative(key)?)
                     {
                         Arc::make_mut(v).uploaded = false;
+                        Arc::make_mut(v).journaled = true;
                     }
                 }
                 PreparedWrite::Delete { key, .. } => {
@@ -1431,6 +1442,7 @@ impl Transaction {
                     let relative = self.owner.relative(key)?;
                     if let Some(Some(value)) = self.stage.lock().unwrap().writes.get_mut(relative) {
                         Arc::make_mut(value).uploaded = false;
+                        Arc::make_mut(value).journaled = true;
                     }
                 }
                 PreparedWrite::Delete { key, expected } => {
@@ -1543,6 +1555,7 @@ impl Transaction {
                 },
                 reference,
                 uploaded: uploaded.is_some(),
+                journaled: false,
             })),
         );
         Ok(PutResult::Applied(etag))

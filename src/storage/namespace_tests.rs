@@ -1975,3 +1975,88 @@ async fn rc_path_copy_keeps_unread_siblings_and_queues_only_replaced_pages() {
         assert_eq!(objects.contains_key(&key), after.pages.contains(&key));
     }
 }
+
+#[tokio::test]
+async fn snapshot_drop_walk_skips_unrelated_live_paths_even_above_the_row_budget() {
+    use crate::format::gc::Identity;
+    let (_, ns) = setup().await;
+    let tx = ns.begin().await.unwrap();
+    tx.put("unit/a", vec![1], None).await.unwrap();
+    for i in 1_u128..=300 {
+        tx.rc_inode(i.to_be_bytes(), 1).unwrap();
+    }
+    assert!(ns.commit(&tx).await.unwrap());
+    let tx = ns.begin().await.unwrap();
+    tx.put("unit/b", vec![2], None).await.unwrap();
+    tx.rc_inode(1_u128.to_be_bytes(), 0).unwrap();
+    assert!(ns.commit(&tx).await.unwrap());
+    let scan = ns.gc_begin().await.unwrap();
+    let history = ns.gc_history(&scan, 1000).await.unwrap();
+    let mut index = ns.gc_fold(&scan, &history, 1000).await.unwrap();
+    let id = Identity::Inode(1_u128.to_be_bytes());
+    index.counts.get_mut(&id).unwrap().snapshot_rc = 1;
+    let work = history
+        .iter()
+        .map(|(r, _)| ns.gc_key("history", r))
+        .collect();
+    assert!(ns.gc_install(&scan, &index, &work).await.unwrap());
+    ns.gc_resume(1000).await.unwrap();
+    let g = ns.gc_register().await.unwrap().0;
+    assert!(g.pinned.is_some() && g.pinned != g.rc);
+    let tx = ns.begin().await.unwrap();
+    tx.retire_snapshot_tree(1).unwrap();
+    tx.put("unit/c", vec![3], None).await.unwrap();
+    assert!(ns.commit(&tx).await.unwrap());
+    let scan = ns.gc_begin().await.unwrap();
+    let history = ns.gc_history(&scan, 64).await.unwrap();
+    let index = ns
+        .gc_fold_prefix(&scan, &history, scan.generation, 64, false)
+        .await
+        .unwrap();
+    assert_eq!(index.counts[&id].snapshot_rc, 1);
+    assert!(index.pages.len() <= 4);
+    let all = ns.gc_fold(&scan, &history, 64).await.unwrap();
+    assert!(all.counts.len() > 300 && all.pages.len() < 64);
+}
+
+#[tokio::test]
+async fn wal_spill_remains_reserved_after_failed_root_cas_and_is_released_after_ack() {
+    let (m, ns) = setup().await;
+    let key = "unit/large";
+    let bytes = vec![9; wire::MAX_INLINE + 1];
+    let reference = wire::Reference {
+        id: [42; 16],
+        len: bytes.len() as u32,
+    };
+    let writes = [PreparedWrite::Put {
+        key: key.into(),
+        reference: reference.clone(),
+        bytes: bytes.clone(),
+        expected: None,
+    }];
+    let tx = ns.begin().await.unwrap();
+    assert!(tx.stage_journaled(&writes).await.unwrap());
+    m.reject_root.store(true, Ordering::SeqCst);
+    assert!(ns.commit(&tx).await.is_err());
+    let log = ns.gc_key("reservations", &reference);
+    assert_eq!(ns.get_reservation(&log).await.unwrap().epoch, u64::MAX);
+    let retry = ns.with_empty_caches();
+    let tx = retry.begin().await.unwrap();
+    assert!(tx.stage_journaled(&writes).await.unwrap());
+    assert!(retry.commit(&tx).await.unwrap());
+    retry.release_journaled(&writes, &[]).await.unwrap();
+    retry.release_journaled(&writes, &[]).await.unwrap();
+    assert_ne!(ns.get_reservation(&log).await.unwrap().epoch, u64::MAX);
+    ns.collect_orphans(true, 100).await.unwrap();
+    assert!(!m.objects.lock().unwrap().contains_key(&log));
+    assert_eq!(
+        retry
+            .with_empty_caches()
+            .get(key, bytes.len())
+            .await
+            .unwrap()
+            .unwrap()
+            .bytes,
+        bytes
+    );
+}

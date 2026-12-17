@@ -4,6 +4,15 @@ use crate::format::gc::{self, Reservation, ReservedObject};
 use sha2::{Digest, Sha256};
 use tokio::sync::oneshot;
 
+#[derive(Debug)]
+pub(super) struct ReservationMismatch;
+impl std::fmt::Display for ReservationMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("reservation ciphertext mismatch")
+    }
+}
+impl std::error::Error for ReservationMismatch {}
+
 const UPLOAD_SECONDS: u64 = 3600;
 // A successful publication consumes its grants. Abandoned uploads must not
 // grow the mount's receipt table without bound when no collector is running.
@@ -101,7 +110,7 @@ impl NamespaceStore {
         let object = self
             .inner
             .base
-            .get_immutable(key, gc::MAX_RECORD + 1024)
+            .get(key, gc::MAX_RECORD + 1024)
             .await?
             .ok_or("missing reservation")?;
         let log = Reservation::decode(&self.open_gc(key, &object.bytes)?)?;
@@ -123,16 +132,22 @@ impl NamespaceStore {
     pub(crate) async fn matches_reservation(&self, member: &ReservedObject) -> Result<bool> {
         self.validate_member(member)?;
         let len = usize::try_from(member.len)?;
-        let object = if member.key[self.inner.prefix.len()..].starts_with("packs/") {
-            self.inner.base.get_data(&member.key, len).await?
+        let result = if member.key[self.inner.prefix.len()..].starts_with("packs/") {
+            self.inner.base.get_data(&member.key, len).await
         } else {
-            self.inner.base.get_immutable(&member.key, len).await?
+            self.inner.base.get_immutable(&member.key, len).await
+        };
+        let object = match result {
+            Err(e) if e.is::<crate::storage::s3::ReadLimitExceeded>() => {
+                return Err(Box::new(ReservationMismatch));
+            }
+            result => result?,
         };
         let Some(object) = object else {
             return Ok(false);
         };
         if object.bytes.len() != len || digest(object.bytes).await?.0 != member.hash {
-            return Err("reservation ciphertext mismatch".into());
+            return Err(Box::new(ReservationMismatch));
         }
         Ok(true)
     }
@@ -326,9 +341,6 @@ impl NamespaceStore {
         // Previously prepared objects carry the earlier actual upload epoch.
         let mut epoch = self.reservation_epoch()?;
         let stage = tx.stage.lock().unwrap();
-        if let Some(replay) = stage.replay_epoch {
-            epoch = epoch.min(replay);
-        }
         let mut grants = Vec::new();
         for (&id, &(_, fresh)) in &stage.rc_packs {
             if fresh {
@@ -353,23 +365,90 @@ impl NamespaceStore {
         Ok(Publication { epoch, grants })
     }
 
-    /// The local WAL can replay the same immutable names after a restart.
-    /// Its original lower bound must survive even if the PUT is repeated.
-    pub(crate) fn journal_epoch(
+    // WAL members keep their immutable names across restarts. A timed grant
+    // cannot safely be renewed after a collector has selected an old upload.
+    // Give these members a durable reservation from their very first PUT.
+    fn wal_key(&self, id: [u8; 16]) -> String {
+        self.gc_key("reservations", &Reference { id, len: 0 })
+    }
+    pub(super) async fn reserve_wal(&self, id: [u8; 16], key: &str, bytes: &[u8]) -> Result<()> {
+        let member = ReservedObject {
+            key: key.to_owned(),
+            len: bytes.len() as u64,
+            hash: Sha256::digest(bytes).into(),
+        };
+        self.validate_member(&member)?;
+        let name = self.wal_key(id);
+        let plain = Reservation {
+            epoch: u64::MAX,
+            members: vec![member],
+        }
+        .encode()?;
+        let cipher = self.seal_gc(&name, &plain)?;
+        if matches!(
+            self.inner.base.put(&name, cipher, None).await?,
+            PutResult::Conflict
+        ) {
+            let old = self.get_reservation(&name).await?;
+            if old.encode()? != plain {
+                return Err("WAL reservation identity mismatch".into());
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn put_wal_pack(
+        &self,
+        id: [u8; 16],
+        bytes: Vec<u8>,
+        replay: bool,
+    ) -> Result<()> {
+        let key = self.pack_name(id);
+        self.reserve_wal(id, &key, &bytes).await?;
+        let result = self.inner.base.put_data(&key, bytes.clone(), None).await?;
+        if matches!(result, PutResult::Conflict)
+            && (!replay
+                || !self
+                    .inner
+                    .base
+                    .get_data(&key, bytes.len())
+                    .await?
+                    .is_some_and(|o| o.bytes == bytes))
+        {
+            return Err("WAL pack collision".into());
+        }
+        self.record_grant(key, u64::MAX)
+    }
+
+    /// Called only after the remote ledger covers the record. A lost response
+    /// can be retried without extending an already released grant. Superseded
+    /// spills in coalesced commits still need ordinary orphan collection.
+    pub(crate) async fn release_wal(&self, id: [u8; 16], key: &str) -> Result<()> {
+        let name = self.wal_key(id);
+        let Some(old) = self.inner.base.get(&name, gc::MAX_RECORD + 1024).await? else {
+            return Ok(());
+        };
+        let mut log = Reservation::decode(&self.open_gc(&name, &old.bytes)?)?;
+        if log.epoch != u64::MAX || log.members.len() != 1 || log.members[0].key != key {
+            return Ok(());
+        }
+        log.epoch = online_gc::now()?.max(1);
+        let cipher = self.seal_gc(&name, &log.encode()?)?;
+        if matches!(
+            self.inner.base.put(&name, cipher, Some(&old.etag)).await?,
+            PutResult::Conflict
+        ) {
+            return Err("WAL release CAS conflict".into());
+        }
+        self.inner.reservations.grants.lock().unwrap().remove(key);
+        Ok(())
+    }
+
+    pub(crate) async fn release_journaled(
         &self,
         writes: &[PreparedWrite],
         packs: &[[u8; 16]],
-        release: Option<&Reference>,
-    ) -> Result<Option<u64>> {
-        let mut epoch = self.reservation_epoch()?;
-        let grants = self.inner.reservations.grants.lock().unwrap();
-        let mut guarded = false;
-        for id in packs {
-            if let Some(upload) = grants.get(&self.pack_name(*id)) {
-                epoch = epoch.min(*upload);
-                guarded = true;
-            }
-        }
+    ) -> Result<()> {
         for write in writes {
             if let PreparedWrite::Put {
                 key,
@@ -379,44 +458,22 @@ impl NamespaceStore {
             } = write
                 && external(bytes)
             {
-                let name = self.value_key(self.relative(key)?, reference);
-                if let Some(upload) = grants.get(&name) {
-                    epoch = epoch.min(*upload);
-                }
-                guarded = true;
+                self.release_wal(
+                    reference.id,
+                    &self.value_key(self.relative(key)?, reference),
+                )
+                .await?;
             }
         }
-        if let Some(reference) = release {
-            epoch = epoch.min(
-                *grants
-                    .get(&self.gc_key("releases", reference))
-                    .ok_or_else(stale_view)?,
-            );
-            guarded = true;
+        for &id in packs {
+            self.release_wal(id, &self.pack_name(id)).await?;
         }
-        Ok(guarded.then_some(epoch))
+        Ok(())
     }
 }
 
 fn external(bytes: &[u8]) -> bool {
     bytes.is_empty() || bytes.len() > wire::MAX_INLINE
-}
-
-impl Transaction {
-    pub(crate) fn fence_replay(&self, epoch: u64, release: Option<&Reference>) -> Result<()> {
-        if epoch <= self.snapshot.root.gc.closed_epoch {
-            return Err(stale_view().into());
-        }
-        let mut s = self.stage.lock().unwrap();
-        s.replay_epoch = Some(s.replay_epoch.unwrap_or(epoch).min(epoch));
-        if let Some(job) = release {
-            // A sealed WAL record proves the entire job was acknowledged
-            // before admission. Packs are separately restored from the WAL.
-            self.owner
-                .record_grant(self.owner.gc_key("releases", job), epoch)?;
-        }
-        Ok(())
-    }
 }
 
 impl NamespaceStore {

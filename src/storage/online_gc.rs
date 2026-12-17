@@ -421,7 +421,9 @@ impl NamespaceStore {
             return Ok(false);
         }
         let mut keys = keys.clone();
-        gc.rc = Some(self.write_rc(index, &mut keys).await?);
+        let (rc, pinned) = self.write_rc(index, &mut keys).await?;
+        gc.rc = Some(rc);
+        gc.pinned = pinned;
         if keys.len() > index.limit || keys.iter().any(|key| !self.safe_gc_key(key)) {
             return Err("GC deletion queue size/key".into());
         }
@@ -617,7 +619,7 @@ impl NamespaceStore {
         index: &Checkpoint,
     ) -> Result<()> {
         let (mut gc, g_etag) = self.gc_register().await?;
-        let rc = self.write_rc(index, &mut BTreeSet::new()).await?;
+        let (rc, pinned) = self.write_rc(index, &mut BTreeSet::new()).await?;
         let mut snapshot = Snapshot { root, etag };
         let mut fenced = snapshot.root.clone();
         fenced.gc.floor = fenced.generation;
@@ -634,6 +636,7 @@ impl NamespaceStore {
                 gc.applied = fenced.generation;
                 gc.cleaned = gc.applied;
                 gc.rc = Some(rc);
+                gc.pinned = pinned;
                 gc.pending = None;
                 gc.installed = fenced.gc.scanning.as_ref().map(|r| r.id);
                 if !self.replace_gc(gc, Some(&g_etag)).await? {

@@ -39,6 +39,15 @@ pub struct Connection {
 
 pub type ConnectionError = Box<dyn Error + Send + Sync>;
 
+#[derive(Debug)]
+pub(crate) struct ReadLimitExceeded;
+impl std::fmt::Display for ReadLimitExceeded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("S3 object exceeds read limit")
+    }
+}
+impl Error for ReadLimitExceeded {}
+
 fn attempt_timeout(total: Duration) -> Duration {
     (total / 2).max(Duration::from_millis(1))
 }
@@ -396,7 +405,7 @@ impl Connection {
             .content_length()
             .is_some_and(|n| n < 0 || n as u64 > limit as u64)
         {
-            return Err("S3 object exceeds read limit".into());
+            return Err(Box::new(ReadLimitExceeded));
         }
         if let Some((start, end)) = range {
             let expected = format!("bytes {start}-{}/", end - 1);
@@ -424,7 +433,7 @@ impl Connection {
                 .map_err(|_| "S3 GET body stream timed out")??;
             let Some(part) = part else { break };
             if part.len() > limit.saturating_sub(bytes.len()) {
-                return Err("S3 object exceeds read limit".into());
+                return Err(Box::new(ReadLimitExceeded));
             }
             bytes.extend_from_slice(&part);
         }

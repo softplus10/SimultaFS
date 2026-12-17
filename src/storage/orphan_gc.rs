@@ -11,11 +11,12 @@ pub struct OrphanGcReport {
     pub marked: usize,
     pub still_reserved: usize,
     pub absent: usize,
+    pub mismatched: usize,
     pub candidate_objects: usize,
     pub candidate_logs: usize,
     pub deleted_objects: usize,
     pub deleted_logs: usize,
-    /// A used-object checkpoint or a concurrent commit prevented this sweep.
+    /// The collector could not establish a stable GC checkpoint.
     pub deferred: bool,
 }
 
@@ -113,11 +114,27 @@ impl NamespaceStore {
         let Some(latest) = expired.clone().map(|(_, batch)| batch.epoch).max() else {
             return Ok(report);
         };
+        let (checkpoint, _) = self.gc_register().await?;
         let Some(snapshot) = self.orphan_snapshot(latest, now, delete).await? else {
             report.deferred = true;
             return Ok(report);
         };
-        let (adopted, marked) = self.gc_ownership(&snapshot.root, limit).await?;
+        let names = expired
+            .clone()
+            .flat_map(|(_, log)| log.members.iter().map(|m| m.key.as_str()))
+            .collect();
+        let (adopted, marked) = match self.gc_ownership(&snapshot.root, limit, Some(&names)).await {
+            Ok(mark) => mark,
+            Err(e) => {
+                if self.gc_register().await?.0.revision != checkpoint.revision
+                    || self.gc_root().await?.0.gc.scanning.is_some()
+                {
+                    report.deferred = true;
+                    return Ok(report);
+                }
+                return Err(e);
+            }
+        };
         // A retried upload may have logged the same immutable name twice.
         // No expired reservation can cancel another still-open reservation.
         let open: BTreeSet<_> = logs
@@ -126,6 +143,7 @@ impl NamespaceStore {
             .flat_map(|b| b.members.iter().map(|m| &m.key))
             .collect();
         let mut candidates = BTreeMap::new();
+        let mut collisions = BTreeSet::new();
         let mut releasable = Vec::new();
         for (key, batch) in expired {
             let mut keep = false;
@@ -141,25 +159,41 @@ impl NamespaceStore {
                 } else if open.contains(&member.key) {
                     report.still_reserved += 1;
                     keep = true;
-                } else if self.matches_reservation(member).await? {
-                    candidates.insert(&member.key, member);
                 } else {
-                    report.absent += 1;
+                    match self.matches_reservation(member).await {
+                        Ok(true) => {
+                            candidates.insert(&member.key, member);
+                        }
+                        Ok(false) => report.absent += 1,
+                        Err(e) if e.is::<reservation::ReservationMismatch>() => {
+                            collisions.insert(&member.key);
+                            report.mismatched += 1;
+                            keep = true;
+                        }
+                        Err(e) => return Err(e),
+                    }
                 }
             }
             if !keep {
                 releasable.push(key);
             }
         }
+        candidates.retain(|key, _| !collisions.contains(key));
         report.candidate_objects = candidates.len();
         report.candidate_logs = releasable.len();
         if !delete || (candidates.is_empty() && releasable.is_empty()) {
             return Ok(report);
         }
-        // This read validates the complete plan. The durable epoch fence and
-        // non-reuse of physical keys keep it safe after the check, even while
-        // newer generations are being published.
-        if self.snapshot("orphan_gc_verify").await?.etag != snapshot.etag {
+        // Closed epochs fence new first publications. Ordinary commits can
+        // only share identities already owned at capture. A GC revision change
+        // can replace the RC roots and truncate history, so retry that case.
+        let current = self.snapshot("orphan_gc_verify").await?;
+        let (gc, _) = self.gc_register().await?;
+        if current.root.gc.closed_epoch < latest
+            || current.root.gc.scanning.is_some()
+            || gc.pending.is_some()
+            || gc.revision != checkpoint.revision
+        {
             report.deferred = true;
             return Ok(report);
         }

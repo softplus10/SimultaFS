@@ -10,6 +10,7 @@ pub(crate) struct Checkpoint {
     pub pages: BTreeSet<String>,
     pub(super) applied: u64,
     pub(super) revision: u64,
+    // First path byte selects the partition. It is not part of the hash.
     loaded: BTreeMap<Vec<u8>, (Reference, IndexPage)>,
     pub(super) limit: usize,
 }
@@ -106,6 +107,8 @@ impl NamespaceStore {
         gc: &GcRoot,
         limit: usize,
         paths: Option<&BTreeSet<Vec<u8>>>,
+        scan_pins: bool,
+        mark_only: bool,
     ) -> Result<Checkpoint> {
         let mut index = Checkpoint {
             applied: gc.applied,
@@ -113,15 +116,34 @@ impl NamespaceStore {
             limit,
             ..Default::default()
         };
-        let mut todo: Vec<_> = gc.rc.iter().map(|r| (vec![], r.clone())).collect();
-        while let Some((prefix, r)) = todo.pop() {
-            if index.pages.len() >= limit || !index.pages.insert(self.gc_key("rc", &r)) {
-                return Err("GC index cycle/limit".into());
+        let mut todo = Vec::new();
+        for (part, head) in [(0u8, &gc.rc), (1, &gc.pinned)] {
+            if let Some(r) = head {
+                todo.push((vec![part], r.clone()));
             }
-            let page = IndexPage::decode(&self.get_gc("rc", &r).await?)?;
+        }
+        let mut reads = tokio::task::JoinSet::new();
+        loop {
+            while reads.len() < 8 {
+                let Some((prefix, r)) = todo.pop() else { break };
+                if index.pages.len() >= limit || !index.pages.insert(self.gc_key("rc", &r)) {
+                    return Err("GC index cycle/limit".into());
+                }
+                let owner = self.clone();
+                reads.spawn(async move {
+                    let page = IndexPage::decode(&owner.get_gc("rc", &r).await?)?;
+                    Ok::<_, ConnectionError>((prefix, r, page))
+                });
+            }
+            let Some(result) = reads.join_next().await else {
+                break;
+            };
+            let (prefix, r, page) = result??;
+            let pinned = prefix[0] == 1;
+
             match &page.rows {
                 Rows::Branch(children) => {
-                    if prefix.len() >= 64
+                    if prefix.len() > 64
                         || children.is_empty()
                         || children.windows(2).any(|p| p[0].0 >= p[1].0)
                     {
@@ -134,12 +156,15 @@ impl NamespaceStore {
                         child.validate(crate::format::gc::MAX_RECORD)?;
                         let mut p = prefix.clone();
                         p.push(*slot);
-                        if paths.is_none_or(|paths| {
-                            paths
-                                .range(p.clone()..)
-                                .next()
-                                .is_some_and(|k| k.starts_with(&p))
-                        }) {
+                        if mark_only
+                            || (pinned && scan_pins)
+                            || paths.is_none_or(|paths| {
+                                paths
+                                    .range(p[1..].to_vec()..)
+                                    .next()
+                                    .is_some_and(|k| k.starts_with(&p[1..]))
+                            })
+                        {
                             todo.push((p, child.clone()));
                         }
                     }
@@ -149,7 +174,9 @@ impl NamespaceStore {
                         return Err("invalid RC order".into());
                     }
                     for (id, c) in entries {
-                        if !path(id).starts_with(&prefix)
+                        let hash = path(id);
+                        if (c.refs == 0) != pinned
+                            || !hash.starts_with(&prefix[1..])
                             || c.birth > gc.applied
                             || c.last_loss > gc.applied
                             || (c.refs == 0) != c.death.is_some()
@@ -157,17 +184,24 @@ impl NamespaceStore {
                             || c.death.is_some_and(|d| d < c.birth || d > gc.applied)
                             || (matches!(id, Identity::Pack(_)) && c.refs == 0)
                                 != c.retirement.is_some()
-                            || index.counts.insert(id.clone(), c.clone()).is_some()
                         {
                             return Err("invalid RC entry".into());
+                        }
+                        if mark_only && paths.is_some_and(|keys| !keys.contains(&hash)) {
+                            continue;
+                        }
+                        if index.counts.insert(id.clone(), c.clone()).is_some() {
+                            return Err("duplicate RC entry".into());
                         }
                     }
                 }
             }
-            if index.counts.len() > limit || todo.len() > limit {
+            if todo.len() > limit {
                 return Err("GC index size limit".into());
             }
-            index.loaded.insert(prefix, (r, page));
+            if !mark_only {
+                index.loaded.insert(prefix, (r, page));
+            }
         }
         Ok(index)
     }
@@ -176,15 +210,18 @@ impl NamespaceStore {
         &self,
         index: &Checkpoint,
         replaced: &mut BTreeSet<String>,
-    ) -> Result<Reference> {
-        let entries = index
+    ) -> Result<(Reference, Option<Reference>)> {
+        let (live, pinned): (Vec<_>, Vec<_>) = index
             .counts
             .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        self.write_rc_page(index, vec![], entries, replaced)
+            .map(|(id, c)| (id.clone(), c.clone()))
+            .partition(|(_, c)| c.refs > 0);
+        let live = self
+            .write_rc_page(index, vec![0], live, replaced)
             .await?
-            .ok_or_else(|| "empty RC root".into())
+            .ok_or("empty RC root")?;
+        let pinned = self.write_rc_page(index, vec![1], pinned, replaced).await?;
+        Ok((live, pinned))
     }
 
     fn write_rc_page<'a>(
@@ -210,7 +247,7 @@ impl NamespaceStore {
             } else {
                 let mut parts: BTreeMap<u8, Vec<_>> = BTreeMap::new();
                 for (id, c) in entries {
-                    let slot = *path(&id).get(prefix.len()).ok_or("RC hash collision")?;
+                    let slot = *path(&id).get(prefix.len() - 1).ok_or("RC hash collision")?;
                     parts.entry(slot).or_default().push((id, c));
                 }
                 for slot in 0..16 {
@@ -244,7 +281,7 @@ impl NamespaceStore {
                 }
                 replaced.insert(self.gc_key("rc", r));
             }
-            if !prefix.is_empty() && matches!(&rows,Rows::Counts(c) if c.is_empty()) {
+            if prefix != [0] && matches!(&rows,Rows::Counts(c) if c.is_empty()) {
                 return Ok(None);
             }
             Ok(Some(self.put_gc("rc", IndexPage { rows }.encode()?).await?))
@@ -342,6 +379,19 @@ impl NamespaceStore {
         limit: usize,
         full: bool,
     ) -> Result<Checkpoint> {
+        self.fold_selected(root, history, cut, limit, full, None)
+            .await
+    }
+
+    async fn fold_selected(
+        &self,
+        root: &Root,
+        history: &[(Reference, History)],
+        cut: u64,
+        limit: usize,
+        full: bool,
+        candidates: Option<&BTreeSet<&str>>,
+    ) -> Result<Checkpoint> {
         let (gc, _) = self.gc_register().await?;
         if gc.applied > root.gc.floor
             || cut < gc.applied
@@ -352,7 +402,7 @@ impl NamespaceStore {
         }
         let mut changes = vec![];
         let mut touched = BTreeSet::new();
-        let mut all = full;
+        let mut scan_pins = false;
         for (i, (_, h)) in history.iter().enumerate().rev() {
             if h.generation != root.generation - 1 - i as u64 {
                 return Err("noncontiguous GC delta".into());
@@ -368,7 +418,7 @@ impl NamespaceStore {
             let (removed, added) = self
                 .metadata_delta(h.tree.as_ref(), after.as_ref(), limit)
                 .await?;
-            all |= !h.retired_snapshots.is_empty();
+            scan_pins |= !h.retired_snapshots.is_empty();
             for k in removed.iter().chain(&added) {
                 touched.insert(path(&Identity::Metadata(k.clone())));
             }
@@ -383,7 +433,28 @@ impl NamespaceStore {
             }
             changes.push((h, removed, added));
         }
-        let mut index = self.read_rc(&gc, limit, (!all).then_some(&touched)).await?;
+        // Orphan GC authenticates both trees for control page reachability,
+        // but keeps only candidate rows and rows needed to replay the suffix.
+        if let Some(keys) = candidates {
+            let packs = format!("{}packs/", self.inner.prefix);
+            for &key in keys {
+                let id = if let Some(s) = key.strip_prefix(&packs) {
+                    Identity::Pack(uuid::Uuid::parse_str(s)?.into_bytes())
+                } else {
+                    Identity::Metadata(key.to_owned())
+                };
+                touched.insert(path(&id));
+            }
+        }
+        let mut index = self
+            .read_rc(
+                &gc,
+                limit,
+                (!full).then_some(&touched),
+                scan_pins,
+                candidates.is_some(),
+            )
+            .await?;
         for (h, removed, added) in changes {
             index.apply_counts(h)?;
             index.applied += 1;
@@ -414,9 +485,6 @@ impl NamespaceStore {
                     return Err("metadata identity reused".into());
                 }
             }
-            if index.counts.len() > limit {
-                return Err("GC fold limit".into());
-            }
         }
         Ok(index)
     }
@@ -425,12 +493,22 @@ impl NamespaceStore {
         &self,
         root: &Root,
         limit: usize,
+        candidates: Option<&BTreeSet<&str>>,
     ) -> Result<(BTreeSet<String>, BTreeSet<String>)> {
         if self.gc_register().await?.0.pending.is_some() || root.gc.scanning.is_some() {
             return Err("GC root in transition".into());
         }
         let history = self.gc_history(root, limit).await?;
-        let index = self.gc_fold(root, &history, limit).await?;
+        let index = self
+            .fold_selected(
+                root,
+                &history,
+                root.generation,
+                limit,
+                candidates.is_none(),
+                candidates,
+            )
+            .await?;
         let mut marked = index.pages;
         for (r, h) in history {
             marked.insert(self.gc_key("history", &r));

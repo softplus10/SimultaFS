@@ -1550,11 +1550,36 @@ async fn canonical_revisions_rebase_across_root_collapse_without_reupload_and_su
             .objects
             .is_empty()
     );
+    // Ready PUTs can coalesce differently on each run. The sweep also
+    // reserves the live and snapshot-only leaves before inventory.
+    let logs = format!("{prefix}namespace/reservations/");
+    let history = format!("{prefix}namespace/history/");
+    let batches = c.list_page(&logs, None).await.unwrap().objects.len();
+    assert!(batches > 0);
+    assert_eq!(c.list_page(&history, None).await.unwrap().objects.len(), 4);
+    let swept = n
+        .sweep_versions(&[snapshot_tree], None, 10000)
+        .await
+        .unwrap();
+    let rc = c
+        .list_page(&format!("{prefix}namespace/rc/"), None)
+        .await
+        .unwrap()
+        .objects
+        .len();
+    assert_eq!(rc, 2);
+    assert_eq!(swept, 1 + 4 + batches + rc);
     assert_eq!(
-        n.sweep_versions(&[snapshot_tree], None, 10000)
+        c.list_page(&pages, None).await.unwrap().objects.len(),
+        after - 1
+    );
+    assert!(c.list_page(&logs, None).await.unwrap().objects.is_empty());
+    assert!(
+        c.list_page(&history, None)
             .await
-            .unwrap(),
-        5 // one old metadata page and four history objects
+            .unwrap()
+            .objects
+            .is_empty()
     );
     assert_eq!(
         frozen.get(&key, 8).await.unwrap().unwrap().bytes,

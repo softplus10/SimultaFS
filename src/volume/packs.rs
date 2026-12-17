@@ -251,6 +251,14 @@ impl PackWriter {
                         journal.cache_object(object_id, owner, cached)
                     })
                     .await??;
+                    volume
+                        .store
+                        .namespace_store()
+                        .ok_or(Error::Invalid)?
+                        .put_wal_pack(object_id, bytes, false)
+                        .await?;
+                    volume.journal().ok_or(Error::Invalid)?.uploaded(object_id);
+                    return Ok(());
                 }
                 match volume.store.put_data(&name, bytes, None).await? {
                     PutResult::Applied(_) => {

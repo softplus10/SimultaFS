@@ -135,13 +135,60 @@ async fn bad_reservations_collision_and_over_budget_inventory_fail_closed() {
     assert!(v.collect_orphans(true).await.is_err());
     assert_eq!(ns.gc_root().await.unwrap().1, before);
     abandoned_batch(&v, &server);
-    put(&server, PACK, b"others");
-    assert!(v.collect_orphans(true).await.is_err());
-    assert!(exists(&server, LOG) && exists(&server, PACK));
+    for bytes in [b"others".as_slice(), b"longer ciphertext"] {
+        put(&server, PACK, bytes);
+        put(&server, SPILL, b"never uploaded");
+        let result = v.collect_orphans(true).await.unwrap();
+        assert_eq!(
+            (
+                result.mismatched,
+                result.deleted_objects,
+                result.deleted_logs
+            ),
+            (1, 1, 0)
+        );
+        assert!(exists(&server, LOG) && exists(&server, PACK) && !exists(&server, SPILL));
+    }
 }
 
 #[tokio::test]
-async fn concurrent_root_change_and_active_checkpoint_defer_the_sweep() {
+async fn ordinary_commits_during_candidate_reads_do_not_starve_orphan_gc() {
+    let server = Server::new();
+    let v = Volume::format(
+        Connection::test_client(&server.endpoint),
+        "unit/".into(),
+        b"busy",
+        WriterPolicy::default(),
+    )
+    .await
+    .unwrap();
+    abandoned_batch(&v, &server);
+    *server.state.block_get.lock().unwrap() = Some(PACK.into());
+    let peer = v.clone();
+    let sweep = tokio::spawn(async move { peer.collect_orphans(true).await });
+    wait_for(|| server.state.get_started.load(Ordering::SeqCst) > 0).await;
+    for i in 0..4 {
+        v.create(v.root, &format!("ordinary{i}"), FILE)
+            .await
+            .unwrap();
+    }
+    server.release();
+    let report = sweep.await.unwrap().unwrap();
+    assert!(!report.deferred);
+    assert_eq!((report.deleted_objects, report.deleted_logs), (1, 1));
+    assert!(!exists(&server, LOG) && !exists(&server, PACK));
+    for i in 0..4 {
+        assert!(
+            v.lookup(v.root, &format!("ordinary{i}"))
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+}
+
+#[tokio::test]
+async fn active_checkpoint_defers_the_sweep() {
     let server = Server::new();
     let (v, _) = server.file_with_single_record_packs(64 * 1024).await;
     let ns = v.store.namespace_store().unwrap();

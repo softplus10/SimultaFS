@@ -15,7 +15,9 @@ pub struct GcRoot {
     pub revision: u64,
     pub applied: u64,
     pub cleaned: u64,
+    /// Live and snapshot-only partitions are published in one CAS.
     pub rc: Option<Reference>,
+    pub pinned: Option<Reference>,
     pub pending: Option<Reference>,
     pub installed: Option<[u8; 16]>,
 }
@@ -125,11 +127,12 @@ impl GcRoot {
         if self.cleaned > self.applied
             || (self.pending.is_none() && self.cleaned != self.applied)
             || (self.applied != 0 && self.rc.is_none())
+            || self.pinned.is_some() && (self.rc.is_none() || self.pinned == self.rc)
             || self.installed == Some([0; 16])
         {
             return Err(FormatError::Invalid("GC checkpoint"));
         }
-        for r in self.rc.iter().chain(&self.pending) {
+        for r in self.rc.iter().chain(&self.pinned).chain(&self.pending) {
             r.validate(MAX_RECORD)?;
         }
         Ok(())

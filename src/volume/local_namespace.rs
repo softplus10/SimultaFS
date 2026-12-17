@@ -122,8 +122,8 @@ pub(crate) struct Record {
     pub owner: Option<Receipt>,
     objects: Vec<Id>,
     fence: Option<super::flock::WriteFence>,
-    /// Replaying the same physical keys cannot extend their upload grant.
-    upload_epoch: Option<u64>,
+    /// Recreate deferred release pages with fresh IDs on every remote attempt.
+    release_pages: Vec<crate::format::gc::ReleaseJob>,
 }
 pub(super) struct Prepared {
     transaction: Arc<Transaction>,
@@ -182,6 +182,18 @@ impl Volume {
         let namespace = self.store.namespace_store().ok_or(Error::Invalid)?;
         let transaction = namespace.begin().await?.fork_workspace()?;
         let (records, sequence) = journal.blocking(|j| j.namespace_records()).await?;
+        // This client exclusively owns the queue and admission has not begun.
+        // Keep all packs named by a recoverable record, even without an owner.
+        let pending: BTreeSet<_> = records
+            .iter()
+            .flat_map(|r| r.objects.iter().copied())
+            .collect();
+        for id in journal.blocking(|j| j.unadmitted_packs()).await? {
+            if !pending.contains(&id) {
+                namespace.release_wal(id, &self.data_name(&id)).await?;
+                journal.blocking(move |j| j.forget_unadmitted(id)).await?;
+            }
+        }
         let local = Arc::new(LocalNamespace {
             admission: tokio::sync::Mutex::new(()),
             state: Mutex::new(State {
@@ -457,17 +469,15 @@ impl LocalNamespace {
         } else {
             None
         };
-        let objects = if let Reply::Loaded(loaded) = &reply
-            && matches!(kind, Kind::Publish { .. })
-        {
-            pieces(&loaded.body)
-                .into_iter()
-                .map(|p| p.object)
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .collect()
-        } else {
-            vec![]
+        let objects = match &kind {
+            Kind::Publish {
+                id, before, after, ..
+            } => after
+                .iter()
+                .filter(|(pack, stamp)| stamp.owner == *id && !before.contains_key(*pack))
+                .map(|(pack, _)| *pack)
+                .collect(),
+            _ => Vec::new(),
         };
         let mut dependencies = parents.into_iter().collect::<Vec<_>>();
         dependencies.extend(
@@ -476,11 +486,21 @@ impl LocalNamespace {
                 .copied()
                 .filter(|_| !matches!(kind, Kind::Create { .. } | Kind::AclCreate { .. })),
         );
-        let release = match &kind {
-            Kind::Publish { release, .. } => release.as_ref(),
-            _ => None,
-        };
-        let upload_epoch = self.namespace.journal_epoch(&writes, &objects, release)?;
+        let mut release_pages = Vec::new();
+        if let Kind::Publish { release, .. } = &kind {
+            let mut next = release.clone();
+            let mut seen = BTreeSet::new();
+            while let Some(r) = next {
+                if !seen.insert(r.id) || seen.len() > 100_000 {
+                    return Err(Error::Invalid);
+                }
+                let mut page = crate::format::gc::ReleaseJob::decode(
+                    &self.namespace.get_gc("releases", &r).await?,
+                )?;
+                next = page.next.take();
+                release_pages.push(page);
+            }
+        }
         let record = Record {
             sequence: 0,
             kind,
@@ -492,7 +512,7 @@ impl LocalNamespace {
             owner,
             objects,
             fence,
-            upload_epoch,
+            release_pages,
         };
         Ok(Prepared {
             transaction,
@@ -614,6 +634,18 @@ impl LocalNamespace {
                     return Err(Error::Conflict);
                 }
                 let after = volume.load(*id).await?;
+                let mut fresh = None;
+                if !tx.is_workspace() {
+                    for job in record.release_pages.iter().rev() {
+                        let mut page = job.clone();
+                        page.next = fresh;
+                        fresh = Some(self.namespace.put_gc("releases", page.encode()?).await?);
+                    }
+                    if fresh.is_some() != release.is_some() {
+                        return Err(Error::Invalid);
+                    }
+                }
+                let release = if tx.is_workspace() { release } else { &fresh };
                 volume
                     .reconcile_pack_maps(*id, before, packs, release.as_ref())
                     .await?;
@@ -686,13 +718,6 @@ impl LocalNamespace {
     ) -> Result<Reply> {
         if self.journal.namespace_failed(record.sequence)? {
             return Err(Error::Conflict);
-        }
-        if let Some(epoch) = record.upload_epoch {
-            let release = match &record.kind {
-                Kind::Publish { release, .. } => release.as_ref(),
-                _ => None,
-            };
-            tx.fence_replay(epoch, release)?;
         }
         if let Kind::Publish { id, .. } = &record.kind {
             volume.check_write_fence(*id, record.fence).await?;
@@ -788,6 +813,13 @@ impl LocalNamespace {
                     Err(error) => return Err(error),
                 }
             }
+            let applied = records
+                .into_iter()
+                .filter(|r| r.sequence <= ledger)
+                .collect::<Vec<_>>();
+            // Ledger coverage is durable even if a new local edit forces a
+            // rebuild retry. Never wait for remote CAS under admission.
+            self.release_holds(&applied).await?;
             let _admission = self.admission.lock().await;
             if self.state.lock().unwrap().version != version {
                 continue;
@@ -800,12 +832,8 @@ impl LocalNamespace {
                     .blocking(move |j| j.fail_namespace(sequence, ids, reason))
                     .await?;
             }
-            let applied = records
-                .into_iter()
-                .filter(|r| r.sequence <= ledger)
-                .collect::<Vec<_>>();
             if !applied.is_empty() {
-                self.acknowledged(&applied).await?;
+                self.finish_ack(&applied).await?;
             }
             let mut state = self.state.lock().unwrap();
             state.view = transaction;
@@ -865,7 +893,47 @@ impl LocalNamespace {
             PutResult::Conflict => Err(Error::Conflict),
         }
     }
+    pub(super) async fn abandon_uploads(&self, owner: Receipt) -> Result<()> {
+        let packs = self
+            .journal
+            .blocking(move |j| j.receipt_packs(owner, None))
+            .await?;
+        self.namespace.release_journaled(&[], &packs).await?;
+        for id in packs {
+            self.journal
+                .blocking(move |j| j.forget_unadmitted(id))
+                .await?;
+        }
+        Ok(())
+    }
+
     pub async fn acknowledged(&self, records: &[Arc<Record>]) -> Result<()> {
+        self.release_holds(records).await?;
+        self.finish_ack(records).await
+    }
+
+    async fn release_holds(&self, records: &[Arc<Record>]) -> Result<()> {
+        // The namespace CAS has made the ledger durable. Turn the WAL
+        // reservations into ordinary orphan candidates before dropping the
+        // local receipt, including on recovery from a lost acknowledgment.
+        for r in records {
+            let mut packs = r.objects.clone();
+            if let Some(owner) = r.owner {
+                let sequence = r.sequence;
+                packs.extend(
+                    self.journal
+                        .blocking(move |j| j.receipt_packs(owner, Some(sequence)))
+                        .await?,
+                );
+                packs.sort_unstable();
+                packs.dedup();
+            }
+            self.namespace.release_journaled(&r.writes, &packs).await?;
+        }
+        Ok(())
+    }
+
+    async fn finish_ack(&self, records: &[Arc<Record>]) -> Result<()> {
         let sequences = records.iter().map(|r| r.sequence).collect();
         self.journal
             .blocking(move |j| j.ack_namespace(sequences))

@@ -468,7 +468,7 @@ impl Journal {
             let id = crypto::random_uuid()?;
             j.put_record(tx, META, "client", &id)?;
             j.put_record(tx, META, "sequence", &0u64)?;
-            j.put_record(tx, META, "protocol", &2u8)?;
+            j.put_record(tx, META, "protocol", &3u8)?;
             Ok(id)
         })?;
         journal.client.set(client).map_err(|_| Error::Invalid)?;
@@ -554,7 +554,7 @@ impl Journal {
             }
             if let Some(cipher) = get(tx, META, "protocol")? {
                 let version: u8 = j.decode(META, "protocol", &cipher)?;
-                if version != 2 {
+                if version != 3 {
                     return Err(Error::Invalid);
                 }
             }
@@ -940,6 +940,52 @@ impl Journal {
             Ok(())
         })
     }
+    /// Crash before namespace admission. The dirty data intent contains
+    /// patches, not pack IDs. Its next preparation allocates new packs.
+    pub(super) fn unadmitted_packs(self: &Arc<Self>) -> Result<Vec<Id>> {
+        self.with_db(|_, tx| {
+            let mut stmt = tx.prepare(
+                "SELECT pack FROM pack_members m JOIN blobs b ON b.kind=? AND b.key=m.pack
+                 WHERE NOT EXISTS (SELECT 1 FROM publication_owners p WHERE p.owner=lower(hex(m.token)))",
+            )?;
+            let rows = stmt.query_map([PACK], |r| r.get::<_, String>(0))?;
+            rows.map(|key| parse_pack(&key?)).collect()
+        })
+    }
+
+    /// Include superseded upload attempts that are absent from the final file.
+    /// A rebase may abandon only a private, unadmitted receipt.
+    pub(super) fn receipt_packs(
+        self: &Arc<Self>,
+        owner: Receipt,
+        publication: Option<u64>,
+    ) -> Result<Vec<Id>> {
+        self.with_db(move |_, tx| {
+            let sequence = tx
+                .query_row(
+                    "SELECT sequence FROM publication_owners WHERE owner=?",
+                    [id_string(owner.intent)],
+                    |row| row.get::<_, u64>(0),
+                )
+                .optional()?;
+            if sequence != publication {
+                return Ok(Vec::new());
+            }
+            let mut stmt = tx.prepare("SELECT pack FROM pack_members WHERE token=?")?;
+            let rows = stmt.query_map([owner.intent.as_slice()], |r| r.get::<_, String>(0))?;
+            rows.map(|key| parse_pack(&key?)).collect()
+        })
+    }
+
+    pub(super) fn forget_unadmitted(self: &Arc<Self>, id: Id) -> Result<()> {
+        self.with_db(move |_, tx| {
+            let key = id_string(id);
+            tx.execute("DELETE FROM pack_members WHERE pack=?", [&key])?;
+            delete(tx, PACK, &key)?;
+            Ok(())
+        })
+    }
+
     pub(super) fn cached_object(self: &Arc<Self>, id: Id) -> Result<Option<Vec<u8>>> {
         self.with_db(move |j, tx| {
             let key = id_string(id);
@@ -960,37 +1006,20 @@ impl Journal {
         }
         let bytes = self.blocking(move |j| j.cached_object(id)).await?;
         let Some(bytes) = bytes else { return Ok(()) };
-        let key = volume.data_name(&id);
-        match volume.store.put_data(&key, bytes.clone(), None).await? {
-            crate::storage::s3::PutResult::Applied(_) => {}
-            crate::storage::s3::PutResult::Conflict => {
-                let remote = volume
-                    .store
-                    .get_data(&key, bytes.len())
-                    .await?
-                    .ok_or(Error::ChunkMissing)?;
-                if remote.bytes != bytes {
-                    return Err(Error::Invalid);
-                }
-            }
-        }
+        volume
+            .store
+            .namespace_store()
+            .ok_or(Error::Invalid)?
+            .put_wal_pack(id, bytes, true)
+            .await?;
         self.uploaded(id);
         Ok(())
     }
-    pub(super) fn abandon_objects(self: &Arc<Self>, owner: Receipt) -> Result<()> {
-        self.with_db(move |_, tx| {
-            let key = id_string(owner.intent);
-            let exists: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM publication_owners WHERE owner=?)",
-                [&key],
-                |r| r.get(0),
-            )?;
-            if !exists {
-                release_objects(tx, &key)?;
-            }
-            Ok(())
-        })
-    }
+}
+fn parse_pack(key: &str) -> Result<Id> {
+    uuid::Uuid::parse_str(key)
+        .map(|id| id.into_bytes())
+        .map_err(|_| Error::Invalid)
 }
 fn release_objects(tx: &rusqlite::Transaction<'_>, owner: &str) -> Result<()> {
     let token = uuid::Uuid::parse_str(owner)

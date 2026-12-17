@@ -696,3 +696,143 @@ async fn replay_recovers_a_matching_pack_uploaded_before_the_root_commit() {
     assert_eq!(reader.read(0, data.len()).await.unwrap(), data);
     finish(&q, worker).await;
 }
+
+#[tokio::test]
+async fn wal_pack_survives_epoch_closure_and_restart_before_publication() {
+    let server = Server::new();
+    let observer;
+    let id;
+    let data = vec![79; 8192];
+    let extra = crate::crypto::random_uuid().unwrap();
+    let hold;
+    {
+        let v = configured(&server).await;
+        let _queue = v.enable_commit_queue().unwrap();
+        let loaded = v.create(v.root, "delayed", FILE).await.unwrap();
+        id = loaded.body.id;
+        let mut file = v.file(loaded, &server.cache).unwrap();
+        file.write(0, &data).await.unwrap();
+        file.commit().await.unwrap();
+        observer = remote(&server).await;
+        let pack = pieces(&file.base.body)[0].object;
+        hold = format!(
+            "unit/namespace/reservations/{}",
+            uuid::Uuid::from_bytes(pack).simple()
+        );
+        let ns = observer.store.namespace_store().unwrap();
+        let log = ns.get_reservation(&hold).await.unwrap();
+        assert_eq!(log.epoch, u64::MAX);
+        assert_eq!(log.members[0].key, observer.data_name(&pack));
+
+        // Simulate a previous preparation that uploaded a different pack
+        // for this receipt. Rebase must not release an admitted owner's holds.
+        let journal = v.journal().unwrap();
+        let (records, _) = journal.namespace_records().unwrap();
+        let owner = records.iter().find_map(|r| r.owner).unwrap();
+        journal.cache_object(extra, owner, vec![9; 32]).unwrap();
+        ns.put_wal_pack(extra, vec![9; 32], false).await.unwrap();
+        v.local_namespace()
+            .unwrap()
+            .abandon_uploads(owner)
+            .await
+            .unwrap();
+        assert_eq!(ns.get_reservation(&hold).await.unwrap().epoch, u64::MAX);
+        assert!(journal.cached_object(extra).unwrap().is_some());
+    }
+    // Simulate time passing by expiring every timed batch. A different
+    // mount closes the epoch while this cache is offline.
+    let ns = observer.store.namespace_store().unwrap();
+    let logs: Vec<_> = server
+        .state
+        .objects
+        .lock()
+        .unwrap()
+        .keys()
+        .filter(|k| k.starts_with("unit/namespace/reservations/"))
+        .cloned()
+        .collect();
+    for key in logs {
+        let mut batch = ns.get_reservation(&key).await.unwrap();
+        if batch.epoch == u64::MAX {
+            continue;
+        }
+        batch.epoch = 1;
+        server
+            .state
+            .objects
+            .lock()
+            .unwrap()
+            .get_mut(&key)
+            .unwrap()
+            .0 = ns.seal_gc(&key, &batch.encode().unwrap()).unwrap();
+    }
+    assert!(observer.collect_orphans(true).await.unwrap().expired_logs > 0);
+    assert!(ns.gc_root().await.unwrap().0.gc.closed_epoch > 0);
+    assert_eq!(ns.get_reservation(&hold).await.unwrap().epoch, u64::MAX);
+    let v = attach(&server, remote(&server).await).await;
+    let q = v.enable_commit_queue().unwrap();
+    let worker = tokio::spawn(q.clone().run());
+    q.barrier().await.unwrap();
+    assert!(v.journal().unwrap().conflict(id).unwrap().is_none());
+    assert_ne!(ns.get_reservation(&hold).await.unwrap().epoch, u64::MAX);
+    observer.collect_orphans(true).await.unwrap();
+    assert!(!server.state.objects.lock().unwrap().contains_key(&hold));
+    assert!(
+        !server
+            .state
+            .objects
+            .lock()
+            .unwrap()
+            .contains_key(&observer.data_name(&extra))
+    );
+    let mut reader = observer
+        .file(observer.load(id).await.unwrap(), &server.cache)
+        .unwrap();
+    assert_eq!(reader.read(0, data.len()).await.unwrap(), data);
+    finish(&q, worker).await;
+}
+
+#[tokio::test]
+async fn abandoned_wal_upload_before_admission_is_released_on_restart() {
+    use crate::volume::persistent_writeback::Receipt;
+    let server = Server::new();
+    let id = crate::crypto::random_uuid().unwrap();
+    {
+        let volume = configured(&server).await;
+        let owner = Receipt {
+            inode: volume.root,
+            intent: crate::crypto::random_uuid().unwrap(),
+            sequence: 1,
+        };
+        let journal = volume.journal().unwrap();
+        journal.cache_object(id, owner, vec![12; 32]).unwrap();
+        volume
+            .store
+            .namespace_store()
+            .unwrap()
+            .put_wal_pack(id, vec![12; 32], false)
+            .await
+            .unwrap();
+    }
+    let observer = remote(&server).await;
+    let key = observer.data_name(&id);
+    assert!(server.state.objects.lock().unwrap().contains_key(&key));
+    let resumed = attach(&server, remote(&server).await).await;
+    assert!(
+        resumed
+            .journal()
+            .unwrap()
+            .cached_object(id)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        observer
+            .collect_orphans(true)
+            .await
+            .unwrap()
+            .deleted_objects,
+        1
+    );
+    assert!(!server.state.objects.lock().unwrap().contains_key(&key));
+}

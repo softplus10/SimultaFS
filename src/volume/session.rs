@@ -707,17 +707,11 @@ impl FileSession {
                     candidate.journal_suspended = false;
                     candidate.persistent_dirty = true;
                     candidate.checkpoint_local_async().await?;
-                    if self.volume.local_namespace().is_some()
-                        && let Some(old) = self.persistent
-                    {
-                        self.volume
-                            .journal()
-                            .ok_or(Error::Invalid)?
-                            .blocking(move |j| j.abandon_objects(old))
-                            .await?;
-                    }
-
+                    let old = self.persistent;
                     *self = candidate;
+                    if let (Some(local), Some(owner)) = (self.volume.local_namespace(), old) {
+                        local.abandon_uploads(owner).await?;
+                    }
                     return Ok(());
                 }
                 // Another successful commit may have retired this baseline
