@@ -179,17 +179,34 @@ fn rejects_older_namespace_versions_before_reading_canonical_values() {
 }
 
 #[test]
-fn gc_control_rejects_invalid_floors_and_worker_identities() {
-    use simultafs::format::gc::{State, Worker};
+fn gc_control_rejects_invalid_floors_and_checkpoints() {
+    use simultafs::format::gc::{GcRoot, State};
+    for gc in [
+        GcRoot {
+            cleaned: 1,
+            ..Default::default()
+        },
+        GcRoot {
+            applied: 1,
+            cleaned: 1,
+            ..Default::default()
+        },
+        GcRoot {
+            installed: Some([0; 16]),
+            ..Default::default()
+        },
+    ] {
+        assert!(gc.validate().is_err());
+    }
     for gc in [
         State {
             floor: 2,
             ..Default::default()
         },
         State {
-            worker: Some(Worker {
+            scanning: Some(simultafs::format::namespace::Reference {
                 id: [0; 16],
-                expires: 120,
+                len: 1,
             }),
             ..Default::default()
         },

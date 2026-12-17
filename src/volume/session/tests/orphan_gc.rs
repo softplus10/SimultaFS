@@ -194,12 +194,16 @@ async fn active_index_pages_retain_logs_and_replaced_pages_release_them() {
     .await
     .unwrap();
     let ns = v.store.namespace_store().unwrap();
-    v.collect_garbage_online(true).await.unwrap();
-    let root = ns.gc_root().await.unwrap().0;
-    let indexes = [
-        ns.gc_key("rc", root.gc.rc.as_ref().unwrap()),
-        ns.gc_key("expiration", root.gc.expiration.as_ref().unwrap()),
-    ];
+    let options = crate::volume::OnlineGcOptions {
+        delete: true,
+        retention: Duration::ZERO,
+        ..Default::default()
+    };
+    v.collect_garbage_online_with_options(options)
+        .await
+        .unwrap();
+    let gc = ns.gc_register().await.unwrap().0;
+    let indexes = [ns.gc_key("rc", gc.rc.as_ref().unwrap())];
     let mut index_logs = BTreeSet::new();
     let keys: Vec<_> = server
         .state
@@ -219,7 +223,7 @@ async fn active_index_pages_retain_logs_and_replaced_pages_release_them() {
         }
     }
     let report = v.collect_orphans(true).await.unwrap();
-    assert_eq!(report.marked, 2);
+    assert_eq!(report.marked, 1);
     assert!(
         indexes
             .iter()
@@ -227,7 +231,9 @@ async fn active_index_pages_retain_logs_and_replaced_pages_release_them() {
             .all(|k| exists(&server, k))
     );
     v.create(v.root, "new", FILE).await.unwrap();
-    v.collect_garbage_online(true).await.unwrap();
+    v.collect_garbage_online_with_options(options)
+        .await
+        .unwrap();
     let report = v.collect_orphans(true).await.unwrap();
     assert_eq!(report.deleted_logs, index_logs.len());
     assert!(
@@ -249,6 +255,7 @@ async fn background_round_finishes_pending_used_gc_before_sweeping_orphans() {
         crate::format::metadata::Metadata::new(0, 0, 0o755),
         crate::volume::GcPolicy {
             interval_seconds: 1,
+            retention_seconds: 0,
             ..Default::default()
         },
     )
@@ -258,8 +265,8 @@ async fn background_round_finishes_pending_used_gc_before_sweeping_orphans() {
     server.state.deny_delete.store(true, Ordering::SeqCst);
     assert!(v.collect_garbage_online(true).await.is_err());
     let ns = v.store.namespace_store().unwrap();
-    let (root, etag) = ns.gc_root().await.unwrap();
-    assert!(root.gc.pending.is_some());
+    let (_, etag) = ns.gc_root().await.unwrap();
+    assert!(ns.gc_register().await.unwrap().0.pending.is_some());
     assert!(v.collect_orphans(true).await.unwrap().deferred);
     assert_eq!(ns.gc_root().await.unwrap().1, etag);
     assert!(exists(&server, LOG) && exists(&server, PACK));
@@ -274,5 +281,5 @@ async fn background_round_finishes_pending_used_gc_before_sweeping_orphans() {
     .await
     .unwrap();
     assert!(!exists(&server, PACK) && !exists(&server, LOG));
-    assert!(ns.gc_root().await.unwrap().0.gc.pending.is_none());
+    assert!(ns.gc_register().await.unwrap().0.pending.is_none());
 }

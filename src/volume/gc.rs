@@ -42,6 +42,7 @@ pub struct GcReport {
     pub deleted_objects: usize,
     /// Retired physical namespace pages/revisions reclaimed only by offline sweep.
     pub namespace_versions_deleted: usize,
+    snapshot_lifetimes: BTreeMap<crate::format::gc::Identity, (u64, u64, u64)>,
     inode_links: BTreeMap<[u8; 16], u32>,
     pub(super) current_packs:
         BTreeMap<[u8; 16], (crate::format::gc::PackStamp, BTreeSet<[u8; 16]>)>,
@@ -55,6 +56,17 @@ pub(super) struct Reachable {
     pub inodes: BTreeMap<[u8; 16], u8>,
     pub etags: BTreeMap<String, String>,
     pub logical_bytes: u64,
+}
+
+fn note_snapshot(
+    lifetimes: &mut BTreeMap<crate::format::gc::Identity, (u64, u64, u64)>,
+    id: crate::format::gc::Identity,
+    g: u64,
+) {
+    let (min, max, count) = lifetimes.entry(id).or_insert((g, g, 0));
+    *min = (*min).min(g);
+    *max = (*max).max(g);
+    *count += 1;
 }
 
 fn add(total: &mut u64, value: u64) -> Result<()> {
@@ -298,6 +310,16 @@ impl Volume {
                 .snapshot_inventory(info, &inventory, options.max_objects)
                 .await?;
             let tree = view.reachable(&saved_inventory).await?;
+            use crate::format::gc::Identity;
+            for id in tree
+                .inodes
+                .keys()
+                .copied()
+                .map(Identity::Inode)
+                .chain(tree.packs.keys().copied().map(Identity::Pack))
+            {
+                note_snapshot(&mut report.snapshot_lifetimes, id, info.generation);
+            }
             for key in &tree.objects {
                 if !current_objects.contains(key)
                     && let Some(id) = key.strip_prefix(&format!("{}packs/", self.data_prefix))
@@ -371,70 +393,84 @@ impl Volume {
     // history is corrupt. Keep snapshot-only bytes as zero references with
     // conservative intervals so online snapshot deletion can retire them.
     async fn rebuild_gc_indexes(&self, report: &GcReport, limit: usize) -> Result<()> {
-        use crate::format::gc::{Count, Event, Identity};
+        use crate::format::gc::{Count, Identity};
         let ns = self.store.namespace_store().ok_or(Error::Invalid)?;
         let (root, etag) = ns.gc_root().await?;
         let mut index = crate::storage::namespace::Checkpoint::default();
-        for (&id, &n) in &report.inode_links {
-            index.counts.insert(
-                Identity::Inode(id),
-                Count {
-                    birth: 0,
-                    refs: n.into(),
-                },
-            );
-        }
-        for (&id, (_, owners)) in &report.current_packs {
-            index.counts.insert(
-                Identity::Pack(id),
-                Count {
-                    birth: 0,
-                    refs: owners.len() as u64,
-                },
-            );
-        }
+        let mut lifetimes = report.snapshot_lifetimes.clone();
         let view = self.view(ns.frozen(root.tree.clone().ok_or(Error::Invalid)?));
-        for &id in &report.snapshot_only_packs {
-            let (row, _) = view.read_shared_pack(&id).await?.ok_or(Error::Invalid)?;
-            if !row.inodes.is_empty() || row.retirement.is_none() {
-                return Err(Error::Invalid);
-            }
-            index
-                .counts
-                .insert(Identity::Pack(id), Count { birth: 0, refs: 0 });
-            index.events.push((
-                root.generation,
-                Event::Retired(Identity::Pack(id), row.retirement),
-            ));
-        }
         let mut live = BTreeSet::new();
-        let mut visited = BTreeMap::new();
         ns.gc_mark_tree(
             root.tree.as_ref().ok_or(Error::Invalid)?,
             &mut live,
-            &mut visited,
+            &mut BTreeMap::new(),
             limit,
             None,
         )
         .await?;
-        for key in live {
-            index
-                .counts
-                .insert(Identity::Metadata(key), Count { birth: 0, refs: 1 });
-        }
-        let mut saved = BTreeSet::new();
         for snapshot in view.read_snapshot_catalog().await?.catalog.snapshots {
-            ns.gc_mark_tree(&snapshot.tree, &mut saved, &mut visited, limit, None)
-                .await?;
-        }
-        for key in saved {
-            let id = Identity::Metadata(key);
-            if !index.counts.contains_key(&id) {
-                index.counts.insert(id.clone(), Count { birth: 0, refs: 0 });
-                index
-                    .events
-                    .push((root.generation, Event::Retired(id, None)));
+            let mut saved = BTreeSet::new();
+            ns.gc_mark_tree(
+                &snapshot.tree,
+                &mut saved,
+                &mut BTreeMap::new(),
+                limit,
+                None,
+            )
+            .await?;
+            for key in saved {
+                note_snapshot(&mut lifetimes, Identity::Metadata(key), snapshot.generation);
             }
+            if lifetimes.len() > limit {
+                return Err(Error::TooLarge);
+            }
+        }
+        let current = report
+            .inode_links
+            .iter()
+            .map(|(&id, &n)| (Identity::Inode(id), u64::from(n)))
+            .chain(
+                report
+                    .current_packs
+                    .iter()
+                    .map(|(&id, (_, owners))| (Identity::Pack(id), owners.len() as u64)),
+            )
+            .chain(live.into_iter().map(|k| (Identity::Metadata(k), 1)));
+        for (id, refs) in current {
+            let birth = lifetimes.remove(&id).map_or(root.generation, |v| v.0);
+            index.counts.insert(
+                id,
+                Count {
+                    birth,
+                    refs,
+                    ..Default::default()
+                },
+            );
+        }
+        for (id, (birth, last, snapshot_rc)) in lifetimes {
+            let retirement = if let Identity::Pack(pack) = &id {
+                let (row, _) = view.read_shared_pack(pack).await?.ok_or(Error::Invalid)?;
+                if !row.inodes.is_empty() || row.retirement.is_none() {
+                    return Err(Error::Invalid);
+                }
+                row.retirement
+            } else {
+                None
+            };
+            let death = last
+                .checked_add(1)
+                .filter(|&d| d <= root.generation)
+                .ok_or(Error::Invalid)?;
+            index.counts.insert(
+                id,
+                Count {
+                    birth,
+                    death: Some(death),
+                    snapshot_rc,
+                    retirement,
+                    ..Default::default()
+                },
+            );
         }
         ns.reset_checkpoint(root, etag, &index).await?;
         Ok(())

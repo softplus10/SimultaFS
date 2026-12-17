@@ -1,11 +1,11 @@
-//! Atomic namespace v11: shared COW metadata, retained roots and online GC fences.
+//! Atomic namespace v12: shared COW metadata, retained roots and online GC fences.
 use super::{
     codec,
     header::{Algorithm, FormatError, SealedRegion},
 };
 use serde::{Deserialize, Serialize};
 
-pub const VERSION: u16 = 11;
+pub const VERSION: u16 = 12;
 pub const MAX_INLINE: usize = 4096;
 pub const MAX_PAGE: usize = 64 * 1024;
 pub const MAX_ROOT: usize = 16 * 1024;

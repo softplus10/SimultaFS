@@ -1,13 +1,32 @@
-//! Authenticated generation checkpoints. A control CAS publishes both indexes
-//! and consumes exactly one sealed suffix, preserving foreground appends.
+//! Prefix compaction and immutable radix-16 RC pages. Only loaded paths
+//! participate in the rewrite. Unvisited siblings retain their old references.
 use super::*;
-use crate::format::gc::{Count, Event, History, Identity, IndexPage, ReleaseJob, Rows};
+use crate::format::gc::{Count, GcRoot, History, Identity, IndexPage, ReleaseJob, Rows};
+use sha2::{Digest, Sha256};
 
 #[derive(Default)]
 pub(crate) struct Checkpoint {
     pub counts: BTreeMap<Identity, Count>,
-    pub events: Vec<(u64, Event)>,
     pub pages: BTreeSet<String>,
+    pub(super) applied: u64,
+    pub(super) revision: u64,
+    loaded: BTreeMap<Vec<u8>, (Reference, IndexPage)>,
+    pub(super) limit: usize,
+}
+
+fn path(id: &Identity) -> Vec<u8> {
+    let (tag, bytes): (u8, &[u8]) = match id {
+        Identity::Pack(p) => (0, p),
+        Identity::Inode(i) => (1, i),
+        Identity::Metadata(k) => (2, k.as_bytes()),
+    };
+    Sha256::new()
+        .chain_update([tag])
+        .chain_update(bytes)
+        .finalize()
+        .into_iter()
+        .flat_map(|b| [b >> 4, b & 15])
+        .collect()
 }
 
 impl Checkpoint {
@@ -16,30 +35,28 @@ impl Checkpoint {
             .generation
             .checked_add(1)
             .ok_or("generation overflow")?;
-        self.events
-            .push((generation, Event::Clock(record.retired_at)));
-        for &pin in &record.retired_snapshots {
-            if pin >= generation {
-                return Err("future retired snapshot".into());
-            }
-            self.events.push((generation, Event::Snapshot(pin)));
-        }
-        for job in &record.releases {
-            self.events.push((generation, Event::Release(job.clone())));
+        let origin = record.release_origin.unwrap_or(generation);
+        if origin > generation
+            || record
+                .retired_snapshots
+                .iter()
+                .any(|&pin| pin >= generation)
+        {
+            return Err("invalid GC delta generation".into());
         }
         for &(id, n) in &record.inodes {
-            let key = Identity::Inode(id);
-            let entry = self.counts.entry(key).or_insert(Count {
+            let entry = self.counts.entry(Identity::Inode(id)).or_insert(Count {
                 refs: n.into(),
                 birth: generation,
+                ..Default::default()
             });
             if entry.refs == 0 && n > 0 {
                 return Err("RC inode resurrection".into());
             }
             entry.refs = n.into();
-        }
-        for inode in &record.unlinked {
-            self.events.push((generation, Event::Unlink(inode.clone())));
+            if n == 0 {
+                entry.death.get_or_insert(generation);
+            }
         }
         let mut deaths: BTreeMap<_, _> = record
             .deaths
@@ -59,17 +76,21 @@ impl Checkpoint {
                     .ok_or("RC pack underflow/overflow")?,
                 _ => return Err(format!("invalid pack birth or resurrection {id:?}").into()),
             };
-            self.counts
-                .entry(key.clone())
-                .or_insert(Count {
-                    refs: n,
-                    birth: generation,
-                })
-                .refs = n;
+            let c = self.counts.entry(key).or_insert(Count {
+                birth: generation,
+                ..Default::default()
+            });
+            c.refs = n;
+            if delta < 0 || n == 0 {
+                if origin < c.birth {
+                    return Err("release before pack birth".into());
+                }
+                c.last_loss = c.last_loss.max(origin);
+            }
             if n == 0 {
                 let death = deaths.remove(&id).ok_or("missing pack retirement")?;
-                self.events
-                    .push((generation, Event::Retired(key, Some(death.retirement))));
+                c.death = Some(c.last_loss);
+                c.retirement = Some(death.retirement);
             }
         }
         if !deaths.is_empty() {
@@ -80,114 +101,154 @@ impl Checkpoint {
 }
 
 impl NamespaceStore {
-    async fn write_index(&self, kind: &str, applied: u64, leaves: Vec<Rows>) -> Result<Reference> {
-        let mut level = leaves;
-        loop {
-            let mut refs = Vec::new();
-            // Poll a bounded group together so the reservation queue can coalesce it.
-            let mut jobs = Vec::new();
-            for rows in level {
-                let bytes = IndexPage { applied, rows }.encode()?;
-                let owner = self.clone();
-                let kind = kind.to_owned();
-                jobs.push(tokio::spawn(
-                    async move { owner.put_gc(&kind, bytes).await },
-                ));
-                if jobs.len() == 8 {
-                    for job in jobs.drain(..) {
-                        refs.push(job.await??);
-                    }
-                }
-            }
-            for job in jobs {
-                refs.push(job.await??);
-            }
-            if refs.len() == 1 {
-                return Ok(refs.remove(0));
-            }
-            level = refs.chunks(256).map(|c| Rows::Branch(c.to_vec())).collect();
-        }
-    }
-
-    pub(super) async fn write_indexes(
+    pub(super) async fn read_rc(
         &self,
-        applied: u64,
-        index: &Checkpoint,
-    ) -> Result<(Reference, Reference)> {
-        let counts: Vec<_> = index
-            .counts
-            .iter()
-            .map(|(id, c)| (id.clone(), c.clone()))
-            .collect();
-        let mut rc: Vec<_> = counts
-            .chunks(128)
-            .map(|c| Rows::Counts(c.to_vec()))
-            .collect();
-        let mut expiration: Vec<_> = index
-            .events
-            .chunks(256)
-            .map(|c| Rows::Expirations(c.to_vec()))
-            .collect();
-        if rc.is_empty() {
-            rc.push(Rows::Counts(vec![]));
-        }
-        if expiration.is_empty() {
-            expiration.push(Rows::Expirations(vec![]));
-        }
-        tokio::try_join!(
-            self.write_index("rc", applied, rc),
-            self.write_index("expiration", applied, expiration)
-        )
-    }
-
-    pub(super) async fn read_indexes(&self, root: &Root, limit: usize) -> Result<Checkpoint> {
-        let mut index = Checkpoint::default();
-        let gc = &root.gc;
-        for (kind, head) in [("rc", &gc.rc), ("expiration", &gc.expiration)] {
-            let mut todo: Vec<_> = head.iter().cloned().collect();
-            while let Some(r) = todo.pop() {
-                if index.pages.len() >= limit || !index.pages.insert(self.gc_key(kind, &r)) {
-                    return Err("GC index cycle/limit".into());
-                }
-                let page = IndexPage::decode(&self.get_gc(kind, &r).await?)?;
-                if page.applied != gc.applied {
-                    return Err("GC index generation mismatch".into());
-                }
-                match page.rows {
-                    Rows::Branch(children) if !children.is_empty() => {
-                        todo.extend(children.into_iter().rev())
+        gc: &GcRoot,
+        limit: usize,
+        paths: Option<&BTreeSet<Vec<u8>>>,
+    ) -> Result<Checkpoint> {
+        let mut index = Checkpoint {
+            applied: gc.applied,
+            revision: gc.revision,
+            limit,
+            ..Default::default()
+        };
+        let mut todo: Vec<_> = gc.rc.iter().map(|r| (vec![], r.clone())).collect();
+        while let Some((prefix, r)) = todo.pop() {
+            if index.pages.len() >= limit || !index.pages.insert(self.gc_key("rc", &r)) {
+                return Err("GC index cycle/limit".into());
+            }
+            let page = IndexPage::decode(&self.get_gc("rc", &r).await?)?;
+            match &page.rows {
+                Rows::Branch(children) => {
+                    if prefix.len() >= 64
+                        || children.is_empty()
+                        || children.windows(2).any(|p| p[0].0 >= p[1].0)
+                    {
+                        return Err("invalid RC branch".into());
                     }
-                    Rows::Counts(entries) if kind == "rc" => {
-                        for (id, c) in entries {
-                            if c.birth > gc.applied
-                                || index
-                                    .counts
-                                    .last_key_value()
-                                    .is_some_and(|(last, _)| last >= &id)
-                            {
-                                return Err("invalid RC index order".into());
-                            }
-                            index.counts.insert(id, c);
+                    for (slot, child) in children {
+                        if *slot >= 16 {
+                            return Err("invalid RC slot".into());
+                        }
+                        child.validate(crate::format::gc::MAX_RECORD)?;
+                        let mut p = prefix.clone();
+                        p.push(*slot);
+                        if paths.is_none_or(|paths| {
+                            paths
+                                .range(p.clone()..)
+                                .next()
+                                .is_some_and(|k| k.starts_with(&p))
+                        }) {
+                            todo.push((p, child.clone()));
                         }
                     }
-                    Rows::Expirations(entries) if kind == "expiration" => {
-                        for (g, event) in entries {
-                            if g > gc.applied
-                                || index.events.last().is_some_and(|(last, _)| *last > g)
-                            {
-                                return Err("invalid expiration index order".into());
-                            }
-                            index.events.push((g, event));
+                }
+                Rows::Counts(entries) => {
+                    if entries.windows(2).any(|p| p[0].0 >= p[1].0) {
+                        return Err("invalid RC order".into());
+                    }
+                    for (id, c) in entries {
+                        if !path(id).starts_with(&prefix)
+                            || c.birth > gc.applied
+                            || c.last_loss > gc.applied
+                            || (c.refs == 0) != c.death.is_some()
+                            || (c.refs > 0 && c.snapshot_rc != 0)
+                            || c.death.is_some_and(|d| d < c.birth || d > gc.applied)
+                            || (matches!(id, Identity::Pack(_)) && c.refs == 0)
+                                != c.retirement.is_some()
+                            || index.counts.insert(id.clone(), c.clone()).is_some()
+                        {
+                            return Err("invalid RC entry".into());
                         }
                     }
-                    _ => return Err("invalid GC index page".into()),
-                }
-                if index.counts.len() > limit || index.events.len() > limit || todo.len() > limit {
-                    return Err("GC index size limit".into());
                 }
             }
+            if index.counts.len() > limit || todo.len() > limit {
+                return Err("GC index size limit".into());
+            }
+            index.loaded.insert(prefix, (r, page));
         }
         Ok(index)
+    }
+
+    pub(super) async fn write_rc(
+        &self,
+        index: &Checkpoint,
+        replaced: &mut BTreeSet<String>,
+    ) -> Result<Reference> {
+        let entries = index
+            .counts
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        self.write_rc_page(index, vec![], entries, replaced)
+            .await?
+            .ok_or_else(|| "empty RC root".into())
+    }
+
+    fn write_rc_page<'a>(
+        &'a self,
+        index: &'a Checkpoint,
+        prefix: Vec<u8>,
+        entries: Vec<(Identity, Count)>,
+        replaced: &'a mut BTreeSet<String>,
+    ) -> BoxFuture<'a, Result<Option<Reference>>> {
+        Box::pin(async move {
+            let old = index.loaded.get(&prefix);
+            let mut children = match old {
+                Some((
+                    _,
+                    IndexPage {
+                        rows: Rows::Branch(c),
+                    },
+                )) => c.iter().cloned().collect::<BTreeMap<_, _>>(),
+                _ => BTreeMap::new(),
+            };
+            let rows = if children.is_empty() && entries.len() <= 128 {
+                Rows::Counts(entries)
+            } else {
+                let mut parts: BTreeMap<u8, Vec<_>> = BTreeMap::new();
+                for (id, c) in entries {
+                    let slot = *path(&id).get(prefix.len()).ok_or("RC hash collision")?;
+                    parts.entry(slot).or_default().push((id, c));
+                }
+                for slot in 0..16 {
+                    let mut p = prefix.clone();
+                    p.push(slot);
+                    let loaded = index.loaded.contains_key(&p);
+                    let Some(part) = parts.remove(&slot).or_else(|| loaded.then(Vec::new)) else {
+                        continue;
+                    };
+                    if children.contains_key(&slot) && !loaded {
+                        return Err("unread RC path".into());
+                    }
+                    match self.write_rc_page(index, p, part, replaced).await? {
+                        Some(child) => {
+                            children.insert(slot, child);
+                        }
+                        None => {
+                            children.remove(&slot);
+                        }
+                    }
+                }
+                if children.is_empty() {
+                    Rows::Counts(vec![])
+                } else {
+                    Rows::Branch(children.into_iter().collect())
+                }
+            };
+            if let Some((r, page)) = old {
+                if page.rows == rows {
+                    return Ok(Some(r.clone()));
+                }
+                replaced.insert(self.gc_key("rc", r));
+            }
+            if !prefix.is_empty() && matches!(&rows,Rows::Counts(c) if c.is_empty()) {
+                return Ok(None);
+            }
+            Ok(Some(self.put_gc("rc", IndexPage { rows }.encode()?).await?))
+        })
     }
 
     /// Compare COW frontiers. Equal subtrees at this depth require no reads.
@@ -269,42 +330,83 @@ impl NamespaceStore {
         history: &[(Reference, History)],
         limit: usize,
     ) -> Result<Checkpoint> {
-        let mut index = self.read_indexes(root, limit).await?;
-        let mut applied = root.gc.applied;
-        for (i, (_, record)) in history.iter().enumerate().rev() {
-            if record.generation != applied {
+        self.gc_fold_prefix(root, history, root.generation, limit, true)
+            .await
+    }
+
+    pub(crate) async fn gc_fold_prefix(
+        &self,
+        root: &Root,
+        history: &[(Reference, History)],
+        cut: u64,
+        limit: usize,
+        full: bool,
+    ) -> Result<Checkpoint> {
+        let (gc, _) = self.gc_register().await?;
+        if gc.applied > root.gc.floor
+            || cut < gc.applied
+            || cut > root.generation
+            || history.len() as u64 != root.generation - gc.applied
+        {
+            return Err("missing GC delta suffix".into());
+        }
+        let mut changes = vec![];
+        let mut touched = BTreeSet::new();
+        let mut all = full;
+        for (i, (_, h)) in history.iter().enumerate().rev() {
+            if h.generation != root.generation - 1 - i as u64 {
                 return Err("noncontiguous GC delta".into());
             }
-            applied = applied.checked_add(1).ok_or("GC generation overflow")?;
+            if h.generation >= cut {
+                continue;
+            }
             let after = if i == 0 {
                 &root.tree
             } else {
                 &history[i - 1].1.tree
             };
             let (removed, added) = self
-                .metadata_delta(record.tree.as_ref(), after.as_ref(), limit)
+                .metadata_delta(h.tree.as_ref(), after.as_ref(), limit)
                 .await?;
-            index.apply_counts(record)?;
-            for key in removed {
-                let id = Identity::Metadata(key);
-                let count = index
+            all |= !h.retired_snapshots.is_empty();
+            for k in removed.iter().chain(&added) {
+                touched.insert(path(&Identity::Metadata(k.clone())));
+            }
+            for (id, _, _) in &h.packs {
+                touched.insert(path(&Identity::Pack(*id)));
+            }
+            for (id, _) in &h.inodes {
+                touched.insert(path(&Identity::Inode(*id)));
+            }
+            if touched.len() > limit {
+                return Err("GC delta size limit".into());
+            }
+            changes.push((h, removed, added));
+        }
+        let mut index = self.read_rc(&gc, limit, (!all).then_some(&touched)).await?;
+        for (h, removed, added) in changes {
+            index.apply_counts(h)?;
+            index.applied += 1;
+            for k in removed {
+                let c = index
                     .counts
-                    .get_mut(&id)
+                    .get_mut(&Identity::Metadata(k))
                     .ok_or("unknown metadata retirement")?;
-                if count.refs != 1 {
+                if c.refs != 1 {
                     return Err("metadata already retired".into());
                 }
-                count.refs = 0;
-                index.events.push((applied, Event::Retired(id, None)));
+                c.refs = 0;
+                c.death = Some(index.applied);
             }
-            for key in added {
+            for k in added {
                 if index
                     .counts
                     .insert(
-                        Identity::Metadata(key),
+                        Identity::Metadata(k),
                         Count {
-                            birth: applied,
+                            birth: index.applied,
                             refs: 1,
+                            ..Default::default()
                         },
                     )
                     .is_some()
@@ -312,24 +414,27 @@ impl NamespaceStore {
                     return Err("metadata identity reused".into());
                 }
             }
-            if index.counts.len() > limit || index.events.len() > limit {
+            if index.counts.len() > limit {
                 return Err("GC fold limit".into());
             }
-        }
-        if root.generation != applied {
-            return Err("missing GC delta suffix".into());
         }
         Ok(index)
     }
 
-    pub(super) async fn mark_releases(
+    pub(super) async fn gc_ownership(
         &self,
-        events: Vec<(u64, Event)>,
-        marked: &mut BTreeSet<String>,
+        root: &Root,
         limit: usize,
-    ) -> Result<()> {
-        for (_, event) in events {
-            if let Event::Release(head) = event {
+    ) -> Result<(BTreeSet<String>, BTreeSet<String>)> {
+        if self.gc_register().await?.0.pending.is_some() || root.gc.scanning.is_some() {
+            return Err("GC root in transition".into());
+        }
+        let history = self.gc_history(root, limit).await?;
+        let index = self.gc_fold(root, &history, limit).await?;
+        let mut marked = index.pages;
+        for (r, h) in history {
+            marked.insert(self.gc_key("history", &r));
+            for head in h.releases {
                 let mut next = Some(head);
                 while let Some(r) = next {
                     if marked.len() >= limit || !marked.insert(self.gc_key("releases", &r)) {
@@ -339,24 +444,6 @@ impl NamespaceStore {
                 }
             }
         }
-        Ok(())
-    }
-
-    pub(super) async fn gc_ownership(
-        &self,
-        root: &Root,
-        limit: usize,
-    ) -> Result<(BTreeSet<String>, BTreeSet<String>)> {
-        if root.gc.pending.is_some() || root.gc.scanning.is_some() {
-            return Err("GC root in transition".into());
-        }
-        let history = self.gc_history(root, limit).await?;
-        let index = self.gc_fold(root, &history, limit).await?;
-        let mut marked = index.pages;
-        for (r, _) in history {
-            marked.insert(self.gc_key("history", &r));
-        }
-        self.mark_releases(index.events, &mut marked, limit).await?;
         let adopted = index
             .counts
             .into_keys()
@@ -380,12 +467,51 @@ mod tests {
     use crate::format::gc::PackDeath;
 
     #[test]
+    fn deferred_last_owner_uses_the_latest_logical_loss() {
+        let id = [7; 16];
+        let mut checkpoint = Checkpoint::default();
+        checkpoint.counts.insert(
+            Identity::Pack(id),
+            Count {
+                birth: 1,
+                refs: 2,
+                ..Default::default()
+            },
+        );
+        let mut delta = History {
+            generation: 4,
+            retired_at: 1,
+            release_origin: None,
+            packs: vec![(id, -1, false)],
+            inodes: vec![],
+            tree: None,
+            previous: None,
+            deaths: vec![],
+            unlinked: vec![],
+            retired_snapshots: vec![],
+            releases: vec![],
+        };
+        checkpoint.apply_counts(&delta).unwrap();
+        // An older owner lost its edge at 3. Its cursor runs only at 8.
+        delta.generation = 7;
+        delta.release_origin = Some(3);
+        delta.deaths.push(PackDeath {
+            pack: id,
+            birth: 1,
+            retirement: [8; 16],
+        });
+        checkpoint.apply_counts(&delta).unwrap();
+        assert_eq!(checkpoint.counts[&Identity::Pack(id)].death, Some(5));
+    }
+
+    #[test]
     fn compacted_zero_and_missing_count_never_authorize_a_stale_increment() {
         let id = [7; 16];
         let mut checkpoint = Checkpoint::default();
         let mut delta = History {
             generation: 0,
             retired_at: 1,
+            release_origin: None,
             packs: vec![(id, 1, false)],
             inodes: vec![],
             tree: None,

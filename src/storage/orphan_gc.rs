@@ -79,7 +79,7 @@ impl NamespaceStore {
         for _ in 0..ATTEMPTS {
             let current = self.snapshot("orphan_gc").await?;
             let gc = &current.root.gc;
-            if gc.scanning.is_some() || gc.pending.is_some() {
+            if gc.scanning.is_some() || self.gc_register().await?.0.pending.is_some() {
                 return Ok(None);
             }
             if !delete || latest <= gc.closed_epoch {

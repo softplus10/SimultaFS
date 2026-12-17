@@ -43,7 +43,8 @@ impl Volume {
                     break;
                 };
                 if let Ok((root, _)) = namespace.gc_root().await
-                    && root.gc.pending.is_none()
+                    && let Ok((gc, _)) = namespace.gc_register().await
+                    && gc.pending.is_none()
                     && root.gc.scanning.is_none()
                     && root.gc.last_collection.saturating_add(interval.as_secs())
                         > super::online_gc::now().unwrap_or(0)

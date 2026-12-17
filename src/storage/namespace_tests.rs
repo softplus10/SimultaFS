@@ -8,7 +8,7 @@ use crate::{
     format::namespace as wire,
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -325,7 +325,8 @@ async fn failed_root_publish_leaves_no_partial_metadata_and_offline_sweep_reclai
         2 + logs.len()
     );
     let objects = m.objects.lock().unwrap();
-    assert_eq!(objects.len(), 1);
+    assert_eq!(objects.len(), 2);
+    assert!(objects.contains_key("unit/namespace/gc-root"));
     assert!(objects.contains_key("unit/namespace/root"));
 }
 #[tokio::test]
@@ -1346,7 +1347,7 @@ async fn prepared_embedded_replacements_publish_only_the_final_value() {
     let writes = recorder.finish().await.unwrap();
     assert_eq!(
         m.objects.lock().unwrap().len(),
-        1,
+        2,
         "recording compact values has no physical PUT"
     );
     let tx = n.begin().await.unwrap();
@@ -1356,8 +1357,8 @@ async fn prepared_embedded_replacements_publish_only_the_final_value() {
     assert!(!logs.is_empty());
     assert_eq!(
         m.objects.lock().unwrap().len(),
-        3 + logs.len(),
-        "only the leaf, root register, delta and reservations persist"
+        4 + logs.len(),
+        "only the leaf, root registers, delta and reservations persist"
     );
     assert_eq!(
         bytes(&n.with_empty_caches(), "unit/key").await,
@@ -1647,8 +1648,8 @@ async fn rejected_batch_log_prevents_all_member_puts() {
     assert!(n.put_gc("history", vec![2]).await.is_err());
     assert_eq!(
         m.objects.lock().unwrap().len(),
-        1,
-        "only the initial root exists"
+        2,
+        "only the initial registers exist"
     );
 }
 
@@ -1685,7 +1686,9 @@ async fn reservation_covers_each_immutable_put_and_batches_ready_members() {
         covered,
         objects
             .keys()
-            .filter(|k| !k.contains("/namespace/reservations/") && *k != "unit/namespace/root")
+            .filter(|k| !k.contains("/namespace/reservations/")
+                && *k != "unit/namespace/root"
+                && *k != "unit/namespace/gc-root")
             .cloned()
             .collect()
     );
@@ -1774,7 +1777,7 @@ async fn gc_record_collision_reallocates_reserves_and_reseals() {
 }
 
 #[tokio::test]
-async fn rc_compaction_requires_exact_delta_coverage_and_matching_indexes() {
+async fn rc_compaction_requires_exact_delta_coverage_and_a_matching_floor() {
     let (_, ns) = setup().await;
     ns.put("unit/a", vec![1], None).await.unwrap();
     ns.put("unit/b", vec![2], None).await.unwrap();
@@ -1791,7 +1794,7 @@ async fn rc_compaction_requires_exact_delta_coverage_and_matching_indexes() {
     assert!(ns.gc_install(&cut, &index, &keys).await.unwrap());
     ns.gc_resume(100).await.unwrap();
     let first = ns.gc_root().await.unwrap().0;
-    assert_eq!(first.gc.applied, cut.generation);
+    assert_eq!(ns.gc_register().await.unwrap().0.applied, cut.generation);
     assert!(ns.gc_fold(&first, &[], 100).await.is_ok());
     ns.put("unit/c", vec![3], None).await.unwrap();
     let next = ns.gc_begin().await.unwrap();
@@ -1803,7 +1806,7 @@ async fn rc_compaction_requires_exact_delta_coverage_and_matching_indexes() {
             .unwrap()
     );
     let mut mixed = ns.gc_root().await.unwrap().0;
-    mixed.gc.expiration = first.gc.expiration;
+    mixed.gc.floor = first.gc.floor;
     assert!(ns.gc_fold(&mixed, &[], 100).await.is_err());
 }
 
@@ -1833,7 +1836,7 @@ async fn history_limits_are_checked_before_publication() {
 
 #[tokio::test]
 async fn standalone_sweep_preserves_snapshot_retirements_and_release_jobs() {
-    use crate::format::gc::{Event, Identity, ReleaseJob};
+    use crate::format::gc::{Identity, ReleaseJob};
     let (_, ns) = setup().await;
     let job = ns
         .put_gc(
@@ -1858,17 +1861,15 @@ async fn standalone_sweep_preserves_snapshot_retirements_and_release_jobs() {
     ns.put("unit/k", vec![2], Some(&etag)).await.unwrap();
     ns.sweep_versions(&[saved], None, 1000).await.unwrap();
     let root = ns.gc_root().await.unwrap().0;
-    let index = ns.gc_fold(&root, &[], 1000).await.unwrap();
-    assert!(index.events.iter().any(|(_, event)| matches!(event,
-        Event::Retired(Identity::Metadata(key), None)
-        if index.counts[&Identity::Metadata(key.clone())].refs == 0
-    )));
+    let history = ns.gc_history(&root, 1000).await.unwrap();
+    let index = ns.gc_fold(&root, &history, 1000).await.unwrap();
     assert!(
         index
-            .events
+            .counts
             .iter()
-            .any(|(_, event)| matches!(event, Event::Release(r) if r == &job))
+            .any(|(id, c)| matches!(id, Identity::Metadata(_)) && c.refs == 0)
     );
+    assert!(history.iter().any(|(_, h)| h.releases.contains(&job)));
     ns.get_gc("releases", &job).await.unwrap();
 }
 
@@ -1894,4 +1895,83 @@ async fn failed_import_does_not_grant_any_partial_pack_birth() {
         Some(libc::ESTALE)
     );
     assert_eq!(bytes(&ns, "unit/sentinel").await, None);
+}
+
+#[tokio::test]
+async fn split_gc_recovers_after_g_install_before_r_close_and_preserves_appends() {
+    let (m, ns) = setup().await;
+    ns.put("unit/a", vec![1], None).await.unwrap();
+    let scan = ns.gc_begin().await.unwrap();
+    let history = ns.gc_history(&scan, 100).await.unwrap();
+    let index = ns.gc_fold(&scan, &history, 100).await.unwrap();
+    let old = ns.gc_key("history", &history[0].0);
+    let keys = BTreeSet::from([
+        old.clone(),
+        ns.gc_key("scans", scan.gc.scanning.as_ref().unwrap()),
+    ]);
+    m.reject_root.store(true, Ordering::SeqCst);
+    assert!(ns.gc_install(&scan, &index, &keys).await.is_err());
+    let peer = ns.with_empty_caches();
+    let gc = peer.gc_register().await.unwrap().0;
+    assert_eq!((gc.applied, gc.cleaned), (1, 0));
+    assert!(gc.pending.is_some());
+    assert!(peer.gc_root().await.unwrap().0.gc.scanning.is_some());
+    assert!(m.objects.lock().unwrap().contains_key(&old));
+    peer.put("unit/b", vec![2], None).await.unwrap();
+    assert_eq!(peer.gc_resume(100).await.unwrap(), 2);
+    assert!(!m.objects.lock().unwrap().contains_key(&old));
+    let root = peer.gc_root().await.unwrap().0;
+    assert!(root.gc.scanning.is_none());
+    assert_eq!(peer.gc_register().await.unwrap().0.cleaned, 1);
+    let suffix = peer.gc_history(&root, 100).await.unwrap();
+    assert_eq!(suffix.len(), 1);
+    assert_eq!(suffix[0].1.generation, 1);
+    peer.gc_fold(&root, &suffix, 100).await.unwrap();
+    assert!(!ns.gc_install(&scan, &index, &keys).await.unwrap());
+}
+
+#[tokio::test]
+async fn rc_path_copy_keeps_unread_siblings_and_queues_only_replaced_pages() {
+    use crate::format::gc::Identity;
+    let (m, ns) = setup().await;
+    let tx = ns.begin().await.unwrap();
+    tx.put("unit/a", vec![1], None).await.unwrap();
+    for i in 1_u128..=300 {
+        tx.rc_inode(i.to_be_bytes(), 1).unwrap();
+    }
+    assert!(ns.commit(&tx).await.unwrap());
+    let scan = ns.gc_begin().await.unwrap();
+    let history = ns.gc_history(&scan, 1000).await.unwrap();
+    let index = ns.gc_fold(&scan, &history, 1000).await.unwrap();
+    let work = BTreeSet::from([ns.gc_key("history", &history[0].0)]);
+    assert!(ns.gc_install(&scan, &index, &work).await.unwrap());
+    ns.gc_resume(1000).await.unwrap();
+    let before = ns
+        .gc_fold(&ns.gc_root().await.unwrap().0, &[], 1000)
+        .await
+        .unwrap();
+    let tx = ns.begin().await.unwrap();
+    tx.put("unit/b", vec![2], None).await.unwrap();
+    tx.rc_inode(2_u128.to_be_bytes(), 2).unwrap();
+    assert!(ns.commit(&tx).await.unwrap());
+    let scan = ns.gc_begin().await.unwrap();
+    let history = ns.gc_history(&scan, 1000).await.unwrap();
+    let index = ns
+        .gc_fold_prefix(&scan, &history, scan.generation, 1000, false)
+        .await
+        .unwrap();
+    assert!(index.pages.len() < before.pages.len());
+    let work = BTreeSet::from([ns.gc_key("history", &history[0].0)]);
+    assert!(ns.gc_install(&scan, &index, &work).await.unwrap());
+    ns.gc_resume(1000).await.unwrap();
+    let after = ns
+        .gc_fold(&ns.gc_root().await.unwrap().0, &[], 1000)
+        .await
+        .unwrap();
+    assert_eq!(after.counts[&Identity::Inode(2_u128.to_be_bytes())].refs, 2);
+    assert!(before.pages.intersection(&after.pages).count() >= 12);
+    let objects = m.objects.lock().unwrap();
+    for key in before.pages {
+        assert_eq!(objects.contains_key(&key), after.pages.contains(&key));
+    }
 }

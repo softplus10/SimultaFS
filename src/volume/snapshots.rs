@@ -298,7 +298,21 @@ impl Volume {
         for (id, indices) in groups {
             let stamp = &chunks.extents[indices[0]].lifetime;
             let live = match target.read_shared_pack(&id).await? {
-                Some((row, _)) => !row.inodes.is_empty(),
+                Some((row, _)) => {
+                    // A deferred release can leave a stale owner in the sharing
+                    // row. Require an actual, transaction-validated live edge.
+                    let mut found = false;
+                    for inode in row.inodes {
+                        if owner.as_ref().is_none_or(|(o, _, _)| *o != inode) {
+                            owner = Some(target.pack_baseline(inode).await?);
+                        }
+                        if owner.as_ref().unwrap().2.get(&id) == Some(stamp) {
+                            found = true;
+                            break;
+                        }
+                    }
+                    found
+                }
                 None => target.pack_owner_live(&id, stamp, &mut owner).await?,
             };
             if live {

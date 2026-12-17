@@ -155,6 +155,7 @@ struct Staging {
     bytes: usize,
     full_scan: bool,
     gc_scan: Option<Reference>,
+    release_origin: Option<u64>,
     delete_budget: usize,
     data_deletes: BTreeMap<String, Option<String>>,
     closed: bool,
@@ -387,6 +388,12 @@ impl NamespaceStore {
             &root.encode()?,
             true,
         )?;
+        if !self
+            .replace_gc(crate::format::gc::GcRoot::default(), None)
+            .await?
+        {
+            return Err("GC root already initialized".into());
+        }
         match self.inner.base.put(&self.root_key(), bytes, None).await? {
             PutResult::Applied(_) => Ok(()),
             PutResult::Conflict => Err("namespace already initialized".into()),
@@ -1170,11 +1177,11 @@ impl NamespaceStore {
         if mark_limit == 0 {
             return Err("namespace sweep mark budget must be positive".into());
         }
-        let mut snapshot = self.snapshot("maintenance").await?;
+        let snapshot = self.snapshot("maintenance").await?;
         if expected.is_some_and(|etag| etag != snapshot.etag) {
             return Err("namespace changed before offline sweep".into());
         }
-        let mut marked = BTreeSet::from([self.root_key()]);
+        let mut marked = BTreeSet::from([self.root_key(), self.gc_register_key()]);
         let mut trees: Vec<_> = snapshot.root.tree.clone().into_iter().collect();
         trees.extend_from_slice(roots);
         let mut visited = BTreeMap::new();
@@ -1223,26 +1230,35 @@ impl NamespaceStore {
                 }
             }
         }
-        // Check every supplied root before writing a replacement checkpoint.
-        if snapshot.root.gc.history.is_some()
-            || snapshot.root.gc.pending.is_some()
-            || !snapshot.root.gc.archives.is_empty()
-            || snapshot.root.gc.scanning.is_some()
-        {
-            self.discard_history_offline(snapshot.root.clone(), snapshot.etag.clone(), &marked)
-                .await?;
-            let fresh = self.snapshot("maintenance").await?;
-            if fresh.root.generation != snapshot.root.generation
-                || fresh.root.tree != snapshot.root.tree
-            {
-                return Err("namespace changed during offline sweep".into());
-            }
-            snapshot = fresh;
+        let (gc, _) = self.gc_register().await?;
+        if snapshot.root.gc.scanning.is_some() || gc.pending.is_some() {
+            return Err("finish pending GC before standalone namespace sweep".into());
         }
-        let index = self.read_indexes(&snapshot.root, usize::MAX).await?;
-        marked.extend(index.pages);
-        self.mark_releases(index.events, &mut marked, usize::MAX)
-            .await?;
+        if snapshot.root.gc.history.is_some() {
+            let history = self.gc_history(&snapshot.root, usize::MAX).await?;
+            if history.iter().any(|(_, h)| {
+                !h.releases.is_empty()
+                    || !h.unlinked.is_empty()
+                    || !h.packs.is_empty()
+                    || !h.retired_snapshots.is_empty()
+            }) {
+                // Only a volume census understands jobs and the snapshot catalog.
+                // Preserve the suffix and all objects needed for its replay.
+                let (owned, controls) = self.gc_ownership(&snapshot.root, usize::MAX).await?;
+                marked.extend(owned);
+                marked.extend(controls);
+            } else {
+                let mut index = self.gc_fold(&snapshot.root, &history, usize::MAX).await?;
+                index.counts.retain(|id, _| match id {
+                    crate::format::gc::Identity::Metadata(k) => marked.contains(k),
+                    _ => true,
+                });
+                self.reset_checkpoint(snapshot.root.clone(), snapshot.etag.clone(), &index)
+                    .await?;
+            }
+        }
+        let (gc, _) = self.gc_register().await?;
+        marked.extend(self.read_rc(&gc, usize::MAX, None).await?.pages);
         // Finish the complete inventory on disk before deleting anything.
         // Offset-based continuation tokens are invalidated by removals mid-scan.
         let mut token = None;
@@ -1801,6 +1817,16 @@ impl ObjectStore for Transaction {
     }
     fn capture_tree(&self) -> Option<Reference> {
         self.snapshot.root.tree.clone()
+    }
+    fn set_release_origin(&self, generation: u64) -> Result<()> {
+        let mut stage = self.stage.lock().unwrap();
+        if stage.gc_scan.is_none()
+            || generation > self.snapshot.root.generation
+            || stage.release_origin.replace(generation).is_some()
+        {
+            return Err("invalid pack release generation".into());
+        }
+        Ok(())
     }
     fn require_gc_scan(&self, scan: &Reference) -> bool {
         if self.snapshot.root.gc.scanning.as_ref() != Some(scan) {

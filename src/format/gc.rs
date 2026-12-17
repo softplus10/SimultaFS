@@ -10,27 +10,21 @@ pub const LEASE_SECONDS: u64 = 180;
 /// Supported maximum wall-clock skew. Clients stop before the remote expiry.
 pub const CLOCK_MARGIN: u64 = 30;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Worker {
-    pub id: [u8; 16],
-    pub expires: u64,
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct GcRoot {
+    pub revision: u64,
+    pub applied: u64,
+    pub cleaned: u64,
+    pub rc: Option<Reference>,
+    pub pending: Option<Reference>,
+    pub installed: Option<[u8; 16]>,
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct State {
-    /// Orders control-register updates which do not create content generations.
     pub control: u64,
-    /// Prefix folded into both indexes. Content commits append after this generation.
-    pub applied: u64,
-    pub rc: Option<Reference>,
-    pub expiration: Option<Reference>,
     pub history: Option<Reference>,
-    #[serde(deserialize_with = "codec::bounded::<_, _, 16>")]
-    pub archives: Vec<Reference>,
     pub scanning: Option<Reference>,
-    /// Legacy v10 wire slot. New collectors never acquire a worker lease.
-    pub worker: Option<Worker>,
     pub last_collection: u64,
-    pub pending: Option<Reference>,
     /// Oldest transaction generation allowed to publish after a GC capture.
     pub floor: u64,
     /// No object first published by a later CAS may use a reservation
@@ -73,6 +67,8 @@ pub struct History {
     /// The retired root. Deaths linearize in generation + 1.
     pub generation: u64,
     pub retired_at: u64,
+    /// Logical loss generation when a deferred pack release advances its cursor.
+    pub release_origin: Option<u64>,
     #[serde(deserialize_with = "codec::bounded::<_, _, MAX_PACK_DELTAS>")]
     pub packs: Vec<([u8; 16], i64, bool)>,
     #[serde(deserialize_with = "codec::bounded::<_, _, MAX_ITEMS>")]
@@ -115,24 +111,25 @@ pub struct Deletions {
 
 impl State {
     pub fn validate(&self, generation: u64) -> Result<(), FormatError> {
-        if self.applied > self.floor
-            || self.rc.is_some() != self.expiration.is_some()
-            || (self.applied > 0 && self.rc.is_none())
-            || self.floor > generation
-            || self.worker.as_ref().is_some_and(|w| w.id == [0; 16])
-        {
-            return Err(FormatError::Invalid("GC generation/worker"));
+        if self.floor > generation {
+            return Err(FormatError::Invalid("GC floor"));
         }
-        for r in [&self.history, &self.pending, &self.rc, &self.expiration]
-            .into_iter()
-            .flatten()
-        {
+        for r in self.history.iter().chain(&self.scanning) {
             r.validate(MAX_RECORD)?;
         }
-        if self.archives.len() > 16 {
-            return Err(FormatError::TooLarge);
+        Ok(())
+    }
+}
+impl GcRoot {
+    pub fn validate(&self) -> Result<(), FormatError> {
+        if self.cleaned > self.applied
+            || (self.pending.is_none() && self.cleaned != self.applied)
+            || (self.applied != 0 && self.rc.is_none())
+            || self.installed == Some([0; 16])
+        {
+            return Err(FormatError::Invalid("GC checkpoint"));
         }
-        for r in self.archives.iter().chain(self.scanning.iter()) {
+        for r in self.rc.iter().chain(&self.pending) {
             r.validate(MAX_RECORD)?;
         }
         Ok(())
@@ -150,6 +147,7 @@ macro_rules! record {
         }
     };
 }
+record!(GcRoot, b"SMTFSGRG");
 record!(History, b"SMTFSGCH");
 record!(SharedPack, b"SMTFSGCS");
 record!(Deletions, b"SMTFSGCD");
@@ -163,28 +161,22 @@ pub enum Identity {
     Inode([u8; 16]),
     Metadata(String),
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Count {
     pub refs: u64,
     pub birth: u64,
+    pub death: Option<u64>,
+    pub snapshot_rc: u64,
+    pub retirement: Option<[u8; 16]>,
+    pub last_loss: u64,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub enum Event {
-    Clock(u64),
-    Snapshot(u64),
-    Unlink(Unlinked),
-    Release(Reference),
-    Retired(Identity, Option<[u8; 16]>),
-}
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Rows {
-    Counts(#[serde(deserialize_with = "codec::bounded::<_, _, 256>")] Vec<(Identity, Count)>),
-    Expirations(#[serde(deserialize_with = "codec::bounded::<_, _, 256>")] Vec<(u64, Event)>),
-    Branch(#[serde(deserialize_with = "codec::bounded::<_, _, 256>")] Vec<Reference>),
+    Counts(#[serde(deserialize_with = "codec::bounded::<_, _, 128>")] Vec<(Identity, Count)>),
+    Branch(#[serde(deserialize_with = "codec::bounded::<_, _, 16>")] Vec<(u8, Reference)>),
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IndexPage {
-    pub applied: u64,
     pub rows: Rows,
 }
 record!(IndexPage, b"SMTFSGCI");

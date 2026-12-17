@@ -1,4 +1,4 @@
-//! Immutable history and collection checkpoints controlled by the namespace root.
+//! Content history in R and a separately CAS-published GC checkpoint in G.
 use super::*;
 use crate::format::gc::{self, History, PackDeath, Unlinked};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -125,7 +125,7 @@ impl NamespaceStore {
         root: &Root,
         transaction: &Transaction,
     ) -> Result<Reference> {
-        let (packs, inodes, deaths, unlinked, retired_snapshots, releases) = {
+        let (packs, inodes, deaths, unlinked, retired_snapshots, releases, release_origin) = {
             let stage = transaction.stage.lock().unwrap();
             // The framing byte cap alone can allow more small deltas than
             // the bounded decoder accepts. Never publish an unreadable suffix.
@@ -162,6 +162,7 @@ impl NamespaceStore {
                     .collect(),
                 stage.retired_snapshots.clone(),
                 stage.releases.clone(),
+                stage.release_origin,
             )
         };
         self.put_gc(
@@ -169,6 +170,7 @@ impl NamespaceStore {
             History {
                 generation: root.generation,
                 retired_at: now()?,
+                release_origin,
                 packs,
                 inodes,
                 tree: root.tree.clone(),
@@ -186,18 +188,50 @@ impl NamespaceStore {
         let snapshot = self.snapshot("online_gc").await?;
         Ok((snapshot.root, snapshot.etag))
     }
-    /// Rotate the active append chain by one short control CAS. Writers append
-    /// to the new chain while the persistent captured tree/archives are scanned.
-    /// Another collector can resume this exact checkpoint after process failure.
+    pub(super) fn gc_register_key(&self) -> String {
+        format!("{}namespace/gc-root", self.inner.prefix)
+    }
+    pub(crate) async fn gc_register(&self) -> Result<(gc::GcRoot, String)> {
+        let key = self.gc_register_key();
+        let object = self
+            .inner
+            .base
+            .get(&key, gc::MAX_RECORD + 1024)
+            .await?
+            .ok_or("GC root missing")?;
+        let g = gc::GcRoot::decode(&self.open_gc(&key, &object.bytes)?)?;
+        g.validate()?;
+        Ok((g, object.etag))
+    }
+    pub(super) async fn replace_gc(&self, mut g: gc::GcRoot, etag: Option<&str>) -> Result<bool> {
+        if etag.is_some() {
+            g.revision = g.revision.checked_add(1).ok_or("GC revision overflow")?;
+        }
+        g.validate()?;
+        let key = self.gc_register_key();
+        let bytes = self.seal_gc(&key, &g.encode()?)?;
+        Ok(matches!(
+            self.inner.base.put(&key, bytes, etag).await?,
+            PutResult::Applied(_)
+        ))
+    }
+
+    /// Capture a consistent catalog and history. Content writers keep appending.
     pub(crate) async fn gc_begin(&self) -> Result<Root> {
         for _ in 0..ATTEMPTS {
             let (mut root, etag) = self.gc_root().await?;
-            // A concurrent collector may have installed a manifest since
-            // our last resume. Always finish it before rotating history.
-            if root.gc.pending.is_some() {
+            let (gc, _) = self.gc_register().await?;
+            if gc.applied > root.gc.floor {
+                continue;
+            }
+            if gc.pending.is_some() {
                 return Ok(root);
             }
             if let Some(reference) = &root.gc.scanning {
+                if gc.installed == Some(reference.id) {
+                    self.finish_scan(&gc).await?;
+                    continue;
+                }
                 let bytes = match self.get_gc("scans", reference).await {
                     Ok(bytes) => bytes,
                     Err(e) => {
@@ -213,10 +247,6 @@ impl NamespaceStore {
                 return Ok(captured);
             }
             let old = root.clone();
-            root.gc.worker = None;
-            if let Some(head) = root.gc.history.take() {
-                root.gc.archives.push(head);
-            }
             // Transactions from older generations cannot publish references
             // after the collector captures its deletion inputs.
             root.gc.floor = root.generation;
@@ -235,23 +265,43 @@ impl NamespaceStore {
         let Some(reference) = &captured.gc.scanning else {
             return Ok(());
         };
+        let (mut gc, etag) = self.gc_register().await?;
+        if gc.pending.is_some()
+            || gc.installed == Some(reference.id)
+            || self.gc_root().await?.0.gc.scanning != captured.gc.scanning
+        {
+            return Ok(());
+        }
+        // Invalidate every outstanding proposal before reopening orphan GC.
+        gc.installed = Some(reference.id);
+        if self.replace_gc(gc.clone(), Some(&etag)).await? {
+            self.finish_scan(&gc).await?;
+            self.inner
+                .base
+                .delete(&self.gc_key("scans", reference))
+                .await?;
+        }
+        Ok(())
+    }
+    async fn finish_scan(&self, gc: &gc::GcRoot) -> Result<()> {
         for _ in 0..ATTEMPTS {
-            let (mut root, etag) = self.gc_root().await?;
-            if root.gc.scanning.as_ref() != Some(reference) {
+            let snapshot = self.snapshot("gc_finish").await?;
+            let mut root = snapshot.root.clone();
+            let Some(r) = &root.gc.scanning else {
+                return Ok(());
+            };
+            if Some(r.id) != gc.installed {
                 return Ok(());
             }
-            let old = root.clone();
-            root.gc.worker = None;
+            if gc.applied > root.gc.floor {
+                return Err("GC applied beyond floor".into());
+            }
+            if root.generation == gc.applied {
+                root.gc.history = None;
+            }
             root.gc.scanning = None;
             root.gc.last_collection = now()?;
-            if self
-                .replace_register(&Snapshot { root: old, etag }, &root)
-                .await?
-            {
-                self.inner
-                    .base
-                    .delete(&self.gc_key("scans", reference))
-                    .await?;
+            if self.replace_register(&snapshot, &root).await? {
                 return Ok(());
             }
         }
@@ -264,28 +314,34 @@ impl NamespaceStore {
     ) -> Result<Vec<(Reference, History)>> {
         let mut records = Vec::new();
         let mut seen = BTreeSet::new();
-        for head in root.gc.history.iter().chain(&root.gc.archives) {
-            let mut next = Some(head.clone());
-            let mut upper = root.generation;
-            while let Some(reference) = next {
-                if records.len() >= limit || !seen.insert(reference.id) {
-                    return Err("GC history limit/cycle".into());
-                }
-                let record = History::decode(&self.get_gc("history", &reference).await?)?;
-                if record.generation >= upper {
-                    return Err("GC history generation order".into());
-                }
-                upper = record.generation;
-                next = record.previous.clone();
-                records.push((reference, record));
-            }
+        let (gc, _) = self.gc_register().await?;
+        if gc.applied > root.gc.floor {
+            return Err("GC applied beyond floor".into());
         }
-        records.sort_by_key(|(_, h)| std::cmp::Reverse(h.generation));
-        if records
-            .windows(2)
-            .any(|r| r[0].1.generation == r[1].1.generation)
-        {
-            return Err("GC duplicate generation".into());
+        let mut work = 0_usize;
+        let mut next = root.gc.history.clone();
+        let mut upper = root.generation;
+        // The last previous pointer can name an already deleted delta.
+        while upper > gc.applied {
+            let reference = next.ok_or("missing GC delta suffix")?;
+            if records.len() >= limit || !seen.insert(reference.id) {
+                return Err("GC history limit/cycle".into());
+            }
+            let record = History::decode(&self.get_gc("history", &reference).await?)?;
+            if record.generation != upper - 1 {
+                return Err("GC history generation order".into());
+            }
+            // Bound the deferred work accumulated across the entire suffix.
+            work = work
+                .saturating_add(record.retired_snapshots.len())
+                .saturating_add(record.unlinked.len())
+                .saturating_add(record.releases.len());
+            if work > limit {
+                return Err("GC history work limit".into());
+            }
+            upper = record.generation;
+            next = record.previous.clone();
+            records.push((reference, record));
         }
         Ok(records)
     }
@@ -347,17 +403,30 @@ impl NamespaceStore {
         index: &Checkpoint,
         keys: &BTreeSet<String>,
     ) -> Result<bool> {
-        if root.gc.scanning.is_none() {
-            return Err("GC plan requires a durable scan checkpoint".into());
-        }
-        let (latest, _) = self.gc_root().await?;
-        if latest.gc.scanning != root.gc.scanning || latest.gc.archives != root.gc.archives {
+        let scan = root
+            .gc
+            .scanning
+            .as_ref()
+            .ok_or("GC plan requires a durable scan checkpoint")?;
+        // Read G before checking R. Every path closing R also changes G, so
+        // even a delayed installer cannot publish a page after epoch closure.
+        let (mut gc, etag) = self.gc_register().await?;
+        if gc.revision != index.revision
+            || gc.installed == Some(scan.id)
+            || gc.pending.is_some()
+            || index.applied < gc.applied
+            || index.applied > root.gc.floor
+            || self.gc_root().await?.0.gc.scanning != root.gc.scanning
+        {
             return Ok(false);
         }
-        let epoch = self.reservation_epoch()?;
-        let (rc, expiration) = self.write_indexes(root.generation, index).await?;
+        let mut keys = keys.clone();
+        gc.rc = Some(self.write_rc(index, &mut keys).await?);
+        if keys.len() > index.limit || keys.iter().any(|key| !self.safe_gc_key(key)) {
+            return Err("GC deletion queue size/key".into());
+        }
         let mut pending = None;
-        let keys: Vec<_> = keys.iter().cloned().collect();
+        let keys: Vec<_> = keys.into_iter().collect();
         for batch in keys.chunks(256).rev() {
             pending = Some(
                 self.put_gc(
@@ -371,42 +440,22 @@ impl NamespaceStore {
                 .await?,
             );
         }
-        // Preserve foreground commits while installing the captured plan.
-        for _ in 0..ATTEMPTS {
-            let (fresh, etag) = self.gc_root().await?;
-            let clock = now()?;
-            if fresh.gc.scanning != root.gc.scanning
-                || fresh.gc.archives != root.gc.archives
-                || fresh.gc.pending.is_some()
-                || fresh.gc.floor != root.gc.floor
-                || fresh.gc.applied != root.gc.applied
-                || fresh.gc.rc != root.gc.rc
-                || fresh.gc.expiration != root.gc.expiration
-                || fresh.gc.closed_epoch >= epoch
-            {
-                return Ok(false);
-            }
-            let mut updated = fresh.clone();
-            updated.gc.archives.clear();
-            updated.gc.applied = root.generation;
-            updated.gc.rc = Some(rc.clone());
-            updated.gc.expiration = Some(expiration.clone());
-            updated.gc.worker = None;
-            updated.gc.scanning = None;
-            updated.gc.last_collection = clock;
-            updated.gc.pending = pending.clone();
-            if self
-                .replace_register(&Snapshot { root: fresh, etag }, &updated)
-                .await?
-            {
-                return Ok(true);
-            }
+        gc.pending = pending;
+        gc.applied = index.applied;
+        gc.installed = Some(scan.id);
+        if gc.pending.is_none() {
+            gc.cleaned = gc.applied;
         }
-        Ok(false)
+        if !self.replace_gc(gc.clone(), Some(&etag)).await? {
+            return Ok(false);
+        }
+        self.finish_scan(&gc).await?;
+        Ok(true)
     }
     pub(crate) async fn gc_resume(&self, limit: usize) -> Result<usize> {
-        let (root, _) = self.gc_root().await?;
-        let Some(head) = root.gc.pending else {
+        let (mut gc, etag) = self.gc_register().await?;
+        self.finish_scan(&gc).await?;
+        let Some(head) = gc.pending.take() else {
             return Ok(0);
         };
         let mut next = Some(head.clone());
@@ -422,7 +471,7 @@ impl NamespaceStore {
                 Err(e) => {
                     // Only the winner clears pending and frees manifest pages.
                     // A missing page in the current manifest is still fatal.
-                    if self.gc_root().await?.0.gc.pending.as_ref() != Some(&head) {
+                    if self.gc_register().await?.0.pending.as_ref() != Some(&head) {
                         return Ok(0);
                     }
                     return Err(e);
@@ -451,27 +500,16 @@ impl NamespaceStore {
         while let Some(result) = jobs.join_next().await {
             result??;
         }
-        for _ in 0..ATTEMPTS {
-            let (mut root, etag) = self.gc_root().await?;
-            if root.gc.pending.as_ref() != Some(&head) {
-                return Ok(0);
-            }
-            let old = root.clone();
-            root.gc.worker = None;
-            root.gc.pending = None;
-            if self
-                .replace_register(&Snapshot { root: old, etag }, &root)
-                .await?
-            {
-                self.gc_forget_seals(&keys).await;
-                // Failure here can leak an unreferenced manifest, never data.
-                for key in manifests {
-                    self.inner.base.delete(&key).await?;
-                }
-                return Ok(keys.len());
-            }
+        gc.cleaned = gc.applied;
+        if !self.replace_gc(gc, Some(&etag)).await? {
+            return Ok(0);
         }
-        Err("GC completion CAS budget exhausted; manifest retained".into())
+        self.gc_forget_seals(&keys).await;
+        // An interrupted post-ack cleanup is covered by the reservation sweep.
+        for key in manifests {
+            self.inner.base.delete(&key).await?;
+        }
+        Ok(keys.len())
     }
     /// Once the deletion manifest is retired, its sealed empty logical records
     /// can also disappear. UUID names are never reused, and all pre-retirement
@@ -563,7 +601,6 @@ impl NamespaceStore {
             "namespace/pages/",
             "namespace/history/",
             "namespace/rc/",
-            "namespace/expiration/",
             "namespace/scans/",
             "namespace/releases/",
             "packs/",
@@ -571,56 +608,45 @@ impl NamespaceStore {
         .iter()
         .any(|prefix| key.strip_prefix(prefix).is_some_and(uuid))
     }
-    /// Standalone namespace sweep with no Volume census. Fold the exact suffix
-    /// first. The Volume path replaces this with its authenticated census.
-    pub(super) async fn discard_history_offline(
+    /// Exclusive repair. Keep the old history reachable until G has installed
+    /// the census. A crash after that CAS leaves a harmless consumed tail.
+    pub(crate) async fn reset_checkpoint(
         &self,
         root: Root,
         etag: String,
-        marked: &BTreeSet<String>,
-    ) -> Result<()> {
-        if root.gc.scanning.is_some() || root.gc.pending.is_some() {
-            return Err("finish pending GC before standalone namespace sweep".into());
-        }
-        let history = self.gc_history(&root, usize::MAX).await?;
-        let mut index = self.gc_fold(&root, &history, usize::MAX).await?;
-        // Only metadata outside the caller's roots is swept here. Keep the
-        // lifetimes of snapshot-only keys and every deferred volume job.
-        index.events.retain(|(_, event)| match event {
-            gc::Event::Retired(gc::Identity::Metadata(key), _) => marked.contains(key),
-            _ => true,
-        });
-        index.counts.retain(|id, _| match id {
-            gc::Identity::Metadata(key) => marked.contains(key),
-            _ => true,
-        });
-        self.reset_checkpoint(root, etag, &index).await
-    }
-
-    pub(crate) async fn reset_checkpoint(
-        &self,
-        mut root: Root,
-        etag: String,
         index: &Checkpoint,
     ) -> Result<()> {
-        let old = root.clone();
-        let (rc, expiration) = self.write_indexes(root.generation, index).await?;
-        root.gc = gc::State {
-            applied: root.generation,
-            rc: Some(rc),
-            expiration: Some(expiration),
-            floor: root.generation,
-            closed_epoch: old.gc.closed_epoch,
-            ..Default::default()
-        };
-        let base = Snapshot { root: old, etag };
+        let (mut gc, g_etag) = self.gc_register().await?;
+        let rc = self.write_rc(index, &mut BTreeSet::new()).await?;
+        let mut snapshot = Snapshot { root, etag };
+        let mut fenced = snapshot.root.clone();
+        fenced.gc.floor = fenced.generation;
         for _ in 0..ATTEMPTS {
-            if self.replace_register(&base, &root).await? {
-                return Ok(());
+            if self.replace_register(&snapshot, &fenced).await? {
+                let current = self.snapshot("offline_gc").await?;
+                if current.root.generation != fenced.generation
+                    || current.root.tree != fenced.tree
+                    || current.root.gc.control != snapshot.root.gc.control + 1
+                {
+                    break;
+                }
+                snapshot = current;
+                gc.applied = fenced.generation;
+                gc.cleaned = gc.applied;
+                gc.rc = Some(rc);
+                gc.pending = None;
+                gc.installed = fenced.gc.scanning.as_ref().map(|r| r.id);
+                if !self.replace_gc(gc, Some(&g_etag)).await? {
+                    break;
+                }
+                fenced.gc.scanning = None;
+                fenced.gc.history = None;
+                if self.replace_register(&snapshot, &fenced).await? {
+                    return Ok(());
+                }
+                break;
             }
-            // A transient conditional conflict may leave the register unchanged.
-            // Never transplant this census onto a different root.
-            if self.gc_root().await?.1 != base.etag {
+            if self.gc_root().await?.1 != snapshot.etag {
                 break;
             }
         }

@@ -76,11 +76,9 @@ impl NamespaceStore {
                                     .all(|s| !s.is_empty() && s != "." && s != "..")
                         })
                     }
-                    Some((
-                        "pages" | "history" | "scans" | "releases" | "deletions" | "rc"
-                        | "expiration",
-                        id,
-                    )) => uuid(id),
+                    Some(("pages" | "history" | "scans" | "releases" | "deletions" | "rc", id)) => {
+                        uuid(id)
+                    }
                     _ => false,
                 }
             }

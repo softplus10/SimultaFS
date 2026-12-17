@@ -10,8 +10,8 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 const MAGIC: &[u8; 8] = b"SMTFSHDR";
 const CONFIG_MAGIC: &[u8; 8] = b"SMTFSCFG";
-/// Version 14 requires epoch-fenced publication and GC indexes in namespace v11.
-pub const VERSION: u16 = 14;
+/// Version 15 requires the independent GC register in namespace v12.
+pub const VERSION: u16 = 15;
 pub const MAX_SIZE: usize = 1024 * 1024;
 pub const MAX_KEYSLOTS: usize = 64;
 pub const MAX_PARAMETERS: usize = 4096;

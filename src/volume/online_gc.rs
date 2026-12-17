@@ -49,7 +49,7 @@ pub(super) fn now() -> Result<u64> {
 }
 
 impl Volume {
-    /// The exclusive census installs snapshot-only deaths in both indexes.
+    /// The exclusive census installs snapshot-only deaths in the RC tree.
     /// Preserve existing zero rows so an interrupted sweep does not invalidate
     /// their retirement tokens before the checkpoint is replaced.
     pub(super) async fn retain_snapshot_pack_deaths(
@@ -131,7 +131,7 @@ impl Volume {
     async fn inode_packs(&self, loaded: &Loaded) -> Result<BTreeMap<[u8; 16], PackStamp>> {
         Ok(self.file_gc_summary(loaded, false).await?.0)
     }
-    async fn pack_baseline(&self, id: [u8; 16]) -> Result<PackBaseline> {
+    pub(super) async fn pack_baseline(&self, id: [u8; 16]) -> Result<PackBaseline> {
         match self.load(id).await {
             Ok(owner) => {
                 let packs = self.inode_packs(&owner).await?;
@@ -181,6 +181,7 @@ impl Volume {
     async fn process_release_job(
         &self,
         head: &crate::format::namespace::Reference,
+        origin: u64,
         budget: &mut usize,
         scan: &Reference,
     ) -> Result<(bool, BTreeSet<String>)> {
@@ -246,6 +247,7 @@ impl Volume {
                         if !view.store.require_gc_scan(scan) {
                             return Err(Error::Conflict);
                         }
+                        view.store.set_release_origin(origin)?;
                         let name = view.inode_name(&page.inode)?;
                         let actual = match view.store.head_etag(&name).await {
                             Ok(e) => Some(e),
@@ -556,13 +558,18 @@ impl Volume {
             } else {
                 namespace.gc_root().await?.0
             };
-            if root.gc.pending.is_some() {
+            if namespace.gc_register().await?.0.pending.is_some() {
                 if !options.delete {
                     return Err(Error::Other(
                         "GC has an unfinished deletion manifest; rerun with --delete".into(),
                     ));
                 }
                 report.resumed_deletions += namespace.gc_resume(options.max_objects).await?;
+                continue;
+            }
+            // gc_begin can return an uncaptured R while a queue is pending.
+            // A peer may have acknowledged it before our G read.
+            if options.delete && root.gc.scanning.is_none() {
                 continue;
             }
             let step = self.plan_collection(options, &root, &mut report).await;
@@ -607,124 +614,123 @@ impl Volume {
         let namespace = self.store.namespace_store().ok_or(Error::Invalid)?;
         let view = self.view(namespace.frozen(root.tree.clone().ok_or(Error::Invalid)?));
         let history = namespace.gc_history(root, options.max_objects).await?;
-        use gc::{Event, Identity};
-        let mut index = namespace
-            .gc_fold(root, &history, options.max_objects)
-            .await?;
+        use gc::Identity;
         let clock = now()?;
-        // Retention is an ordered prefix even with non-monotonic writer clocks.
-        let cutoff = index
-            .events
+        // Only consume an expired prefix, even if writer clocks run backwards.
+        let cutoff = history
             .iter()
-            .find_map(|(g, event)| match event {
-                Event::Clock(at) if at.saturating_add(options.retention.as_secs()) > clock => {
-                    Some(g.saturating_sub(1))
-                }
-                _ => None,
-            })
-            .unwrap_or(root.generation);
-        let catalog = view.read_snapshot_catalog().await?;
-        let mut pins: BTreeSet<_> = catalog
-            .catalog
-            .snapshots
-            .iter()
-            .map(|s| s.generation)
-            .collect();
-        for (g, event) in &index.events {
-            if *g > cutoff
-                && let Event::Snapshot(pin) = event
-            {
-                pins.insert(*pin);
-            }
-        }
+            .rev()
+            .find(|(_, h)| h.retired_at.saturating_add(options.retention.as_secs()) > clock)
+            .map_or(root.generation, |(_, h)| h.generation);
+        let retained = (root.generation - cutoff) as usize;
+        let (suffix, prefix) = history.split_at(retained);
         *report = OnlineGcReport {
             history_records: history.len(),
+            retained_roots: retained,
+            expired_roots: prefix.len(),
             resumed_deletions: report.resumed_deletions,
             deleted_objects: report.deleted_objects,
             unlinked_inodes_pruned: report.unlinked_inodes_pruned,
             ..Default::default()
         };
+        if prefix.is_empty() {
+            if options.delete {
+                namespace.gc_finish_idle(root).await?;
+            }
+            return Ok(GcStep::Done);
+        }
+        let mut index = namespace
+            .gc_fold_prefix(root, &history, cutoff, options.max_objects, false)
+            .await?;
+        let catalog = view.read_snapshot_catalog().await?;
+        // Count snapshot IDs, including duplicate source generations. Retired
+        // snapshots still protect their bytes until the drop itself expires.
+        let mut pins: Vec<_> = catalog
+            .catalog
+            .snapshots
+            .iter()
+            .map(|s| s.generation)
+            .chain(
+                suffix
+                    .iter()
+                    .flat_map(|(_, h)| h.retired_snapshots.iter().copied()),
+            )
+            .collect();
+        let mut drops: Vec<_> = prefix
+            .iter()
+            .flat_map(|(_, h)| h.retired_snapshots.iter().copied())
+            .collect();
+        pins.sort_unstable();
+        drops.sort_unstable();
         let mut keys = BTreeSet::new();
         let mut packs = BTreeMap::new();
-        let mut prune = Vec::new();
-        let mut budget = 64;
-        let mut changed = false;
-        for (g, event) in std::mem::take(&mut index.events) {
-            let expired = g <= cutoff;
-            match &event {
-                Event::Clock(_) => {
-                    if expired {
-                        report.expired_roots += 1;
-                        continue;
-                    }
-                    report.retained_roots += 1;
-                }
-                Event::Snapshot(_) if expired => {
-                    changed = true;
-                    continue;
-                }
-                Event::Release(head) if options.delete => {
-                    let scan = root.gc.scanning.as_ref().ok_or(Error::Invalid)?;
-                    let (done, retired) = self.process_release_job(head, &mut budget, scan).await?;
-                    if done {
-                        keys.extend(retired);
-                        changed = true;
-                        continue;
-                    }
-                }
-                Event::Unlink(inode) if expired => {
-                    prune.push(inode.clone());
-                    continue;
-                }
-                Event::Retired(id, retirement) if expired => {
-                    let count = index.counts.get(id).ok_or(Error::Invalid)?;
-                    if count.refs != 0 || count.birth > g {
-                        return Err(Error::Invalid);
-                    }
-                    if pins.range(count.birth..g).next().is_none() {
-                        match (id, retirement) {
-                            (Identity::Pack(pack), Some(token)) => {
-                                packs.insert(*pack, *token);
-                            }
-                            (Identity::Metadata(key), None) => {
-                                keys.insert(key.clone());
-                                report.candidate_metadata += 1;
-                            }
-                            _ => return Err(Error::Invalid),
-                        }
-                        // Ownership passes to the deletion manifest in the same
-                        // CAS. If any seal fails the entire proposal is discarded.
-                        index.counts.remove(id);
-                        continue;
-                    }
-                    if matches!(id, Identity::Pack(_)) {
-                        report.snapshot_protected_packs += 1;
-                    }
-                }
-                _ => {}
+        let mut remove = Vec::new();
+        for (id, c) in &mut index.counts {
+            if c.refs != 0 {
+                continue;
             }
-            index.events.push((g, event));
+            let death = c.death.ok_or(Error::Invalid)?;
+            let count = |sources: &[u64]| {
+                (sources.partition_point(|&g| g < death)
+                    - sources.partition_point(|&g| g < c.birth)) as u64
+            };
+            // A zero row handed to the queue is removed in this same G CAS.
+            // Thus a previously pinned row only sees newly consumed drops.
+            if c.snapshot_rc == 0 {
+                c.snapshot_rc = count(&pins);
+            } else {
+                c.snapshot_rc = c
+                    .snapshot_rc
+                    .checked_sub(count(&drops))
+                    .ok_or(Error::Invalid)?;
+            }
+            if c.snapshot_rc > 0 {
+                if matches!(id, Identity::Pack(_)) {
+                    report.snapshot_protected_packs += 1;
+                }
+                continue;
+            }
+            match id {
+                Identity::Pack(pack) => {
+                    packs.insert(*pack, c.retirement.ok_or(Error::Invalid)?);
+                }
+                Identity::Metadata(key) => {
+                    keys.insert(key.clone());
+                    report.candidate_metadata += 1;
+                }
+                Identity::Inode(_) => {}
+            }
+            remove.push(id.clone());
+        }
+        for id in remove {
+            index.counts.remove(&id);
         }
         report.candidate_packs = packs.len();
         if !options.delete {
             return Ok(GcStep::Done);
         }
-        if history.is_empty()
-            && report.expired_roots == 0
-            && packs.is_empty()
-            && prune.is_empty()
-            && keys.is_empty()
-            && !changed
-            && budget == 64
-        {
-            namespace.gc_finish_idle(root).await?;
-            return Ok(GcStep::Done);
-        }
         let scan = root.gc.scanning.as_ref().ok_or(Error::Invalid)?;
+        let mut budget = 64;
+        let mut prune = Vec::new();
+        for (r, h) in prefix.iter().rev() {
+            keys.insert(namespace.gc_key("history", r));
+            prune.extend_from_slice(&h.unlinked);
+            for head in &h.releases {
+                let (done, retired) = self
+                    .process_release_job(head, h.generation + 1, &mut budget, scan)
+                    .await?;
+                if !done {
+                    // Cursor commits survive retries. The delta containing the
+                    // job stays reachable until the final page is processed.
+                    namespace.gc_finish_idle(root).await?;
+                    return Ok(GcStep::Retry);
+                }
+                keys.extend(retired);
+            }
+        }
         let mut follow_up = budget < 64;
         for event in &prune {
             if self.prune_unlinked_online(&view, event, scan).await? {
-                index.counts.remove(&Identity::Inode(event.inode));
                 report.unlinked_inodes_pruned += 1;
                 follow_up = true;
             }
@@ -734,8 +740,6 @@ impl Volume {
             return Err(Error::Conflict);
         }
         keys.extend(sealed.iter().map(|id| self.data_name(id)));
-        keys.extend(index.pages.iter().cloned());
-        keys.extend(history.iter().map(|(r, _)| namespace.gc_key("history", r)));
         keys.insert(namespace.gc_key("scans", scan));
         if keys.len() > options.max_objects {
             return Err(Error::TooLarge);

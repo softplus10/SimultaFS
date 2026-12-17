@@ -67,6 +67,10 @@ pub trait ObjectStore: Send + Sync {
     }
     /// Guard offline scans by the entire pinned root, without per-key read tracking.
     fn require_unchanged_root(&self) {}
+    /// Record when a deferred pack edge was logically removed.
+    fn set_release_origin(&self, _generation: u64) -> Result<(), ConnectionError> {
+        Err("release outside transaction".into())
+    }
     /// Fence GC maintenance writes against checkpoint retirement.
     fn require_gc_scan(&self, _scan: &crate::format::namespace::Reference) -> bool {
         false

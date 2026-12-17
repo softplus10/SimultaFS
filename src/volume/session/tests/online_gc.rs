@@ -533,7 +533,7 @@ async fn interrupted_delete_resumes_while_unrelated_writer_commits() {
     server.state.deny_delete.store(true, Ordering::SeqCst);
     assert!(v.collect_garbage_online(true).await.is_err());
     let ns = v.store.namespace_store().unwrap();
-    assert!(ns.gc_root().await.unwrap().0.gc.pending.is_some());
+    assert!(ns.gc_register().await.unwrap().0.pending.is_some());
     let other = v.create(v.root, "other", FILE).await.unwrap().body.id;
     write(&v, &server, other, 63).await;
     server.state.deny_delete.store(false, Ordering::SeqCst);
@@ -723,10 +723,10 @@ async fn collectors_share_a_checkpoint_and_only_one_plan_wins() {
     );
     assert_ne!(a.unwrap(), b.unwrap());
     assert!(!ns.commit(&guard).await.unwrap());
-    assert!(ns.gc_begin().await.unwrap().gc.pending.is_some());
+    assert!(ns.gc_register().await.unwrap().0.pending.is_some());
     let (a, b) = tokio::join!(ns.gc_resume(100), second.gc_resume(100));
     assert_eq!(a.unwrap() + b.unwrap(), 1);
-    assert!(ns.gc_root().await.unwrap().0.gc.pending.is_none());
+    assert!(ns.gc_register().await.unwrap().0.pending.is_none());
     assert!(!second.gc_install(&peer, &index, &keys).await.unwrap());
 }
 
@@ -746,12 +746,12 @@ async fn only_retired_manifest_pages_can_disappear_during_resume() {
         .unwrap();
     let keys = BTreeSet::from([ns.gc_key("scans", captured.gc.scanning.as_ref().unwrap())]);
     assert!(ns.gc_install(&captured, &index, &keys).await.unwrap());
-    let head = ns.gc_root().await.unwrap().0.gc.pending.unwrap();
+    let head = ns.gc_register().await.unwrap().0.pending.unwrap();
     let key = ns.gc_key("deletions", &head);
     let page = server.state.objects.lock().unwrap().remove(&key).unwrap();
     assert!(ns.gc_resume(100).await.is_err());
     assert_eq!(
-        ns.gc_root().await.unwrap().0.gc.pending.as_ref(),
+        ns.gc_register().await.unwrap().0.pending.as_ref(),
         Some(&head)
     );
     server
@@ -771,7 +771,7 @@ async fn only_retired_manifest_pages_can_disappear_during_resume() {
     assert_eq!(ns.gc_resume(100).await.unwrap(), 1);
     server.release();
     assert_eq!(delayed.await.unwrap().unwrap(), 0);
-    assert!(ns.gc_root().await.unwrap().0.gc.pending.is_none());
+    assert!(ns.gc_register().await.unwrap().0.pending.is_none());
 }
 
 async fn many_packs(v: &Arc<Volume>, name: &str) -> ([u8; 16], BTreeSet<[u8; 16]>) {
@@ -867,7 +867,7 @@ async fn skew_death_time(v: &Volume, server: &Server, id: [u8; 16]) {
         head = Some(ns.put_gc("history", h.encode().unwrap()).await.unwrap());
     }
     root.gc.history = head;
-    root.gc.archives.clear();
+
     root.gc.control += 1;
     let key =
         crate::crypto::kdf::derive(&v.master, &v.fs_id, crate::crypto::kdf::Purpose::Namespace)
@@ -925,7 +925,89 @@ async fn completed_collector_leaves_no_lease_with_an_open_file() {
     v.collect_garbage_online(true).await.unwrap();
     let ns = v.store.namespace_store().unwrap();
     let root = ns.gc_root().await.unwrap().0;
-    assert!(root.gc.worker.is_none());
+    assert!(root.gc.scanning.is_none());
     let other = ns.with_empty_caches();
     other.gc_begin().await.unwrap();
+}
+
+#[tokio::test]
+async fn snapshot_rc_counts_ids_at_birth_excludes_death_and_consumes_each_drop_once() {
+    use crate::format::gc::Identity;
+    let server = Server::new();
+    let v = volume(&server).await;
+    let ns = v.store.namespace_store().unwrap();
+    let file = v.create(v.root, "file", FILE).await.unwrap().body.id;
+    write(&v, &server, file, 1).await;
+    let old = packs(&v, file).await;
+    let key = Identity::Pack(*old.first().unwrap());
+    let first = v
+        .create_snapshot("a", SnapshotOptions::default())
+        .await
+        .unwrap();
+    // Publish another ID for the very same source, without advancing its height.
+    let mut duplicate = first.clone();
+    duplicate.id = crate::crypto::random_uuid().unwrap();
+    duplicate.name = "b".into();
+    v.transaction(|view| {
+        let duplicate = duplicate.clone();
+        async move {
+            let mut loaded = view.read_snapshot_catalog().await?;
+            loaded.catalog.snapshots.push(duplicate);
+            view.publish_snapshot_catalog(&loaded.catalog, &loaded.extensions, Some(&loaded.etag))
+                .await
+        }
+    })
+    .await
+    .unwrap();
+    write(&v, &server, file, 2).await;
+    let at_death = v
+        .create_snapshot("c", SnapshotOptions::default())
+        .await
+        .unwrap();
+    v.collect_garbage_online(true).await.unwrap();
+    let checkpoint = ns
+        .gc_fold(&ns.gc_root().await.unwrap().0, &[], 1000)
+        .await
+        .unwrap();
+    let c = &checkpoint.counts[&key];
+    assert_eq!(
+        (c.birth, c.death, c.refs, c.snapshot_rc),
+        (first.generation, Some(at_death.generation), 0, 2)
+    );
+    v.delete_snapshot(first.id, SnapshotOptions::default())
+        .await
+        .unwrap();
+    v.collect_garbage_online_with_options(OnlineGcOptions {
+        retention: Duration::from_secs(3600),
+        ..options()
+    })
+    .await
+    .unwrap();
+    let root = ns.gc_root().await.unwrap().0;
+    let history = ns.gc_history(&root, 1000).await.unwrap();
+    assert!(!history.is_empty());
+    let g = ns.gc_register().await.unwrap().0;
+    assert_eq!(
+        ns.gc_fold_prefix(&root, &history, g.applied, 1000, true)
+            .await
+            .unwrap()
+            .counts[&key]
+            .snapshot_rc,
+        2
+    );
+    for _ in 0..2 {
+        v.collect_garbage_online(true).await.unwrap();
+        let checkpoint = ns
+            .gc_fold(&ns.gc_root().await.unwrap().0, &[], 1000)
+            .await
+            .unwrap();
+        assert_eq!(checkpoint.counts[&key].snapshot_rc, 1);
+        assert!(exists(&server, &v, &old));
+    }
+    v.delete_snapshot(duplicate.id, SnapshotOptions::default())
+        .await
+        .unwrap();
+    v.collect_garbage_online(true).await.unwrap();
+    assert!(!exists(&server, &v, &old));
+    v.open_snapshot(at_death.id).await.unwrap();
 }

@@ -486,7 +486,9 @@ impl Connection {
             .build();
         let root_cas = !data
             && expected.is_some()
-            && (key == "namespace/root" || key.ends_with("/namespace/root"));
+            && ["namespace/root", "namespace/gc-root"].iter().any(|&name| {
+                key == name || key.strip_suffix(name).is_some_and(|p| p.ends_with('/'))
+            });
         let mut overrides = aws_sdk_s3::config::Builder::new().timeout_config(put_timeouts);
         if root_cas {
             // A 412 must describe this attempt, not an automatic replay after a
