@@ -1,6 +1,7 @@
 //! Client working-state generations and bounded immutable-chunk upload pipeline.
 mod edits;
 pub(super) use edits::LocalGenerations;
+pub(crate) mod export;
 mod persistent;
 mod spool;
 mod upload;

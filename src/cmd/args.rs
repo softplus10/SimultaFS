@@ -12,6 +12,12 @@ use simultafs::storage::s3::{Connection, ConnectionConfig, ConnectionError};
 pub(super) struct S3Args {
     #[arg(long, env = "S3_BUCKET")]
     pub(super) bucket: String,
+    #[command(flatten)]
+    pub(super) options: S3Options,
+}
+
+#[derive(Args)]
+pub(super) struct S3Options {
     /// Signing region; use auto for Cloudflare R2.
     #[arg(long, env = "S3_REGION", default_value = "us-east-1")]
     pub(super) region: String,
@@ -60,10 +66,10 @@ impl VolumeArgs {
 pub(super) fn connection(args: S3Args) -> Result<Connection, ConnectionError> {
     Connection::new(ConnectionConfig {
         bucket: args.bucket,
-        region: args.region,
-        endpoint_url: args.endpoint_url,
-        force_path_style: args.force_path_style,
-        timeout: Duration::from_secs(args.timeout_seconds),
+        region: args.options.region,
+        endpoint_url: args.options.endpoint_url,
+        force_path_style: args.options.force_path_style,
+        timeout: Duration::from_secs(args.options.timeout_seconds),
     })
 }
 

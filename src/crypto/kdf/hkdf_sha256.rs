@@ -15,6 +15,7 @@ pub enum Purpose {
     ObjectNonce,
     ShareManifest,
     LocalWriteback,
+    WritebackExport,
 }
 impl Purpose {
     fn label(&self) -> &'static [u8] {
@@ -29,6 +30,7 @@ impl Purpose {
             Self::ObjectNonce => b"SimultaFS/v1/object-nonce",
             Self::Namespace => b"SimultaFS/v1/namespace",
             Self::ShareManifest => b"SimultaFS/v1/share-manifest",
+            Self::WritebackExport => b"SimultaFS/v1/writeback-export",
             Self::FileIndexNaming => b"SimultaFS/v1/file-index-name",
             Self::LocalWriteback => b"SimultaFS/v1/local-writeback",
         }

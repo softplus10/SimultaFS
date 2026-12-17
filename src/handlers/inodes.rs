@@ -6,6 +6,13 @@ use simultafs::{
 };
 use std::collections::HashMap;
 
+/// Stable st_ino for non-root nodes, including evicted conflict sessions.
+pub(crate) fn inode_number(id: [u8; 16]) -> u64 {
+    use sha2::Digest;
+    let digest = sha2::Sha256::digest(id);
+    2 + (u64::from_le_bytes(digest[..8].try_into().unwrap()) % (i64::MAX as u64 - 1))
+}
+
 #[derive(Clone)]
 pub(super) struct Node {
     pub(super) id: [u8; 16],
@@ -74,9 +81,7 @@ impl InodeTable {
         }
         // Keep st_ino stable after FORGET/cache eviction. The 128-bit object
         // identity remains authoritative; never alias an observed hash collision.
-        use sha2::Digest;
-        let digest = sha2::Sha256::digest(entry.id);
-        let ino = 2 + (u64::from_le_bytes(digest[..8].try_into().unwrap()) % (i64::MAX as u64 - 1));
+        let ino = inode_number(entry.id);
         if self.nodes.get(&ino).is_some_and(|n| n.id != entry.id) {
             return Err(Error::Other("FUSE inode-number hash collision".into()));
         }

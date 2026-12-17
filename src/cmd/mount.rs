@@ -30,6 +30,9 @@ pub(super) struct Args {
     /// Maximum encrypted pending bytes; pending writes are never evicted.
     #[arg(long,default_value_t=1024,value_parser=clap::value_parser!(u64).range(1..))]
     writeback_cache_mib: u64,
+    /// Private local directory for live control and encrypted conflict exports on shutdown.
+    #[arg(long)]
+    writeback_dir: Option<PathBuf>,
     #[arg(long, default_value_t = 8)]
     threads: usize,
     /// Poll metadata for open snapshots without changing their content.
@@ -68,6 +71,7 @@ pub(super) fn run(args: Args) -> Result<(), ConnectionError> {
         cache_dir,
         writeback_cache_dir,
         writeback_cache_mib,
+        writeback_dir,
         threads,
         inode_poll_seconds,
         metadata_cache_seconds,
@@ -99,19 +103,34 @@ pub(super) fn run(args: Args) -> Result<(), ConnectionError> {
     if cache.starts_with(&mountpoint) {
         return Err("cache directory must be outside mountpoint".into());
     }
+    let writeback_dir = writeback_dir
+        .as_deref()
+        .map(prepare_private_cache_dir)
+        .transpose()?;
+    if writeback_dir
+        .as_ref()
+        .is_some_and(|dir| dir.starts_with(&mountpoint))
+    {
+        return Err("writeback directory must be outside mountpoint".into());
+    }
     let runtime = tokio::runtime::Runtime::new()?;
     let destination = format!(
         "{:?}",
         (
-            &args.s3.endpoint_url,
+            &args.s3.options.endpoint_url,
             &args.s3.bucket,
-            &args.s3.region,
-            args.s3.force_path_style
+            &args.s3.options.region,
+            args.s3.options.force_path_style
         )
     );
     let persistent = writeback_cache_dir
         .map(|dir| simultafs::volume::persistent_writeback::prepare_directory(&dir))
         .transpose()?;
+    if let Some(dir) = &persistent
+        && writeback_dir.as_ref() == Some(dir)
+    {
+        return Err("writeback export directory must be separate from the persistent queue".into());
+    }
     if let Some(dir) = &persistent
         && (dir.starts_with(&mountpoint) || dir == &cache)
     {
@@ -175,6 +194,9 @@ pub(super) fn run(args: Args) -> Result<(), ConnectionError> {
         filesystem.set_capacity_blocks(blocks);
     }
     filesystem.set_node_limit(max_cached_inodes)?;
+    if let Some(dir) = writeback_dir {
+        filesystem.enable_writeback_export(dir)?;
+    }
     let mut config = Config::default();
     config.n_threads = Some(threads);
     config.mount_options = vec![
