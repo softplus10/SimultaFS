@@ -312,7 +312,7 @@ impl S3Filesystem {
             let mut session = s.lock().unwrap();
             let was_dirty = session.is_dirty();
             if let Some(size) = size {
-                self.runtime.block_on(session.prepare())?;
+                self.runtime.block_on(session.prepare_edit())?;
                 if self.volume.persistent_writeback_enabled() && (_kill_suid_gid || actor.0 != 0) {
                     session.clear_setid()?;
                 }
@@ -329,7 +329,7 @@ impl S3Filesystem {
                 session.size,
                 &session.metadata,
                 session.base.body.nlink,
-                session.allocated_size(),
+                self.runtime.block_on(session.stat_allocation())?,
             )?;
             drop(session);
             if barrier {

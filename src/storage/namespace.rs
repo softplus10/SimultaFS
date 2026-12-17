@@ -182,6 +182,9 @@ struct Staging {
     delete_budget: usize,
     data_deletes: BTreeMap<String, Option<String>>,
     closed: bool,
+    // Only consumed by successful publication replies. If a CAS is retried,
+    // replace this with the precise tree associated with the next receipt.
+    publication_tree: Option<Reference>,
     rc_packs: BTreeMap<[u8; 16], (i64, bool)>,
     rc_inodes: BTreeMap<[u8; 16], u32>,
     deaths: BTreeMap<[u8; 16], (u64, [u8; 16])>,
@@ -1163,6 +1166,7 @@ impl NamespaceStore {
             // An earlier attempt has now been ruled out by the retained receipt
             // check. Only this CAS can introduce a new ambiguous outcome.
             attempted_generation = snapshot.root.generation;
+            transaction.stage.lock().unwrap().publication_tree = root.tree.clone();
 
             let checked_at = std::time::Instant::now();
             match self
@@ -1527,7 +1531,7 @@ impl Transaction {
             return Ok(value);
         }
         let mut stage = self.stage.lock().unwrap();
-        if stage.full_scan || stage.closed {
+        if stage.full_scan {
             return Ok(value);
         }
         if !stage.reads.contains_key(key) && stage.reads.len() >= MAX_READS {
@@ -1879,6 +1883,9 @@ impl ObjectStore for Transaction {
 
     fn index_reader(&self, roots: &[String]) -> Option<Arc<dyn ObjectStore>> {
         let stage = self.stage.lock().unwrap();
+        if let Some(tree) = &stage.publication_tree {
+            return Some(self.owner.frozen(tree.clone()));
+        }
         if roots.iter().any(|key| {
             self.owner
                 .relative(key)

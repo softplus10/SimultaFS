@@ -456,7 +456,7 @@ impl S3Filesystem {
             session.size,
             &metadata,
             loaded.body.nlink,
-            session.allocated_size(),
+            self.runtime.block_on(session.stat_allocation())?,
         )
     }
 

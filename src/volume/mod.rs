@@ -901,7 +901,7 @@ impl Volume {
         desired: &crate::format::metadata::Metadata,
     ) -> Result<Loaded> {
         retry_cas(|_| async {
-            let mut loaded = match self.load_writable(id).await {
+            let loaded = match self.load_writable(id).await {
                 Ok(l) => l,
                 Err(Error::Conflict) => {
                     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -912,7 +912,6 @@ impl Volume {
             if update.is_empty() {
                 return Ok(Some(loaded));
             }
-            self.hydrate_file(&mut loaded).await?;
             let mut body = loaded.body.clone();
             update.apply(&body.metadata, actor)?;
             let different = update.different_fields(desired, &body.metadata);
@@ -924,6 +923,37 @@ impl Volume {
             body.metadata = update.rebase(&baseline.body.metadata, &body.metadata, desired)?;
             body.generation = body.generation.checked_add(1).ok_or(Error::TooLarge)?;
             let generation = body.generation;
+            if let InodeContent::Indexed(root) = &mut body.content {
+                // Attribute generations are already authenticated in the
+                // descriptor. No data or version page changes in this case.
+                for i in 0..5 {
+                    if different & (1 << i) != 0 && root.flags[i + 1] > baseline.body.generation {
+                        return Err(Error::Conflict);
+                    }
+                    if update.fields() & (1 << i) != 0 {
+                        root.flags[i + 1] = generation
+                    }
+                }
+                if loaded.body.metadata.mode & 0o777 != body.metadata.mode & 0o777
+                    && let Some(acl) = &mut body.access_acl
+                {
+                    acl.chmod(body.metadata.mode)
+                }
+                let memory = Arc::new(
+                    self.resources
+                        .memory(body.encoded_len()? as u64 * 8 + 4096)?,
+                );
+                return match self.publish(&loaded, &body, Some(&loaded.etag)).await {
+                    Ok(etag) => Ok(Some(Loaded {
+                        body,
+                        etag,
+                        _memory: memory,
+                        ..loaded
+                    })),
+                    Err(Error::Conflict) => Ok(None),
+                    Err(e) => Err(e),
+                };
+            }
             record_mutation(
                 &mut body,
                 inode::Mutation {

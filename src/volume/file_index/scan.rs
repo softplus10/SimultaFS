@@ -51,9 +51,11 @@ impl Volume {
                         todo.extend(children.into_iter().rev().map(|c| (c, h - 1)))
                     }
                     Page::Leaf(records) if extents => {
-                        let mut check = db.prepare_cached("INSERT INTO records VALUES (?1,?2,?3)
-                            ON CONFLICT(pack,off) DO UPDATE SET digest=excluded.digest WHERE digest=excluded.digest")
-                            ?;
+                        let mut check = db.prepare_cached(
+                            "INSERT INTO records VALUES (?1,?2,?3)
+                             ON CONFLICT(pack,off) DO UPDATE SET digest=excluded.digest
+                             WHERE digest=excluded.digest",
+                        )?;
                         for r in records {
                             let piece = r.piece()?;
                             let digest = Sha256::new()
@@ -76,10 +78,9 @@ impl Volume {
                         }
                     }
                     Page::Leaf(records) => {
-                        if records
-                            .iter()
-                            .any(|r| !matches!(r.value,Value::Version(g) if g<=l.body.generation))
-                        {
+                        if records.iter().any(
+                            |r| !matches!(r.value, Value::Version(g) if g <= l.body.generation),
+                        ) {
                             return Err(Error::Invalid);
                         }
                     }

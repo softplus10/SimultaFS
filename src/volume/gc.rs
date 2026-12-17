@@ -182,15 +182,25 @@ impl Volume {
                 }
                 inode::FILE => {
                     add(&mut logical_bytes, loaded.body.size()?)?;
+                    let mut previous_pack = None;
                     self.scan_file(&loaded, |reference| {
                         match reference {
                             Reference::Page(key) => inventory.mark(&key)?,
                             Reference::Piece(piece) => {
-                                let name = self.data_name(&piece.object);
-                                inventory.mark(&name)?;
-                                let shared = self.shared_pack_name(&piece.object);
-                                inventory.mark_if_present(&shared)?;
-                                let size = inventory.get(&name)?.ok_or(Error::Invalid)?.size;
+                                let size = match previous_pack {
+                                    Some((id, size)) if id == piece.object => size,
+                                    _ => {
+                                        let name = self.data_name(&piece.object);
+                                        inventory.mark(&name)?;
+                                        inventory.mark_if_present(
+                                            &self.shared_pack_name(&piece.object),
+                                        )?;
+                                        let size =
+                                            inventory.get(&name)?.ok_or(Error::Invalid)?.size;
+                                        previous_pack = Some((piece.object, size));
+                                        size
+                                    }
+                                };
                                 let end = u64::from(piece.record_offset)
                                     + u64::from(piece.chunk_len)
                                     + encryption::nonce_size(&loaded.suite)? as u64

@@ -73,8 +73,18 @@ fn header_matches_independently_encoded_wire_fixture() {
 #[test]
 fn protected_config_matches_wire_fixture_without_a_root_key_field() {
     let bytes = golden(include_str!("fixtures/header-config-v17.hex"));
-    assert_eq!(config().encode().unwrap(), bytes);
-    assert_eq!(ProtectedConfig::decode(&bytes).unwrap(), config());
+    // Keep the original v17 fixture. Opening it must preserve the policy
+    // stored at format time, even after the new-volume default changes.
+    let mut existing = config();
+    existing.gc.max_objects = 100_000;
+    assert_eq!(existing.encode().unwrap(), bytes);
+    assert_eq!(ProtectedConfig::decode(&bytes).unwrap(), existing);
+    let new = config();
+    assert_eq!(new.gc.max_objects, 1_000_000);
+    assert_eq!(
+        ProtectedConfig::decode(&new.encode().unwrap()).unwrap(),
+        new
+    );
 }
 
 #[test]

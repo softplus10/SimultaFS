@@ -281,6 +281,33 @@ impl Patch {
 }
 
 impl Volume {
+    pub(in crate::volume) async fn overlapping_allocation(
+        &self,
+        l: &Loaded,
+        ranges: &IntervalSet,
+    ) -> Result<u64> {
+        let InodeContent::Indexed(root) = &l.body.content else {
+            return Err(Error::Invalid);
+        };
+        let mut bytes = 0u64;
+        let intervals = ranges.as_slice();
+        for r in Patch::default()
+            .select(self, l, &root.extents, ranges)
+            .await?
+        {
+            let first = intervals.partition_point(|&(_, b)| b <= r.start);
+            for &(a, b) in &intervals[first..] {
+                if a >= r.end {
+                    break;
+                }
+                bytes = bytes
+                    .checked_add(b.min(r.end) - a.max(r.start))
+                    .ok_or(Error::Invalid)?;
+            }
+        }
+        Ok(bytes)
+    }
+
     pub(in crate::volume) async fn validate_index_root(&self, l: &Loaded, r: &Root) -> Result<()> {
         self.index_page(l, &r.child, r.height, &mut BTreeMap::new())
             .await?;
@@ -294,7 +321,7 @@ impl Volume {
         origin: u64,
         fields: u8,
         eof: bool,
-        local: &BTreeSet<u64>,
+        local: &crate::volume::session::LocalGenerations,
     ) -> Result<()> {
         let InodeContent::Indexed(root) = &l.body.content else {
             return Ok(());
@@ -310,7 +337,7 @@ impl Volume {
         {
             match r.value {
                 Value::Version(g) if g <= l.body.generation => {
-                    if g > origin && !local.contains(&g) {
+                    if g > origin && !local.contains(g) {
                         return Err(Error::Conflict);
                     }
                 }
@@ -326,6 +353,9 @@ impl Volume {
         mut body: inode::InodeBody,
         fence: Option<crate::volume::flock::WriteFence>,
     ) -> Result<Loaded> {
+        if self.store.is_transaction_view() {
+            return Err(Error::Invalid);
+        }
         let ns = self.store.namespace_store().ok_or(Error::Invalid)?;
         let recorder = if self.local_namespace().is_some()
             && body.size()? <= crate::volume::persistent_writeback::SMALL_FILE_LIMIT as u64

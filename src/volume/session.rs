@@ -1,5 +1,6 @@
 //! Client working-state generations and bounded immutable-chunk upload pipeline.
 mod edits;
+pub(super) use edits::LocalGenerations;
 mod persistent;
 mod spool;
 mod upload;
@@ -127,10 +128,11 @@ impl FileSession {
     }
 
     fn paged(&self) -> bool {
-        matches!(&self.base.body.content,InodeContent::Indexed(root) if root.size>inode::FILE_INLINE_SIZE as u64)
+        !self.volume.store.is_transaction_view()
+            && matches!(&self.base.body.content, InodeContent::Indexed(root) if root.size > inode::FILE_INLINE_SIZE as u64)
     }
 
-    async fn prepare_edit(&mut self) -> Result<()> {
+    pub async fn prepare_edit(&mut self) -> Result<()> {
         if self.paged() {
             return self.account_metadata(0);
         }
@@ -623,9 +625,45 @@ impl FileSession {
         Ok(())
     }
 
+    /// Exact allocation for getattr. Count the base bytes hidden by dirty
+    /// ranges and truncation only when the base itself contains holes.
+    pub async fn stat_allocation(&self) -> Result<u64> {
+        let InodeContent::Indexed(root) = &self.base.body.content else {
+            return Ok(self.allocated_size());
+        };
+        if root.allocated == root.size || !self.edits.changed {
+            return Ok(self.allocated_size());
+        }
+        let visible = self.spool.visible_size().min(self.size);
+        let mut replaced = self.edits.ranges.clone();
+        replaced.insert(visible, root.size);
+        let old = if visible == 0 {
+            root.allocated
+        } else {
+            self.volume
+                .overlapping_allocation(&self.base, &replaced)
+                .await?
+        };
+        root.allocated
+            .checked_sub(old)
+            .and_then(|n| n.checked_add(self.edits.ranges.total_len()))
+            .ok_or(Error::Invalid)
+    }
+
+    /// Synchronous estimate. Use stat_allocation for pending sparse edits.
     pub fn allocated_size(&self) -> u64 {
         if let InodeContent::Indexed(root) = &self.base.body.content {
-            return root.allocated.min(self.size);
+            let visible = self.spool.visible_size().min(self.size);
+            if root.allocated == root.size {
+                return self.size - self.edits.holes.total_len();
+            }
+            let beyond = self
+                .edits
+                .ranges
+                .iter()
+                .map(|&(a, b)| b.saturating_sub(a.max(visible)))
+                .sum::<u64>();
+            return root.allocated.min(visible) + beyond;
         }
         self.size - self.edits.holes.total_len()
     }
@@ -786,7 +824,7 @@ impl FileSession {
     }
 
     async fn rebase(&self, mut latest: Loaded) -> Result<Self> {
-        if matches!(&latest.body.content,InodeContent::Indexed(root) if root.size>inode::FILE_INLINE_SIZE as u64)
+        if matches!(&latest.body.content, InodeContent::Indexed(root) if root.size > inode::FILE_INLINE_SIZE as u64)
         {
             let ranges = IntervalSet::from_ranges(
                 self.edits
@@ -922,6 +960,13 @@ impl FileSession {
             self.base.body.content = InodeContent::Indexed(Box::new(i.root.clone()));
             self.base.body.mutations.clear();
             self.base.index = None;
+        }
+        // Release the writer batch as soon as its immutable tree can serve
+        // the private pages. A pending local WAL overlay remains pinned.
+        if self.volume.local_namespace().is_none()
+            && let Some(reader) = self.base._reader.as_ref().and_then(|r| r.index_reader(&[]))
+        {
+            self.base._reader = Some(reader);
         }
         self.edits.reset_after_commit(&self.base);
         self.spool.reset_after_commit(self.size);

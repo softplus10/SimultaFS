@@ -952,3 +952,59 @@ async fn offline_scans_need_one_page_not_a_working_copy() {
     assert_eq!(report.logical_file_bytes, 5000 * 128);
     assert_eq!(v.fsck(Default::default()).await.unwrap().issues_found(), 0);
 }
+
+#[tokio::test]
+async fn paged_sparse_append_truncate_and_metadata_do_not_expand_history() {
+    let server = Server::new();
+    let (v, id) = large(&server).await;
+    let before = v.load(id).await.unwrap();
+    let mut f = v.file(before.clone(), &server.cache).unwrap();
+    let end = before.body.size().unwrap();
+    f.write(end + 512, b"end").await.unwrap();
+    assert_eq!(f.allocated_size(), end + 3);
+    f.commit().await.unwrap();
+    f.write(end + 25, b"xy").await.unwrap();
+    f.write(end + 26, b"z").await.unwrap();
+    assert_eq!(f.stat_allocation().await.unwrap(), end + 5);
+    f.write(127, b"cross").await.unwrap();
+    f.write(254, b"another").await.unwrap();
+    f.commit().await.unwrap();
+    let updated = v
+        .update_metadata(
+            id,
+            &MetadataUpdate {
+                mode: Some(0o600),
+                ..Default::default()
+            },
+            (0, 0),
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated.body.metadata.mode, 0o600);
+    assert!(matches!(updated.body.content, InodeContent::Indexed(_)));
+    f.resize(end + 513).unwrap();
+    f.resize(end + 520).unwrap();
+    assert_eq!(f.stat_allocation().await.unwrap(), end + 3);
+    f.commit().await.unwrap();
+    let mut other = v.file(v.load(id).await.unwrap(), &server.cache).unwrap();
+    assert_eq!(other.metadata.mode, 0o600);
+    assert_eq!(other.allocated_size(), end + 3);
+    assert_eq!(other.read(end + 25, 2).await.unwrap(), b"xz");
+    assert_eq!(other.read(127, 5).await.unwrap(), b"cross");
+    assert_eq!(other.read(254, 7).await.unwrap(), b"another");
+    assert_eq!(
+        other.read(end + 510, 10).await.unwrap(),
+        b"\0\0e\0\0\0\0\0\0\0"
+    );
+    let snapshot = v
+        .create_snapshot("pinned", Default::default())
+        .await
+        .unwrap();
+    let frozen = Arc::new(v.view(v.store.namespace_store().unwrap().frozen(snapshot.tree)));
+    let mut saved = frozen
+        .file(frozen.load(id).await.unwrap(), &server.cache)
+        .unwrap();
+    saved.resize(end).unwrap();
+    assert!(saved.commit().await.is_err());
+    assert_eq!(v.load(id).await.unwrap().body.size().unwrap(), end + 520);
+}
