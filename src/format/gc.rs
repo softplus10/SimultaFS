@@ -47,6 +47,7 @@ pub struct ReservedObject {
     /// SHA-256 of the exact ciphertext intended for this key. A failed
     /// create-only PUT cannot transfer ownership of conflicting bytes.
     pub hash: [u8; 32],
+    pub rc: Option<RcLocation>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Reservation {
@@ -213,7 +214,49 @@ record!(History, b"SMTFSGCH");
 record!(SharedPack, b"SMTFSGCS");
 record!(Deletions, b"SMTFSGCD");
 record!(ReleaseJob, b"SMTFSGCJ");
-record!(Reservation, b"SMTFSGCR");
+#[derive(Serialize, Deserialize)]
+struct LegacyReservation {
+    epoch: u64,
+    #[serde(deserialize_with = "codec::bounded::<_, _, MAX_RESERVATION>")]
+    members: Vec<(String, u64, [u8; 32])>,
+}
+impl Reservation {
+    pub fn encode(&self) -> Result<Vec<u8>, FormatError> {
+        if self.members.iter().all(|m| m.rc.is_none()) {
+            let old = LegacyReservation {
+                epoch: self.epoch,
+                members: self
+                    .members
+                    .iter()
+                    .map(|m| (m.key.clone(), m.len, m.hash))
+                    .collect(),
+            };
+            return codec::frame(b"SMTFSGCR", 1, MAX_RECORD, &old);
+        }
+        codec::frame(b"SMTFSGCR", 2, MAX_RECORD, self)
+    }
+    pub fn decode(bytes: &[u8]) -> Result<Self, FormatError> {
+        match codec::unframe(b"SMTFSGCR", 2, MAX_RECORD, bytes) {
+            Err(FormatError::UnsupportedVersion(1)) => {
+                let old: LegacyReservation = codec::unframe(b"SMTFSGCR", 1, MAX_RECORD, bytes)?;
+                Ok(Self {
+                    epoch: old.epoch,
+                    members: old
+                        .members
+                        .into_iter()
+                        .map(|(key, len, hash)| ReservedObject {
+                            key,
+                            len,
+                            hash,
+                            rc: None,
+                        })
+                        .collect(),
+                })
+            }
+            result => result,
+        }
+    }
+}
 
 /// Separate logical inode, physical metadata and pack identities.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -231,13 +274,106 @@ pub struct Count {
     pub retirement: Option<[u8; 16]>,
     pub last_loss: u64,
 }
+/// The reservation is sealed before the create-only PUT. The same locator
+/// is checked against the actual page before deleting an unmatched object.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RcLocation {
+    pub pinned: bool,
+    pub first: Option<Identity>, // None only for the empty live root.
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RcChild {
+    pub first: Identity,
+    pub last: Identity,
+    pub page: Reference,
+    pub height: u8,
+    pub pinned: bool,
+}
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Rows {
     Counts(#[serde(deserialize_with = "codec::bounded::<_, _, 128>")] Vec<(Identity, Count)>),
-    Branch(#[serde(deserialize_with = "codec::bounded::<_, _, 16>")] Vec<(u8, Reference)>),
+    Branch(#[serde(deserialize_with = "codec::bounded::<_, _, 128>")] Vec<RcChild>),
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IndexPage {
     pub rows: Rows,
 }
-record!(IndexPage, b"SMTFSGCI");
+impl IndexPage {
+    pub fn location(&self) -> RcLocation {
+        match &self.rows {
+            Rows::Counts(rows) => RcLocation {
+                pinned: rows.first().is_some_and(|(_, c)| c.refs == 0),
+                first: rows.first().map(|(k, _)| k.clone()),
+            },
+            Rows::Branch(children) => RcLocation {
+                pinned: children.first().is_some_and(|c| c.pinned),
+                first: children.first().map(|c| c.first.clone()),
+            },
+        }
+    }
+
+    pub fn height(&self) -> u8 {
+        match &self.rows {
+            Rows::Counts(_) => 0,
+            Rows::Branch(children) => children.first().map_or(0, |c| c.height.saturating_add(1)),
+        }
+    }
+
+    pub fn bounds(&self) -> Option<(&Identity, &Identity)> {
+        match &self.rows {
+            Rows::Counts(rows) => Some((&rows.first()?.0, &rows.last()?.0)),
+            Rows::Branch(children) => Some((&children.first()?.first, &children.last()?.last)),
+        }
+    }
+
+    fn validate(&self) -> Result<(), FormatError> {
+        let invalid = FormatError::Invalid("RC B+Tree page");
+        match &self.rows {
+            Rows::Counts(rows) => {
+                let pinned = self.location().pinned;
+                if rows.len() > crate::btree::MAX_ITEMS
+                    || rows.windows(2).any(|w| w[0].0 >= w[1].0)
+                    || rows.iter().any(|(id, c)| {
+                        (c.refs == 0) != pinned
+                            || pinned != c.death.is_some()
+                            || (!pinned && c.snapshot_rc != 0)
+                            || c.death.is_some_and(|d| d < c.birth)
+                            || (matches!(id, Identity::Pack(_)) && pinned) != c.retirement.is_some()
+                    })
+                {
+                    return Err(invalid);
+                }
+            }
+            Rows::Branch(children) => {
+                let first = children
+                    .first()
+                    .ok_or(FormatError::Invalid("empty RC branch"))?;
+                if children.len() > crate::btree::MAX_ITEMS
+                    || first.height >= 64
+                    || children.windows(2).any(|w| w[0].last >= w[1].first)
+                    || children.iter().any(|c| {
+                        c.height != first.height
+                            || c.pinned != first.pinned
+                            || c.first > c.last
+                            || c.page.attempt.is_some()
+                            || c.page.len == 0
+                            || c.page.validate(crate::btree::MAX_BYTES).is_err()
+                    })
+                {
+                    return Err(invalid);
+                }
+            }
+        }
+        Ok(())
+    }
+    pub fn encode(&self) -> Result<Vec<u8>, FormatError> {
+        self.validate()?;
+        codec::frame(b"SMTFSGCI", 2, crate::btree::MAX_BYTES, self)
+    }
+    pub fn decode(bytes: &[u8]) -> Result<Self, FormatError> {
+        let page: Self = codec::unframe(b"SMTFSGCI", 2, crate::btree::MAX_BYTES, bytes)?;
+        page.validate()?;
+        Ok(page)
+    }
+}

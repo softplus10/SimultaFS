@@ -1937,13 +1937,13 @@ async fn rc_path_copy_keeps_unread_siblings_and_queues_only_replaced_pages() {
     let (m, ns) = setup().await;
     let tx = ns.begin().await.unwrap();
     tx.put("unit/a", vec![1], None).await.unwrap();
-    for i in 1_u128..=300 {
+    for i in 1_u128..=2048 {
         tx.rc_inode(i.to_be_bytes(), 1).unwrap();
     }
     assert!(ns.commit(&tx).await.unwrap());
     let scan = ns.gc_begin().await.unwrap();
     let history = ns.gc_history(&scan, 1000).await.unwrap();
-    let index = ns.gc_fold(&scan, &history, 1000).await.unwrap();
+    let index = ns.gc_fold(&scan, &history, 3000).await.unwrap();
     let work = BTreeSet::from([ns.gc_key("history", &history[0].0)]);
     assert!(ns.gc_install(&scan, &index, &work).await.unwrap());
     ns.gc_resume(1000).await.unwrap();
@@ -1958,6 +1958,25 @@ async fn rc_path_copy_keeps_unread_siblings_and_queues_only_replaced_pages() {
     ns.close_uploads().await;
     let scan = ns.gc_begin().await.unwrap();
     let history = ns.gc_history(&scan, 1000).await.unwrap();
+    // A fold with no new deltas fits in one root read. An insertion
+    // before the first range must still pay for its destination leaf.
+    let mut tight = ns
+        .gc_fold_prefix(&scan, &history, scan.generation - 1, 1, false)
+        .await
+        .unwrap();
+    assert_eq!(tight.pages.len(), 1);
+    tight.counts.insert(
+        Identity::Inode([0; 16]),
+        crate::format::gc::Count {
+            refs: 1,
+            ..Default::default()
+        },
+    );
+    let err = ns
+        .gc_install(&scan, &tight, &BTreeSet::new())
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("GC index read limit"), "{err}");
     let index = ns
         .gc_fold_prefix(&scan, &history, scan.generation, 1000, false)
         .await
@@ -2178,7 +2197,7 @@ fn epoch_rotation_does_not_skip_grace_after_long_idle() {
 }
 
 #[tokio::test]
-async fn disk_rebuild_preserves_owners_and_shards_across_online_edits() {
+async fn disk_rebuild_preserves_owners_and_subtrees_across_online_edits() {
     use crate::format::gc::{Identity, PackStamp};
     let (_, ns) = setup().await;
     let tx = ns.begin().await.unwrap();
@@ -2248,4 +2267,168 @@ async fn disk_rebuild_preserves_owners_and_shards_across_online_edits() {
     );
     assert!(index.pages.len() < before.pages.len());
     assert_eq!(index.counts[&Identity::Inode(2_u128.to_be_bytes())].refs, 2);
+}
+
+#[tokio::test]
+async fn orphan_gc_routes_a_late_rc_reservation_and_rejects_a_false_locator() {
+    use crate::format::gc::{Identity, IndexPage, Rows};
+    let (m, ns) = setup().await;
+    let tx = ns.begin().await.unwrap();
+    tx.put("unit/a", vec![1], None).await.unwrap();
+    for i in 1u128..=2048 {
+        tx.rc_inode(i.to_be_bytes(), 1).unwrap();
+    }
+    assert!(ns.commit(&tx).await.unwrap());
+    let root = ns.gc_begin().await.unwrap();
+    let history = ns.gc_history(&root, 3000).await.unwrap();
+    let index = ns.gc_fold(&root, &history, 3000).await.unwrap();
+    let retired = history
+        .iter()
+        .map(|(r, _)| ns.gc_key("history", r))
+        .collect();
+    assert!(ns.gc_install(&root, &index, &retired).await.unwrap());
+    ns.gc_resume(3000).await.unwrap();
+    let g = ns.gc_register().await.unwrap().0;
+    let head = g.rc.unwrap();
+    let root = IndexPage::decode(&ns.get_gc("rc", &head).await.unwrap()).unwrap();
+    let Rows::Branch(children) = root.rows else {
+        panic!("expected a real branch")
+    };
+    assert!(children.len() >= 16);
+    let key = ns.gc_key("rc", &children[1].page);
+    let mut target = None;
+    for k in reservation_keys(&m) {
+        let mut log = ns.get_reservation(&k).await.unwrap();
+        log.members.retain(|v| v.key == key);
+        if !log.members.is_empty() {
+            target = Some((k, log));
+            break;
+        }
+    }
+    let (log_key, mut log) = target.unwrap();
+    assert_eq!(
+        log.members[0].rc.as_ref().unwrap().first.as_ref(),
+        Some(&children[1].first)
+    );
+    ns.close_uploads().await;
+    ns.collect_orphans(true, 3000).await.unwrap();
+    assert!(m.objects.lock().unwrap().contains_key(&key));
+    // A late log can arrive after this cohort was drained. Keep the
+    // workload isolated from the other reservations of the initial build.
+    let restore = |log: &crate::format::gc::Reservation| {
+        let bytes = ns.seal_gc(&log_key, &log.encode().unwrap()).unwrap();
+        m.objects.lock().unwrap().insert(
+            log_key.clone(),
+            StoredObject {
+                bytes,
+                etag: "late".into(),
+            },
+        );
+    };
+    restore(&log);
+    let start = m.gets.load(Ordering::SeqCst);
+    let report = ns.collect_orphans(false, 3).await.unwrap();
+    assert_eq!(report.marked, 1);
+    let partial = m.gets.load(Ordering::SeqCst) - start;
+    let first = log.members[0].rc.as_mut().unwrap();
+    first.first = Some(Identity::Inode([0xff; 16]));
+    restore(&log);
+    let err = ns.collect_orphans(true, 100).await.unwrap_err();
+    assert!(err.to_string().contains("locator mismatch"), "{err}");
+    assert!(m.objects.lock().unwrap().contains_key(&key));
+    // V1 reservations have no locator. They must still protect the page.
+    log.members[0].rc = None;
+    restore(&log);
+    assert!(ns.collect_orphans(false, 3).await.is_err());
+    let start = m.gets.load(Ordering::SeqCst);
+    assert_eq!(ns.collect_orphans(false, 100).await.unwrap().marked, 1);
+    let legacy = m.gets.load(Ordering::SeqCst) - start;
+    assert_eq!(legacy - partial, children.len() as u64 - 1);
+    eprintln!("Orphan pass with one RC reservation: {partial} GETs vs {legacy} without location");
+}
+
+#[tokio::test]
+async fn rc_legacy_checkpoint_requires_rebuild_before_online_deletion() {
+    let (m, ns) = setup().await;
+    ns.put("unit/a", vec![7], None).await.unwrap();
+    let scan = ns.gc_begin().await.unwrap();
+    let history = ns.gc_history(&scan, 100).await.unwrap();
+    let index = ns.gc_fold(&scan, &history, 100).await.unwrap();
+    assert!(
+        ns.gc_install(&scan, &index, &BTreeSet::new())
+            .await
+            .unwrap()
+    );
+    ns.gc_resume(100).await.unwrap();
+    let head = ns.gc_register().await.unwrap().0.rc.unwrap();
+    let key = ns.gc_key("rc", &head);
+    let mut legacy = ns.get_gc("rc", &head).await.unwrap();
+    // V1 and V2 leaves share the same row layout.
+    legacy[8..10].copy_from_slice(&1u16.to_le_bytes());
+    m.objects.lock().unwrap().get_mut(&key).unwrap().bytes = ns.seal_gc(&key, &legacy).unwrap();
+    ns.close_uploads().await;
+    let cause = ns.collect_orphans(true, 100).await.unwrap_err();
+    assert!(cause.to_string().contains("legacy radix"), "{cause}");
+    assert!(m.objects.lock().unwrap().contains_key(&key));
+    let (root, etag) = ns.gc_root().await.unwrap();
+    let census = Rebuild::new().unwrap();
+    ns.mark_rebuild_tree(root.tree.as_ref().unwrap(), &census, 100, None)
+        .await
+        .unwrap();
+    let mut cursor = vec![];
+    for row in census.batch(&mut cursor).unwrap() {
+        census.stage(row, root.generation, None).unwrap();
+    }
+    ns.reset_checkpoint(root, etag, Census::Disk(&census))
+        .await
+        .unwrap();
+    ns.gc_fold(&ns.gc_root().await.unwrap().0, &[], 100)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn rc_pinned_child_becomes_root_without_changing_its_reservation() {
+    use crate::format::gc::{Count, Identity, IndexPage, Rows};
+    let (m, ns) = setup().await;
+    ns.put("unit/a", vec![1], None).await.unwrap();
+    let (root, etag) = ns.gc_root().await.unwrap();
+    let history = ns.gc_history(&root, 1000).await.unwrap();
+    let mut index = ns.gc_fold(&root, &history, 1000).await.unwrap();
+    for i in 1u128..=300 {
+        index.counts.insert(
+            Identity::Inode(i.to_be_bytes()),
+            Count {
+                death: Some(root.generation),
+                snapshot_rc: 1,
+                ..Default::default()
+            },
+        );
+    }
+    ns.reset_checkpoint(root, etag, Census::Memory(&index))
+        .await
+        .unwrap();
+    let old = ns.gc_register().await.unwrap().0.pinned.unwrap();
+    let page = IndexPage::decode(&ns.get_gc("rc", &old).await.unwrap()).unwrap();
+    let Rows::Branch(children) = page.rows else {
+        panic!("expected a branch")
+    };
+    let keep = &children[0];
+    let key = ns.gc_key("rc", &keep.page);
+    let (root, etag) = ns.gc_root().await.unwrap();
+    let mut index = ns.gc_fold(&root, &[], 1000).await.unwrap();
+    index.counts.retain(|id, c| c.refs > 0 || *id <= keep.last);
+    ns.reset_checkpoint(root, etag, Census::Memory(&index))
+        .await
+        .unwrap();
+    assert_eq!(
+        ns.gc_register().await.unwrap().0.pinned.as_ref(),
+        Some(&keep.page)
+    );
+    ns.close_uploads().await;
+    let report = ns.collect_orphans(true, 1000).await.unwrap();
+    assert!(report.marked >= 2);
+    let objects = m.objects.lock().unwrap();
+    assert!(objects.contains_key(&key));
+    assert!(!objects.contains_key(&ns.gc_key("rc", &old)));
 }

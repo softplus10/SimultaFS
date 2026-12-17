@@ -45,6 +45,9 @@ impl NamespaceStore {
         let (kind, epoch, _) = self
             .parse_address(&member.key)
             .ok_or("invalid reservation key")?;
+        if member.rc.is_some() && kind != Kind::Rc {
+            return Err("RC locator on non-RC reservation".into());
+        }
         let limit = if kind == Kind::Pack {
             crate::format::data_chunk::MAX_PACK_BYTES
         } else {
@@ -110,8 +113,17 @@ impl NamespaceStore {
         let Some(object) = object else {
             return Ok(false);
         };
-        if object.bytes.len() != len || digest(object.bytes).await?.0 != member.hash {
+        let (hash, bytes) = digest(object.bytes).await?;
+        if bytes.len() != len || hash != member.hash {
             return Err(Box::new(ReservationMismatch));
+        }
+        if let Some(location) = &member.rc {
+            // Verify the locator against the authenticated, digest-matched
+            // candidate itself. A bad hint cannot authorize deletion.
+            let page = gc::IndexPage::decode(&self.open_gc(&member.key, &bytes)?)?;
+            if page.location() != *location {
+                return Err("RC reservation locator mismatch".into());
+            }
         }
         Ok(true)
     }
@@ -162,7 +174,7 @@ impl NamespaceStore {
         }
     }
 
-    async fn reserve_member(&self, member: ReservedObject) -> Result<u64> {
+    pub(super) async fn reserve_member(&self, member: ReservedObject) -> Result<u64> {
         self.validate_member(&member)?;
         let (tx, rx) = oneshot::channel();
         {
@@ -194,6 +206,7 @@ impl NamespaceStore {
 
     pub(super) async fn reserve_upload(&self, key: &str, bytes: &[u8]) -> Result<u64> {
         self.reserve_member(ReservedObject {
+            rc: None,
             key: key.to_owned(),
             len: bytes.len() as u64,
             hash: Sha256::digest(bytes).into(),
@@ -213,6 +226,7 @@ impl NamespaceStore {
         }
         let epoch = self
             .reserve_member(ReservedObject {
+                rc: None,
                 key: key.to_owned(),
                 len,
                 hash,
@@ -237,6 +251,7 @@ impl NamespaceStore {
         let (hash, bytes) = digest(bytes).await?;
         let epoch = self
             .reserve_member(ReservedObject {
+                rc: None,
                 key: key.to_owned(),
                 len: bytes.len() as u64,
                 hash,
@@ -407,6 +422,7 @@ impl NamespaceStore {
             let members: Vec<_> = batch
                 .iter()
                 .map(|(key, bytes)| ReservedObject {
+                    rc: None,
                     key: key.clone(),
                     len: bytes.len() as u64,
                     hash: Sha256::digest(bytes).into(),

@@ -1,12 +1,12 @@
-//! Prefix compaction and immutable radix-16 RC pages. Only loaded paths
-//! participate in the rewrite. Unvisited siblings retain their old references.
+//! Fold winning deltas over selected immutable B+Tree paths.
+use super::rc_tree::{address, check_page};
 use super::*;
-use crate::format::gc::{Count, GcRoot, History, Identity, IndexPage, ReleaseJob, Rows};
-use futures_util::{StreamExt, TryStreamExt, stream};
-use sha2::{Digest, Sha256};
-
-pub(super) const SHARD_WRITERS: usize = 4;
-pub(super) const LEAF_ROWS: usize = 128;
+use crate::{
+    btree::Address,
+    format::gc::{
+        Count, GcRoot, History, Identity, IndexPage, RcChild, ReleaseJob, Reservation, Rows,
+    },
+};
 
 #[derive(Default)]
 pub(crate) struct Checkpoint {
@@ -14,24 +14,24 @@ pub(crate) struct Checkpoint {
     pub pages: BTreeSet<String>,
     pub(super) applied: u64,
     pub(super) revision: u64,
-    // First path byte selects the partition. It is not part of the hash.
-    loaded: BTreeMap<Vec<u8>, (Reference, IndexPage)>,
+    pub(super) loaded: BTreeMap<Address, Arc<IndexPage>>,
+    pub(super) roots: [Option<Reference>; 2],
     pub(super) limit: usize,
 }
 
-pub(super) fn path(id: &Identity) -> Vec<u8> {
-    let (tag, bytes): (u8, &[u8]) = match id {
-        Identity::Pack(p) => (0, p),
-        Identity::Inode(i) => (1, i),
-        Identity::Metadata(k) => (2, k.as_bytes()),
-    };
-    Sha256::new()
-        .chain_update([tag])
-        .chain_update(bytes)
-        .finalize()
-        .into_iter()
-        .flat_map(|b| [b >> 4, b & 15])
-        .collect()
+#[derive(Default)]
+pub(super) struct Query {
+    keys: BTreeSet<Identity>,
+    anchors: [BTreeSet<Identity>; 2],
+    all_pages: bool,
+}
+impl Query {
+    fn visits(&self, child: &RcChild) -> bool {
+        self.all_pages
+            || [&self.keys, &self.anchors[child.pinned as usize]]
+                .iter()
+                .any(|set| set.range(&child.first..=&child.last).next().is_some())
+    }
 }
 
 impl Checkpoint {
@@ -110,101 +110,64 @@ impl NamespaceStore {
         &self,
         gc: &GcRoot,
         limit: usize,
-        paths: Option<&BTreeSet<Vec<u8>>>,
+        paths: Option<&Query>,
         scan_pins: bool,
         mark_only: bool,
     ) -> Result<Checkpoint> {
         let mut index = Checkpoint {
             applied: gc.applied,
             revision: gc.revision,
+            roots: [gc.rc.clone(), gc.pinned.clone()],
             limit,
             ..Default::default()
         };
-        // An offline sweep only needs physical page keys. Within a tree
-        // the hash path and strict slot/leaf order enforce unique identities.
-        // Check cross-tree duplicates on disk if both roots exist.
         let pages_only = mark_only && paths.is_none();
         let seen = (pages_only && gc.pinned.is_some() && gc.rc.is_some())
             .then(Rebuild::new)
             .transpose()?;
         let mut todo = Vec::new();
-        for (part, head) in [(0u8, &gc.rc), (1, &gc.pinned)] {
+        for (pinned, head) in [(false, &gc.rc), (true, &gc.pinned)] {
             if let Some(r) = head {
-                todo.push((vec![part], r.clone()));
+                todo.push((pinned, r.clone(), None::<RcChild>));
             }
         }
         let mut reads = tokio::task::JoinSet::new();
         loop {
             while reads.len() < 8 {
-                let Some((prefix, r)) = todo.pop() else { break };
+                let Some((pinned, r, expected)) = todo.pop() else {
+                    break;
+                };
                 if index.pages.len() >= limit || !index.pages.insert(self.gc_key("rc", &r)) {
                     return Err("GC index cycle/limit".into());
                 }
                 let owner = self.clone();
                 reads.spawn(async move {
-                    let page = IndexPage::decode(&owner.get_gc("rc", &r).await?)?;
-                    Ok::<_, ConnectionError>((prefix, r, page))
+                    let page = owner.load_rc_page(&r).await?;
+                    Ok::<_, ConnectionError>((pinned, address(&r), expected, page))
                 });
             }
             let Some(result) = reads.join_next().await else {
                 break;
             };
-            let (prefix, r, page) = result??;
-            let pinned = prefix[0] == 1;
-
+            let (pinned, addr, expected, page) = result??;
+            check_page(&page, addr, expected.as_ref(), pinned, gc.applied)?;
             match &page.rows {
                 Rows::Branch(children) => {
-                    if prefix.len() > 64
-                        || children.is_empty()
-                        || children.windows(2).any(|p| p[0].0 >= p[1].0)
-                    {
-                        return Err("invalid RC branch".into());
-                    }
-                    for (slot, child) in children {
-                        if *slot >= 16 {
-                            return Err("invalid RC slot".into());
-                        }
-                        child.validate(crate::format::gc::MAX_RECORD)?;
-                        let mut p = prefix.clone();
-                        p.push(*slot);
-                        if mark_only
-                            || (pinned && scan_pins)
-                            || paths.is_none_or(|paths| {
-                                paths
-                                    .range(p[1..].to_vec()..)
-                                    .next()
-                                    .is_some_and(|k| k.starts_with(&p[1..]))
-                            })
-                        {
-                            todo.push((p, child.clone()));
+                    for child in children {
+                        if (pinned && scan_pins) || paths.is_none_or(|q| q.visits(child)) {
+                            todo.push((pinned, child.page.clone(), Some(child.clone())));
                         }
                     }
                 }
                 Rows::Counts(entries) => {
-                    if entries.windows(2).any(|p| p[0].0 >= p[1].0) {
-                        return Err("invalid RC order".into());
-                    }
                     for (id, c) in entries {
-                        let hash = path(id);
-                        if (c.refs == 0) != pinned
-                            || !hash.starts_with(&prefix[1..])
-                            || c.birth > gc.applied
-                            || c.last_loss > gc.applied
-                            || (c.refs == 0) != c.death.is_some()
-                            || (c.refs > 0 && c.snapshot_rc != 0)
-                            || c.death.is_some_and(|d| d < c.birth || d > gc.applied)
-                            || (matches!(id, Identity::Pack(_)) && c.refs == 0)
-                                != c.retirement.is_some()
-                        {
-                            return Err("invalid RC entry".into());
-                        }
                         if pages_only {
                             if let Some(db) = &seen {
                                 db.check_unique(id)?;
                             }
                             continue;
                         }
-                        if mark_only && paths.is_some_and(|keys| !keys.contains(&hash)) {
+                        if mark_only && paths.is_some_and(|q| !q.keys.contains(id)) {
                             continue;
                         }
                         if index.counts.insert(id.clone(), c.clone()).is_some() {
@@ -217,107 +180,10 @@ impl NamespaceStore {
                 return Err("GC index size limit".into());
             }
             if !mark_only {
-                index.loaded.insert(prefix, (r, page));
+                index.loaded.insert(addr, page);
             }
         }
         Ok(index)
-    }
-
-    pub(super) async fn write_rc(
-        &self,
-        index: &Checkpoint,
-        replaced: &mut BTreeSet<String>,
-    ) -> Result<(Reference, Option<Reference>)> {
-        let (live, pinned): (Vec<_>, Vec<_>) = index
-            .counts
-            .iter()
-            .map(|(id, c)| (id.clone(), c.clone()))
-            .partition(|(_, c)| c.refs > 0);
-        let live = self
-            .write_rc_page(index, vec![0], live, replaced)
-            .await?
-            .ok_or("empty RC root")?;
-        let pinned = self.write_rc_page(index, vec![1], pinned, replaced).await?;
-        Ok((live, pinned))
-    }
-
-    fn write_rc_page<'a>(
-        &'a self,
-        index: &'a Checkpoint,
-        prefix: Vec<u8>,
-        entries: Vec<(Identity, Count)>,
-        replaced: &'a mut BTreeSet<String>,
-    ) -> BoxFuture<'a, Result<Option<Reference>>> {
-        Box::pin(async move {
-            let old = index.loaded.get(&prefix);
-            let mut children = match old {
-                Some((
-                    _,
-                    IndexPage {
-                        rows: Rows::Branch(c),
-                    },
-                )) => c.iter().cloned().collect::<BTreeMap<_, _>>(),
-                _ => BTreeMap::new(),
-            };
-            let rows = if children.is_empty() && entries.len() <= LEAF_ROWS {
-                Rows::Counts(entries)
-            } else {
-                let mut parts: BTreeMap<u8, Vec<_>> = BTreeMap::new();
-                for (id, c) in entries {
-                    let slot = *path(&id).get(prefix.len() - 1).ok_or("RC hash collision")?;
-                    parts.entry(slot).or_default().push((id, c));
-                }
-                let mut shards = Vec::new();
-                for slot in 0..16 {
-                    let mut p = prefix.clone();
-                    p.push(slot);
-                    let loaded = index.loaded.contains_key(&p);
-                    let Some(part) = parts.remove(&slot).or_else(|| loaded.then(Vec::new)) else {
-                        continue;
-                    };
-                    if children.contains_key(&slot) && !loaded {
-                        return Err("unread RC path".into());
-                    }
-                    shards.push((slot, p, part));
-                }
-                // Parallelize only the first hash digit. Each shard has its own
-                // retirement set and only the parent assembles the new root.
-                let width = if prefix.len() == 1 { SHARD_WRITERS } else { 1 };
-                let mut writes = stream::iter(shards)
-                    .map(|(slot, p, part)| async move {
-                        let mut retired = BTreeSet::new();
-                        let child = self.write_rc_page(index, p, part, &mut retired).await?;
-                        Ok::<_, ConnectionError>((slot, child, retired))
-                    })
-                    .buffer_unordered(width);
-                while let Some((slot, child, mut retired)) = writes.try_next().await? {
-                    replaced.append(&mut retired);
-                    match child {
-                        Some(child) => {
-                            children.insert(slot, child);
-                        }
-                        None => {
-                            children.remove(&slot);
-                        }
-                    }
-                }
-                if children.is_empty() {
-                    Rows::Counts(vec![])
-                } else {
-                    Rows::Branch(children.into_iter().collect())
-                }
-            };
-            if let Some((r, page)) = old {
-                if page.rows == rows {
-                    return Ok(Some(r.clone()));
-                }
-                replaced.insert(self.gc_key("rc", r));
-            }
-            if prefix != [0] && matches!(&rows,Rows::Counts(c) if c.is_empty()) {
-                return Ok(None);
-            }
-            Ok(Some(self.put_gc("rc", IndexPage { rows }.encode()?).await?))
-        })
     }
 
     /// Compare COW frontiers. Equal subtrees at this depth require no reads.
@@ -425,7 +291,7 @@ impl NamespaceStore {
         cut: u64,
         limit: usize,
         full: bool,
-        candidates: Option<&BTreeSet<&str>>,
+        candidates: Option<&BTreeMap<String, Reservation>>,
     ) -> Result<Checkpoint> {
         let (gc, _) = self.gc_register().await?;
         if gc.applied > root.gc.floor
@@ -436,7 +302,7 @@ impl NamespaceStore {
             return Err("missing GC delta suffix".into());
         }
         let mut changes = vec![];
-        let mut touched = BTreeSet::new();
+        let mut query = Query::default();
         let mut scan_pins = false;
         for (i, (_, h)) in history.iter().enumerate().rev() {
             if h.generation != root.generation - 1 - i as u64 {
@@ -455,37 +321,55 @@ impl NamespaceStore {
                 .await?;
             scan_pins |= !h.retired_snapshots.is_empty();
             for k in removed.iter().chain(&added) {
-                touched.insert(path(&Identity::Metadata(k.clone())));
+                query.keys.insert(Identity::Metadata(k.clone()));
             }
             for (id, _, _) in &h.packs {
-                touched.insert(path(&Identity::Pack(*id)));
+                query.keys.insert(Identity::Pack(*id));
             }
             for (id, _) in &h.inodes {
-                touched.insert(path(&Identity::Inode(*id)));
+                query.keys.insert(Identity::Inode(*id));
             }
-            if touched.len() > limit {
+            if query.keys.len() > limit {
                 return Err("GC delta size limit".into());
             }
             changes.push((h, removed, added));
         }
-        // Orphan GC authenticates both trees for control page reachability,
-        // but keeps only candidate rows and rows needed to replay the suffix.
-        if let Some(keys) = candidates {
-            for &key in keys {
-                let id = if let Some(id) = self.pack_id(key) {
-                    Identity::Pack(id)
-                } else {
-                    Identity::Metadata(key.to_owned())
-                };
-                touched.insert(path(&id));
+        // RC pages never count themselves. An immutable page is reachable
+        // only along the search path for its first key, at any height. A
+        // root collapse can change its depth but cannot change that key.
+        if let Some(logs) = candidates {
+            for member in logs.values().flat_map(|log| &log.members) {
+                match self
+                    .parse_address(&member.key)
+                    .ok_or("invalid reservation key")?
+                    .0
+                {
+                    Kind::Rc => match &member.rc {
+                        None => query.all_pages = true,
+                        Some(location) => {
+                            if let Some(first) = &location.first {
+                                query.anchors[location.pinned as usize].insert(first.clone());
+                            }
+                        }
+                    },
+                    Kind::Pack => {
+                        query.keys.insert(Identity::Pack(
+                            self.pack_id(&member.key).ok_or("invalid pack")?,
+                        ));
+                    }
+                    Kind::Page | Kind::Value | Kind::Journal => {
+                        query.keys.insert(Identity::Metadata(member.key.clone()));
+                    }
+                    _ => {} // History and release chains are marked separately.
+                }
             }
         }
         let mut index = self
             .read_rc(
                 &gc,
                 limit,
-                (!full).then_some(&touched),
-                scan_pins,
+                (!full).then_some(&query),
+                scan_pins && candidates.is_none(),
                 candidates.is_some(),
             )
             .await?;
@@ -527,7 +411,7 @@ impl NamespaceStore {
         &self,
         root: &Root,
         limit: usize,
-        candidates: Option<&BTreeSet<&str>>,
+        candidates: Option<&BTreeMap<String, Reservation>>,
     ) -> Result<(BTreeSet<String>, BTreeSet<String>)> {
         if self.gc_register().await?.0.pending.is_some() || root.gc.scanning.is_some() {
             return Err("GC root in transition".into());

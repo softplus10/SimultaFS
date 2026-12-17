@@ -51,6 +51,7 @@ fn reserve(v: &Volume, server: &Server, key: &str, batch: &Reservation) {
 
 fn member(key: &str, bytes: &[u8]) -> ReservedObject {
     ReservedObject {
+        rc: None,
         key: key.into(),
         len: bytes.len() as u64,
         hash: Sha256::digest(bytes).into(),

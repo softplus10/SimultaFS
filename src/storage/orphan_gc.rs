@@ -145,11 +145,7 @@ impl NamespaceStore {
             return Ok(report);
         }
         let expired = logs.iter();
-        let names = expired
-            .clone()
-            .flat_map(|(_, log)| log.members.iter().map(|m| m.key.as_str()))
-            .collect();
-        let (adopted, marked) = match self.gc_ownership(&snapshot.root, limit, Some(&names)).await {
+        let (adopted, marked) = match self.gc_ownership(&snapshot.root, limit, Some(&logs)).await {
             Ok(mark) => mark,
             Err(e) => {
                 if self.gc_register().await?.0.revision != checkpoint.revision

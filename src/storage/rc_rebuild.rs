@@ -1,12 +1,12 @@
 //! Private, disk-backed census for exclusive repair. The SQLite primary
-//! keys support bounded ordered reads. Only the existing authenticated
-//! radix pages and their roots are published.
+//! keys support bounded ordered reads. Only authenticated B+Tree pages
+//! and their roots are published.
 use super::*;
 use crate::format::{
-    gc::{Count, Identity, IndexPage, PackStamp, Rows},
+    gc::{Count, Identity, PackStamp},
     snapshot::SnapshotInfo,
 };
-use futures_util::{StreamExt, TryStreamExt, stream};
+
 use rusqlite::{Connection as Db, params};
 use std::sync::Mutex;
 
@@ -30,7 +30,7 @@ impl Rebuild {
                 stamp BLOB, first BLOB, last BLOB, pins INTEGER NOT NULL DEFAULT 0, snapshot BLOB) WITHOUT ROWID;
             CREATE TABLE owners(pack BLOB, inode BLOB, PRIMARY KEY(pack,inode)) WITHOUT ROWID;
             CREATE TABLE visited(epoch BLOB, id BLOB, PRIMARY KEY(epoch,id)) WITHOUT ROWID;
-            CREATE TABLE ordered(path BLOB, id BLOB, value BLOB, PRIMARY KEY(path,id)) WITHOUT ROWID;
+            CREATE TABLE ordered(path BLOB, id BLOB, value BLOB, PRIMARY KEY(path)) WITHOUT ROWID;
             BEGIN")?;
         Ok(Self(Mutex::new(db)))
     }
@@ -176,7 +176,15 @@ impl Rebuild {
             }
         }
         let mut address = vec![u8::from(c.refs == 0)];
-        address.extend(rc::path(&row.id));
+        // Match Identity::Ord exactly, including variable length strings.
+        // Postcard length prefixes would order metadata names by length.
+        let (tag, key): (u8, &[u8]) = match &row.id {
+            Identity::Pack(id) => (0, id),
+            Identity::Inode(id) => (1, id),
+            Identity::Metadata(key) => (2, key.as_bytes()),
+        };
+        address.push(tag);
+        address.extend(key);
         self.0
             .lock()
             .unwrap()
@@ -189,24 +197,47 @@ impl Rebuild {
         Ok(())
     }
 
-    // One lookahead row distinguishes an encodable leaf from a branch.
-    fn read_prefix(&self, prefix: &[u8]) -> Result<Vec<(Identity, Count)>> {
-        let mut end = prefix.to_vec();
-        *end.last_mut().unwrap() += 1;
-        let db = self.0.lock().unwrap();
-        let mut stmt = db.prepare_cached(
-            "SELECT id,value FROM ordered
-            WHERE path>=? AND path<? ORDER BY path,id LIMIT ?",
-        )?;
-        let mut rows = stmt.query(params![prefix, end, rc::LEAF_ROWS + 1])?;
-        let mut items = vec![];
-        while let Some(row) = rows.next()? {
-            items.push((
-                postcard::from_bytes(row.get_ref(0)?.as_blob()?)?,
-                postcard::from_bytes(row.get_ref(1)?.as_blob()?)?,
-            ));
-        }
-        Ok(items)
+    // Fetch a bounded batch and release the SQLite guard before any PUT.
+    fn ordered(&self, pinned: bool) -> impl Iterator<Item = Result<(Identity, Count)>> + '_ {
+        let mut after = vec![u8::from(pinned)];
+        let end = vec![after[0] + 1];
+        let mut buffer = VecDeque::new();
+        let mut done = false;
+        std::iter::from_fn(move || {
+            if let Some(entry) = buffer.pop_front() {
+                return Some(Ok(entry));
+            }
+            if done {
+                return None;
+            }
+            let mut read = || -> Result<()> {
+                let db = self.0.lock().unwrap();
+                let mut stmt = db.prepare_cached(
+                    "SELECT path,id,value FROM ordered
+                     WHERE path>? AND path<? ORDER BY path LIMIT 128",
+                )?;
+                let mut rows = stmt.query(params![after, end])?;
+                while let Some(row) = rows.next()? {
+                    after = row.get(0)?;
+                    buffer.push_back((
+                        postcard::from_bytes(row.get_ref(1)?.as_blob()?)?,
+                        postcard::from_bytes(row.get_ref(2)?.as_blob()?)?,
+                    ));
+                }
+                Ok(())
+            };
+            match read() {
+                Err(e) => {
+                    done = true;
+                    buffer.clear();
+                    Some(Err(e))
+                }
+                Ok(()) => {
+                    done = buffer.len() < 128;
+                    buffer.pop_front().map(Ok)
+                }
+            }
+        })
     }
 }
 
@@ -254,60 +285,15 @@ impl NamespaceStore {
         Ok(())
     }
 
-    fn rebuild_page<'a>(
-        &'a self,
-        db: &'a Rebuild,
-        prefix: Vec<u8>,
-    ) -> BoxFuture<'a, Result<Option<Reference>>> {
-        Box::pin(async move {
-            let mut rows = db.read_prefix(&prefix)?;
-            if rows.is_empty() && prefix != [0] {
-                return Ok(None);
-            }
-            let rows = if rows.len() <= rc::LEAF_ROWS {
-                rows.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-                Rows::Counts(rows)
-            } else {
-                if prefix.len() > 64 {
-                    return Err("RC hash collision".into());
-                }
-                let width = if prefix.len() == 1 {
-                    rc::SHARD_WRITERS
-                } else {
-                    1
-                };
-                let mut children = vec![];
-                let mut writes = stream::iter(0u8..16)
-                    .map(|slot| {
-                        let mut p = prefix.clone();
-                        p.push(slot);
-                        async move {
-                            let child = self.rebuild_page(db, p).await?;
-                            Ok::<_, ConnectionError>((slot, child))
-                        }
-                    })
-                    .buffered(width);
-                // Buffered results preserve the authenticated child order.
-                while let Some((slot, child)) = writes.try_next().await? {
-                    if let Some(child) = child {
-                        children.push((slot, child));
-                    }
-                }
-                Rows::Branch(children)
-            };
-            Ok(Some(self.put_gc("rc", IndexPage { rows }.encode()?).await?))
-        })
-    }
-
     pub(super) async fn rebuild_roots(
         &self,
         db: &Rebuild,
     ) -> Result<(Reference, Option<Reference>)> {
         let live = self
-            .rebuild_page(db, vec![0])
+            .build_rc(false, db.ordered(false))
             .await?
-            .ok_or("missing live root")?;
-        Ok((live, self.rebuild_page(db, vec![1]).await?))
+            .ok_or("missing RC root")?;
+        Ok((live, self.build_rc(true, db.ordered(true)).await?))
     }
 }
 
@@ -345,7 +331,7 @@ mod tests {
         db.check_pins(1).unwrap();
         let row = db.batch(&mut vec![]).unwrap().pop().unwrap();
         db.stage(row, u64::MAX, Some([7; 16])).unwrap();
-        let (identity, count) = db.read_prefix(&[1]).unwrap().pop().unwrap();
+        let (identity, count) = db.ordered(true).next().unwrap().unwrap();
         assert_eq!(identity, pack);
         assert_eq!(count.birth, 100);
         assert_eq!(count.death, Some(u64::MAX));

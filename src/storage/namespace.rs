@@ -95,6 +95,8 @@ mod online_gc;
 mod rc;
 #[path = "rc_rebuild.rs"]
 mod rc_rebuild;
+#[path = "rc_tree.rs"]
+mod rc_tree;
 pub(crate) use online_gc::Census;
 pub(crate) use rc_rebuild::Rebuild;
 #[path = "reservation.rs"]

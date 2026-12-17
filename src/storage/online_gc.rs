@@ -92,7 +92,18 @@ impl NamespaceStore {
             };
             let name = self.gc_key(kind, &reference);
             let bytes = self.seal_gc(&name, &plain)?;
-            let epoch = self.reserve_upload(&name, &bytes).await?;
+            let epoch = if kind == "rc" {
+                use sha2::{Digest, Sha256};
+                self.reserve_member(gc::ReservedObject {
+                    key: name.clone(),
+                    len: bytes.len() as u64,
+                    hash: Sha256::digest(&bytes).into(),
+                    rc: Some(gc::IndexPage::decode(&plain)?.location()),
+                })
+                .await?
+            } else {
+                self.reserve_upload(&name, &bytes).await?
+            };
             if let PutResult::Applied(_) = self.inner.base.put_immutable(&name, bytes).await? {
                 if kind == "releases" {
                     let next = gc::ReleaseJob::decode(&plain)?.next;
