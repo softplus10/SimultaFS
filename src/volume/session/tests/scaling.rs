@@ -1008,3 +1008,43 @@ async fn paged_sparse_append_truncate_and_metadata_do_not_expand_history() {
     assert!(saved.commit().await.is_err());
     assert_eq!(v.load(id).await.unwrap().body.size().unwrap(), end + 520);
 }
+
+#[tokio::test]
+async fn export_paged_losing_view_with_less_memory_than_full_hydration() {
+    use std::{fs, os::unix::fs::FileExt};
+    let server = Server::new();
+    let (v, id) = large(&server).await;
+    let cold = Arc::new(v.cold_view());
+    cold.resources
+        .configure(Limits {
+            memory_bytes: 2 << 20,
+            spool_bytes: 4 << 20,
+        })
+        .unwrap();
+    let mut losing = cold
+        .file(cold.load(id).await.unwrap(), &server.cache)
+        .unwrap();
+    let end = 150 * 128 + 10;
+    losing.resize(end).unwrap();
+    losing.resize(1 << 34).unwrap();
+    losing.write(128 * 128 - 2, b"local").await.unwrap();
+    assert!(matches!(losing.base.body.content, InodeContent::Indexed(_)));
+    let cache = server.cache.clone();
+    let runtime = tokio::runtime::Handle::current();
+    let image = tokio::task::spawn_blocking(move || losing.export_conflict(&runtime, &cache))
+        .await
+        .unwrap()
+        .unwrap();
+    let output = server.cache.join("recovered");
+    export::recover(&cold.master, &cold.fs_id, &image, &output).unwrap();
+    let file = fs::File::open(&output).unwrap();
+    assert_eq!(file.metadata().unwrap().len(), 1 << 34);
+    let mut actual = vec![0; end as usize + 128];
+    file.read_exact_at(&mut actual, 0).unwrap();
+    let mut expected: Vec<u8> = (0..end).map(|i| (i / 128) as u8).collect();
+    expected[128 * 128 - 2..128 * 128 + 3].copy_from_slice(b"local");
+    expected.resize(actual.len(), 0);
+    assert_eq!(actual, expected);
+    fs::remove_file(output).unwrap();
+    fs::remove_file(image).unwrap();
+}

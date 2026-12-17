@@ -138,7 +138,7 @@ impl Volume {
         self.chunk_name(&naming, id, 0)
     }
 
-    async fn index_page(
+    pub(super) async fn index_page(
         &self,
         l: &Loaded,
         c: &Child,

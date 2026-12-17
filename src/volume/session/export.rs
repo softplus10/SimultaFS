@@ -1,6 +1,6 @@
 //! A standalone, sparse image of the losing session. Never refresh its baseline,
 //! publish metadata, or fill the dirty spool while exporting.
-use super::{Error, FileSession, InodeContent, Metadata, Result};
+use super::{Error, FileSession, InodeContent, Metadata, Piece, Result};
 use crate::{
     crypto::{self, SecretKey, encryption, kdf, objects},
     format::header::{Algorithm, Header},
@@ -144,23 +144,69 @@ impl FileSession {
         );
         stream.seal(file, &mut info)?;
 
-        // Successfully prepared conflicts have a hydrated baseline. Walk it
-        // alongside cached ranges, giving the spool priority over every piece.
-        // The visible limit excludes bytes discarded by shrink then re-extend.
+        // A losing edit may still have a paged, pinned baseline. Visit only
+        // its visible leaves, skipping sparse gaps and discarded suffixes.
+        let mut pending = Vec::new();
         let extents = match &self.base.body.content {
             InodeContent::Chunks(chunks) => chunks.extents.as_slice(),
             InodeContent::Inline(_) => &[],
-            InodeContent::Indexed(_) => return Err(Error::Invalid),
+            InodeContent::Indexed(root) => {
+                if let Some(tree) = &root.extents {
+                    pending.push((tree.child.clone(), tree.height));
+                }
+                &[]
+            }
         };
         let limit = self.spool.visible_size().min(self.size);
-        let mut pieces = extents.iter().filter_map(|p| p.clip(0, limit)).peekable();
+        let mut flat = extents.iter().filter_map(|p| p.clip(0, limit));
+        let mut leaf: std::vec::IntoIter<crate::format::file_index::Record> =
+            Vec::new().into_iter();
+        let mut leaf_memory = None;
+        let mut next_piece = async || -> Result<Option<Piece>> {
+            use crate::format::file_index::Page;
+            if let Some(piece) = flat.next() {
+                return Ok(Some(piece));
+            }
+            loop {
+                for entry in leaf.by_ref() {
+                    if let Some(piece) = entry.piece()?.clip(0, limit) {
+                        return Ok(Some(piece));
+                    }
+                }
+                drop(leaf_memory.take());
+                let Some((child, height)) = pending.pop() else {
+                    return Ok(None);
+                };
+                if child.first >= limit {
+                    return Ok(None);
+                }
+                let memory = self
+                    .volume
+                    .resources
+                    .work_memory(u64::from(child.len) * 8 + 1024)?;
+                match self
+                    .volume
+                    .index_page(&self.base, &child, height, &mut Default::default())
+                    .await?
+                {
+                    Page::Branch(children) => {
+                        pending.extend(children.into_iter().rev().map(|c| (c, height - 1)))
+                    }
+                    Page::Leaf(records) => {
+                        leaf_memory = Some(memory);
+                        leaf = records.into_iter();
+                    }
+                }
+            }
+        };
+        let mut current = next_piece().await?;
         let mut cached = self.spool.cached_ranges().iter().copied().peekable();
         let mut frame = Zeroizing::new(Vec::with_capacity(BLOCK + 8 + encryption::TAG_SIZE));
         let mut cursor = 0;
         let mut record = None;
-        while pieces.peek().is_some() || cached.peek().is_some() {
+        while current.is_some() || cached.peek().is_some() {
             let disk_start = cached.peek().map_or(u64::MAX, |r| r.0);
-            let piece_start = pieces.peek().map_or(u64::MAX, |p| p.offset.max(cursor));
+            let piece_start = current.as_ref().map_or(u64::MAX, |p| p.offset.max(cursor));
             if disk_start <= piece_start {
                 let (mut offset, end) = cached.next().unwrap();
                 while offset < end {
@@ -175,10 +221,10 @@ impl FileSession {
                 cursor = end;
                 continue;
             }
-            let piece = pieces.peek().unwrap();
+            let piece = current.as_ref().unwrap();
             let end = piece.offset + u64::from(piece.len);
             if cursor >= end {
-                pieces.next();
+                current = next_piece().await?;
                 record = None;
                 continue;
             }
