@@ -57,4 +57,4 @@ can reclaim late arrivals.
 ## Compatibility
 
 Header v17/inode v16 require a fresh volume. Directory payload v1/v2 and file-index
-payloads retain their encodings; directory page v2 and namespace v13 require the new client.
+payloads retain their encodings; directory page v2 and namespace v14 require the new client.

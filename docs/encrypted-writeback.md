@@ -3,7 +3,7 @@
 The optional client disk queue acknowledges eligible local changes after an
 encrypted, FULL-synchronous SQLite WAL commit. Namespace publication runs in the
 background through the existing root CAS. This is separate from the gateway's
-cache. Header v17 requires inode v16 and namespace v13. Journal protocol 4
+cache. Header v17 requires inode v16 and namespace v14. Journal protocol 4
 stores the inputs needed to regenerate deferred release pages. Drain the
 previous client before exporting an older volume. Start with a fresh queue.
 

@@ -137,7 +137,7 @@ Data pack: independently encrypted records, each nonce | ciphertext | tag
 Directory payload: name -> child inode id/kind (inline or directory index)
 ```
 
-The v17 header requires namespace v13 with canonical embedded revisions and GC state;
+The v17 header requires namespace v14 with canonical embedded revisions and GC state;
 directory payload encodings are unchanged. Inode v1–v15 and file-index pages
 v1–v4 are rejected. Existing volumes require explicit offline conversion,
 recreation, or export/import using separate old and new clients. The filesystem

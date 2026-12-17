@@ -1,6 +1,6 @@
 # Online garbage collection
 
-Header v17 and namespace v13 require fresh volumes. All clients must use the
+Header v17 and namespace v14 require fresh volumes. All clients must use the
 new protocol. Inode v16, file-index v5 and snapshot catalog v4 are unchanged.
 The GC state and the namespace AEAD version have changed. No in-place upgrade
 or changes to existing Drive volumes are included.
@@ -28,8 +28,12 @@ Only committed remote state participates. A shared last-collection timestamp
 suppresses redundant polls. Use `format --gc-interval-seconds N
 --gc-retention-seconds N --gc-max-objects N` to set the encrypted policy.
 An interval of zero disables automatic collection. Default retention is 24
-hours. Each used-object scan advances the upload epoch. Standalone orphan
-collection can advance it after one hour. WAL publication reserves at flush. Inspect policy with `inspect --verify`. To change policy stop all mounts and collectors,
+hours. The upload clock is independent of the poll interval. Either collector
+can rotate the epoch when it is at least one hour old. A delayed scan advances
+at most one step. Newly issued IDs use `current_epoch`. A first publication
+can include uploads from any epoch in `(closed_epoch, current_epoch]`. The
+previous epoch remains open for a full interval after rotation. WAL
+publication reserves at flush. Inspect policy with `inspect --verify`. To change policy stop all mounts and collectors,
 run `set-gc-policy --offline` with the selected `--interval-seconds`,
 `--retention-seconds` or `--max-objects`, and remount.
 
@@ -53,8 +57,8 @@ pass. Use offline inspection for a full inventory.
    predecessor, pack gains and losses, final inode link counts, snapshot
    releases and deferred jobs. The delta takes effect at the **next**
    generation. Control-only CAS updates leave the content clock unchanged.
-3. A namespace CAS raises the snapshot floor to the captured generation and
-   advances the upload epoch and records a durable scan. The scan fixes the catalog, tree and delta head.
+3. A namespace CAS raises the snapshot floor to the captured generation,
+   rotates the upload epoch if due and records a durable scan. The scan fixes the catalog, tree and delta head.
    Writers can append during GC. A rebased snapshot must still satisfy the
    floor using its original source generation.
 4. Starting at the GC register's applied generation, process deltas through
@@ -72,10 +76,12 @@ pass. Use offline inspection for a full inventory.
    generation, orphan cleanup progress, scan ID and queue of exact physical keys together. Close the
    matching scan in the namespace register. Any collector can resume this
    step. Drain the queue idempotently and advance the cleaned generation
-   by CAS after all deletions succeed.
-7. Orphan GC lists logs and reads only cohorts below `current_epoch`. It marks the
+   by CAS after all queued deletions succeed. Physical keys in open epochs
+   stay covered by their reservation logs. Even with retention set to zero,
+   run orphan collection after closure to remove those objects.
+7. Orphan GC lists logs and reads only cohorts through `closed_epoch`. It marks the
    live and snapshot-only trees and unconsumed suffix. It checks the
-   current epoch, active scan, GC revision and pending queue. Ordinary content
+   closed epoch, active scan, GC revision and pending queue. Ordinary content
    commits can continue. Mismatched members and their logs remain available
    for inspection while other candidates proceed.
 

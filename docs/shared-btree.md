@@ -5,7 +5,7 @@ Directory names, file extents/version ranges and the global metadata map use
 merges, empty-node removal and root collapse. Each tree keeps its own records,
 authenticated child summaries, codec, naming key and encryption owner.
 
-Header v17 requires namespace v13 and directory page v2. Earlier headers are
+Header v17 requires namespace v14 and directory page v2. Earlier headers are
 rejected. These changes target fresh experimental volumes; there is no in-place
 migration. Header v17 requires inode v16. File-index page v5, directory root v2 and snapshot catalog
 v4 retain their encodings. The existing Drive volume is not converted.

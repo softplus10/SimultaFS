@@ -30,11 +30,20 @@ Neither job can infer ownership from age or a successful PUT alone.
    committed, abandoned and never-uploaded members. A commit receipt for one
    member cannot release the entire log.
 
-R stores one monotonically increasing `current_epoch`, starting at 1.
-Every smaller epoch is closed. Used-object GC increments this value when
-capturing its scan. A standalone orphan pass can advance the epoch after
-one hour. Both use a root CAS **before** deciding what was
-abandoned. A writer that wins first is reflected in the root GC must read.
+R starts with `current_epoch = 1` and `closed_epoch = 0`. A new address uses
+the current epoch. A root CAS can publish a batch spanning both open epochs.
+For example, after rotation to 8 with 6 closed, uploads from 7 and 8 can
+commit together. The next rotation closes 7. Recheck the oldest dependency,
+including the tail of each release job, and the newest grant against the
+CAS base. Resolve an uncertain previous commit before enforcing closure.
+
+When the current epoch is at least an hour old, the next mutating used or
+orphan scan can advance it by one and close through the previous epoch's
+predecessor. The namespace CAS sets the new start time to the sampled time.
+An overdue scan never skips the grace interval. Dry runs do not rotate.
+An exclusive offline sweep closes all prior epochs before removing their logs.
+
+A writer that wins first is reflected in the root GC must read.
 If GC wins first, the old ETag fails. Every attempt, including a rebase, checks
 the epoch of each proposed first publication against its CAS base. Discard
 expired preparations and reserve fresh IDs for replacement uploads. Resolve an
@@ -52,7 +61,7 @@ ordering of log, members and root.
 ## Publication and compaction
 
 The namespace register R names the delta head, GC floor, active scan and
-current epoch. A separate register G names both RC trees and the pending deletion
+current and closed epochs. A separate register G names both RC trees and the pending deletion
 queue. Its generations satisfy `cleaned <= applied <= floor <= current`. Each winning delta identifies its root
 generation and predecessor. Two contenders for the same generation can produce
 different objects. Follow only the chain selected by the root. Account for every
@@ -143,9 +152,13 @@ queue with one CAS. The proposal depends on the G revision read before
 rechecking the R scan. Even an idle scan changes that revision before closing
 R. This prevents a stalled installer from publishing after orphan GC resumes.
 A restart seeing the same installed scan closes R without replaying drops.
-A zero row without pins hands off to the queue in this CAS. It names exact
-physical keys for dead packs, metadata, consumed deltas, completed jobs,
-the scan and replaced RC pages. Shared pages stay reachable. G itself is
+A zero row without pins leaves the index in this CAS. Closed objects go
+to the queue by exact physical key. A WAL binding goes to the queue as a
+logical key for a checked namespace CAS. Open physical objects, including
+replaced RC pages and the scan record, still have their original reservation
+logs because orphan GC ignores open cohorts. They remain create-only until
+orphan collection can delete them after closure. This also prevents a
+delayed DELETE from targeting a reused address within the same epoch. Shared pages stay reachable. G itself is
 overwritten in place. Successful DELETEs can be repeated. Only acknowledgment
 of the same queue advances cleaned and clears pending. Reservation logs
 cover abandoned preparations and interrupted cleanup of queue pages.
@@ -158,7 +171,7 @@ and publication, without promising indefinite reader lifetime.
 
 Capture R after epoch closure. Defer under a scan or pending queue. List
 reservations and authenticate the epoch group before reading any log. Before
-deletion verify that the current epoch and GC revision are unchanged.
+deletion verify that the closed epoch and GC revision are unchanged.
 Ordinary commits can advance the namespace ETag. The epoch fence prevents
 new first publications of expired keys. Later sharing requires an existing
 positive source that was already protected at capture. An active scan or
@@ -193,16 +206,20 @@ Other members can proceed. Authentication and transport errors abort the pass.
 For `B` actual upload batches, add `B` log PUTs and eventually `B` log DELETEs.
 Each batch adds one ordered PUT before its payloads. For `N` listed logs
 and `C` closed logs a scan costs about `ceil(N / 1000)` LISTs (at least one)
-and `C` log GETs. Current groups are skipped before GET. The default
+and `C` log GETs. Both open groups are skipped before GET. The default
 100,000-member budget covers decoded closed members. A completed scan
 records `cleaned_epoch` in G. Late logs below this watermark remain eligible
 on subsequent passes. A watermark never authorizes a write or a deletion.
 
-At one batch per second and one successful scan every 300 seconds, about
-300 new logs close per scan. With no backlog and a short scan, that is one
-LIST and 300 log GETs, plus the cost of checking candidates, reading both RC
-trees and the delta suffix, and deleting objects. This is a request estimate,
-not a latency measurement.
+At one batch per second and a scan every 300 seconds, about 3,600 logs
+close at each hourly rotation. Just before a steady-state rotation there can
+be 7,200 logs across the two open epochs. After rotation, about eight LISTs
+and 3,600 log GETs are needed if the backend returns 1,000 keys per page.
+Intermediate scans still list the open groups but issue no log GETs for
+them. Add any backlog, candidate reads, RC tree and history reads and
+deletion requests. Size the member budget for a full closing epoch. For
+example, 28 members per second for an hour exceeds the 100,000-member
+default. These are request estimates.
 
 ### Local MinIO measurements
 

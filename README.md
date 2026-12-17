@@ -201,13 +201,13 @@ The current storage schema intentionally breaks compatibility with previous volu
 - Header `SMTFSHDR` / `SMTFSCFG` v17 ([header-format.md](docs/header-format.md))
 - Inode `SMTFSINO` / `SMTFSINB` v16 and data-chunk / pack-record v2 ([object-format.md](docs/object-format.md), [data-packs.md](docs/data-packs.md))
 - Directory payload `SMTFSDIR` v1/v2 and directory page `SMTFSDPG` v2 ([directory-index.md](docs/directory-index.md))
-- Namespace root/B+Tree pages v13 ([atomic-namespace.md](docs/atomic-namespace.md))
+- Namespace root/B+Tree pages v14 ([atomic-namespace.md](docs/atomic-namespace.md))
 - File index page `SMTFSFPG` v5 ([file-index.md](docs/file-index.md))
 - Snapshot catalog `SMTFSSCT` / `SMTFSSCO` v4 ([offline-snapshots.md](docs/offline-snapshots.md))
 
 Filenames are fixed as UTF-8 (1–255 bytes) and inode kinds are fixed to regular
 files, directories and symlinks (no FIFO/socket/device `mknod` kinds). Earlier
-experimental versions (header v1–v16, inode v1–v15, namespace v1–v12,
+experimental versions (header v1–v16, inode v1–v15, namespace v1–v13,
 file-index v1–v4, snapshot catalog v1–v3) remain rejected. Future format additions should prefer
 forward-compatible `Extension` records, new algorithm IDs, versioned frames or
 separate reserved object namespaces, and any breaking version bump requires a

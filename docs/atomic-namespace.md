@@ -1,6 +1,6 @@
 # Atomic namespace (breaking format)
 
-Header v17 requires inode v16 and namespace v13. All writers use the same
+Header v17 requires inode v16 and namespace v14. All writers use the same
 [batch reservation and GC protocol](design/reservation-gc.md).
 Older volumes and clients are rejected. There is no compatibility mode or in-place
 migration. Export a volume with its old client and import into a separately created
@@ -29,7 +29,7 @@ Do not deploy this format over the existing Drive volume.
    This CAS is the operation's linearization point. Preparatory uploads are never
    namespace commits. No inode or root-directory lease is acquired.
 5. If another root wins, validate the complete read set, the GC floor and
-   the current epoch against that root. Reuse
+   the open epoch range against that root. Reuse
    the staged changes and prepared COW subtrees whose base revisions are unchanged; otherwise retry the
    complete online operation against a fresh snapshot. Offline scans fail on a
    conflict instead of rerunning. Conditional staged revision checks are local
@@ -72,9 +72,10 @@ Root and B+Tree pages use the volume AEAD and an HKDF-SHA256 key with filesystem
 salt and purpose `SimultaFS/v1/namespace`. AAD binds the namespace schema,
 filesystem ID, physical object name, algorithm and nonce. Canonical Postcard frames
 are `SMTFSNSE`/`SMTFSNPE` for encrypted envelopes and `SMTFSNSR`/`SMTFSNSP`
-for plaintext payloads, all version 13. Root payload contains a u64 generation,
+for plaintext payloads, all version 14. Root payload contains a u64 generation,
 optional page reference, recent (epoch, history UUID) receipts and encrypted GC state. This includes
-the delta head, scan checkpoint, control revision, current upload epoch and GC floor.
+the delta head, scan checkpoint, control revision, current and closed upload epochs,
+start time of the current epoch and GC floor.
 The independent encrypted GC register binds both RC trees, applied and cleaned
 generations, cleaned upload epoch, completed scan ID, revision and deletion queue in one CAS.
 The GC register uses a version 1 `SMTFSGRG` payload inside a name-bound
@@ -88,7 +89,7 @@ Larger values and zero-length generic records use external revisions. Cache miss
 resolve embedded bytes from the exact pinned tree; they never assume a duplicate
 object exists. Preupload records compact values locally and uploads only spills.
 GC marks external objects only for external entries, while retaining all referenced
-pages from live/snapshot roots. Header v17/namespace v13 reject incompatible clients.
+pages from live/snapshot roots. Header v17/namespace v14 reject incompatible clients.
 Pages are sorted leaves of logical-key/revision pairs
 or sorted branches of first/last key bounds, child height and page references.
 Inode routes sort by stable birth-group/ID rather than hashed keys. Child ranges,
