@@ -197,15 +197,7 @@ fn capabilities_rejects_ignored_create_condition_and_attempts_cleanup() {
 
 #[test]
 fn capabilities_does_not_delete_after_create_conflict() {
-    let (output, requests) = run_s3(
-        "capabilities",
-        &[
-            "200 OK",
-            "412 Precondition Failed",
-            // The SDK transport checks whether a retry wrote identical bytes.
-            "200 OK\r\nETag: \"existing\"",
-        ],
-    );
+    let (output, requests) = run_s3("capabilities", &["200 OK", "412 Precondition Failed"]);
     assert!(!output.status.success());
     let error = String::from_utf8_lossy(&output.stderr);
     assert!(error.contains("probe key already exists"), "{error}");

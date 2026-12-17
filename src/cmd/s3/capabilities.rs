@@ -14,7 +14,6 @@ pub(super) async fn check(c: &Connection, prefix: &str) -> Result<(), Connection
 
     let id = u128::from_le_bytes(crypto::random_array()?);
     let key = format!("{prefix}simultafs-probe-{id:032x}");
-    // The transport treats identical bytes after a conflict as a retried success.
     let original = crypto::random_array::<16>()?;
     let first = match c.put_data(&key, original.to_vec(), None).await {
         Ok(PutResult::Applied(etag)) => etag,
