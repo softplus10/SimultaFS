@@ -27,6 +27,10 @@ pub(crate) struct Packing {
     target_bytes: usize,
 }
 impl Packing {
+    fn full(self, count: usize, bytes: usize, next: usize) -> bool {
+        count != 0 && (count >= self.max_items || bytes + next > self.target_bytes - FRAME_RESERVE)
+    }
+
     pub const fn new(max_items: usize, target_bytes: usize) -> Self {
         assert!(max_items >= 2 && max_items <= MAX_ITEMS);
         assert!(target_bytes > FRAME_RESERVE && target_bytes <= MAX_BYTES);
@@ -227,7 +231,7 @@ fn groups<T>(
         if weight > MAX_BYTES - FRAME_RESERVE {
             return Err(FormatError::TooLarge);
         }
-        if !current.is_empty() && (bytes + weight > cap || current.len() >= packing.max_items) {
+        if packing.full(current.len(), bytes, weight) {
             result.push(std::mem::take(&mut current));
             bytes = 0;
         }
@@ -378,19 +382,98 @@ impl<'a, S: Spec, B: Store<S>> Engine<'a, S, B> {
         entries: Vec<S::Entry>,
         writes: &mut B::Writes,
     ) -> Result<Finished<S>, B::Error> {
-        if entries.windows(2).any(|v| S::key(&v[0]) >= S::key(&v[1])) {
-            return Err(self.store.invalid("tree entry order"));
+        self.build_sorted(entries.into_iter().map(Ok), writes).await
+    }
+
+    /// Consume an ordered, fallible cursor. Only the current leaf and one
+    /// group of child summaries per level survive between batches. A late
+    /// error can leave staged pages, but never returns a publishable root.
+    pub async fn build_sorted(
+        &self,
+        entries: impl Iterator<Item = Result<S::Entry, B::Error>> + Send,
+        writes: &mut B::Writes,
+    ) -> Result<Finished<S>, B::Error> {
+        let mut levels = Vec::new();
+        let mut leaf = Vec::new();
+        let mut bytes = 0;
+        for entry in entries {
+            let entry = entry?;
+            if leaf
+                .last()
+                .is_some_and(|last| S::key(last) >= S::key(&entry))
+            {
+                return Err(self.store.invalid("tree entry order"));
+            }
+            let weight = encoded_size(&entry)?;
+            if weight > MAX_BYTES - FRAME_RESERVE {
+                return Err(self.store.too_large());
+            }
+            if S::PACKING.full(leaf.len(), bytes, weight) {
+                self.push_bulk(S::leaf(std::mem::take(&mut leaf)), 0, &mut levels, writes)
+                    .await?;
+                bytes = 0;
+            }
+            leaf.push(entry);
+            bytes += weight;
         }
-        let nodes = self.leaves(entries, false)?;
-        self.finish_mode(
-            Edit {
-                nodes,
-                retired: Vec::new(),
-            },
-            writes,
-            false,
-        )
-        .await
+        if !leaf.is_empty() {
+            self.push_bulk(S::leaf(leaf), 0, &mut levels, writes)
+                .await?;
+        }
+        let mut height = 0;
+        while height < levels.len() {
+            let (mut group, _) = std::mem::take(&mut levels[height]);
+            // Only the top level can elide a singleton. Lower levels need
+            // their wrapper so all paths have the same height.
+            if height + 1 == levels.len() && group.len() == 1 {
+                return Ok(Finished {
+                    root: Some(Root {
+                        child: group.pop().unwrap(),
+                        height: height as u8,
+                    }),
+                    retired: vec![],
+                });
+            }
+            height += 1;
+            self.push_bulk(S::branch(group), height, &mut levels, writes)
+                .await?;
+        }
+        Ok(Finished {
+            root: None,
+            retired: vec![],
+        })
+    }
+
+    async fn push_bulk(
+        &self,
+        mut page: S::Page,
+        mut height: usize,
+        levels: &mut Vec<(Vec<S::Child>, usize)>,
+        writes: &mut B::Writes,
+    ) -> Result<(), B::Error> {
+        loop {
+            if height > MAX_HEIGHT as usize {
+                return Err(self.store.too_large());
+            }
+            let node = self.draft(page, height as u8, None)?;
+            self.upload(&node, writes).await?;
+            if levels.len() == height {
+                levels.push(Default::default());
+            }
+            let (group, bytes) = &mut levels[height];
+            let weight = encoded_size(&node.child)?;
+            if weight > MAX_BYTES - FRAME_RESERVE {
+                return Err(self.store.too_large());
+            }
+            if !S::PACKING.full(group.len(), *bytes, weight) {
+                group.push(node.child.clone());
+                *bytes += weight;
+                return Ok(());
+            }
+            page = S::branch(std::mem::replace(group, vec![node.child.clone()]));
+            *bytes = weight;
+            height += 1;
+        }
     }
     pub async fn finish(
         &self,
