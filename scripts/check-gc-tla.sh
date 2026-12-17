@@ -78,6 +78,12 @@ run_check SplitOrphan SkipPeerCAS Intact
 run_check SplitOrphan IgnoreEpoch Intact
 run_check SplitOrphan CloseDuringScan Intact
 run_check WalReservation
-run_check WalReservation Unpinned Replayable
-run_check WalReservation IgnoreHold Replayable
-run_check WalReservation EarlyRelease Replayable
+run_check WalReservation EarlyDrop Replayable
+run_check WalReservation Stale Fenced
+run_check WalReservation IgnoreLedger Replayable
+run_check EpochCollision
+run_check EpochCollision Overwrite Intact
+run_check EpochCollision Adopt Intact
+run_check EpochCollision AliasEpoch Intact
+run_check EpochCollision EarlyRetire Intact
+run_check EpochCollision StaleCAS Intact
