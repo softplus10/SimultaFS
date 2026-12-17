@@ -517,3 +517,22 @@ fn rejects_header_v10_before_opening_larger_embedded_revisions() {
         Err(FormatError::UnsupportedVersion(10))
     );
 }
+
+#[test]
+fn gc_policy_reads_the_old_u32_wire_encoding_and_roundtrips_u64() {
+    let mut policy = GcPolicy::DEFAULT;
+    for old in [1_u32, 127, 128, 1_000_000, u32::MAX] {
+        let bytes =
+            postcard::to_allocvec(&(policy.interval_seconds, policy.retention_seconds, old))
+                .unwrap();
+        policy.max_objects = old.into();
+        assert_eq!(postcard::from_bytes::<GcPolicy>(&bytes).unwrap(), policy);
+        assert_eq!(postcard::to_allocvec(&policy).unwrap(), bytes);
+    }
+    let mut value = config();
+    value.gc.max_objects = u64::MAX;
+    assert_eq!(
+        ProtectedConfig::decode(&value.encode().unwrap()).unwrap(),
+        value
+    );
+}

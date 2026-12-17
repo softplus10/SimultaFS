@@ -1897,40 +1897,128 @@ async fn multipart_pack_survives_cold_open_and_scrub() {
     let c = connection();
     let prefix = prefix();
     let full = std::env::var_os("SIMULTAFS_TEST_8GIB_PACK").is_some();
-    let count:usize = if full {1024} else {10};
+    let count: usize = if full { 1024 } else { 10 };
     let chunk = 8 << 20;
     let size = count * chunk;
-    let volume = Volume::format(c.clone(),prefix.clone(),b"multipart",WriterPolicy {
-        pack_size:size,chunk_size:chunk,parallelism:2
-    }).await.unwrap();
-    volume.resources.configure(Limits{memory_bytes:192 <<20,spool_bytes:2 * size as u64+(1<<20)}).unwrap();
-    let inode = volume.create(volume.root,"packed",inode::FILE).await.unwrap();
-    let id=inode.body.id;
-    let cache=std::env::temp_dir().join(format!("simultafs-multipart-{}",std::process::id()));
-    let mut file=volume.file(inode,&cache).unwrap();
-    let mut block=vec![0u8;chunk];
+    let volume = Volume::format(
+        c.clone(),
+        prefix.clone(),
+        b"multipart",
+        WriterPolicy {
+            pack_size: size,
+            chunk_size: chunk,
+            parallelism: 2,
+        },
+    )
+    .await
+    .unwrap();
+    volume
+        .resources
+        .configure(Limits {
+            memory_bytes: 192 << 20,
+            spool_bytes: 2 * size as u64 + (1 << 20),
+        })
+        .unwrap();
+    let inode = volume
+        .create(volume.root, "packed", inode::FILE)
+        .await
+        .unwrap();
+    let id = inode.body.id;
+    let cache = std::env::temp_dir().join(format!("simultafs-multipart-{}", std::process::id()));
+    let mut file = volume.file(inode, &cache).unwrap();
+    let mut block = vec![0u8; chunk];
     for i in 0..count {
         block.fill((i % 251) as u8);
-        file.write((i*chunk) as u64,&block).await.unwrap();
-        if (i+1)%128==0 {eprintln!("sealed {} MiB", (i+1)*8);}
+        file.write((i * chunk) as u64, &block).await.unwrap();
+        if (i + 1) % 128 == 0 {
+            eprintln!("sealed {} MiB", (i + 1) * 8);
+        }
     }
     file.commit().await.unwrap();
     drop(file);
     drop(volume);
-    let listing=c.list_page(&format!("{prefix}packs/"),None).await.unwrap();
-    assert_eq!(listing.objects.len(),1);
-    let payload=&listing.objects[0];
-    assert!(payload.size>size as u64 && payload.size<=size as u64+count as u64*40);
-    eprintln!("one physical pack, {} ciphertext bytes",payload.size);
-    let reopened=Volume::open(c,prefix,b"multipart",None,WriterPolicy::default()).await.unwrap();
-    let mut file=reopened.file(reopened.load(id).await.unwrap(),&cache).unwrap();
-    for i in [0,count/2-1,count/2,count-1] {
-        assert_eq!(file.read((i*chunk+1) as u64,64).await.unwrap(),[(i%251) as u8;64]);
+    let listing = c.list_page(&format!("{prefix}packs/"), None).await.unwrap();
+    assert_eq!(listing.objects.len(), 1);
+    let payload = &listing.objects[0];
+    assert!(payload.size > size as u64 && payload.size <= size as u64 + count as u64 * 40);
+    eprintln!("one physical pack, {} ciphertext bytes", payload.size);
+    let reopened = Volume::open(c, prefix, b"multipart", None, WriterPolicy::default())
+        .await
+        .unwrap();
+    let mut file = reopened
+        .file(reopened.load(id).await.unwrap(), &cache)
+        .unwrap();
+    for i in [0, count / 2 - 1, count / 2, count - 1] {
+        assert_eq!(
+            file.read((i * chunk + 1) as u64, 64).await.unwrap(),
+            [(i % 251) as u8; 64]
+        );
     }
     drop(file);
-    let scrub=reopened.scrub(Default::default()).await.unwrap();
-    assert_eq!((scrub.checked_packs,scrub.checked_records,scrub.checked_bytes),(1,count,size as u128));
-    assert_eq!(reopened.fsck(Default::default()).await.unwrap().issues_found(),0);
-    assert_eq!(reopened.collect_garbage(Default::default()).await.unwrap().unreferenced_objects,0);
+    let scrub = reopened.scrub(Default::default()).await.unwrap();
+    assert_eq!(
+        (
+            scrub.checked_packs,
+            scrub.checked_records,
+            scrub.checked_bytes
+        ),
+        (1, count, size as u128)
+    );
+    assert_eq!(
+        reopened
+            .fsck(Default::default())
+            .await
+            .unwrap()
+            .issues_found(),
+        0
+    );
+    assert_eq!(
+        reopened
+            .collect_garbage(Default::default())
+            .await
+            .unwrap()
+            .unreferenced_objects,
+        0
+    );
     std::fs::remove_dir(cache).unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable real S3/MinIO bucket with conditional multipart completion"]
+async fn multipart_pack_rejects_collisions_and_invalid_scratch_data() {
+    use sha2::{Digest, Sha256};
+    use simultafs::storage::ObjectStore;
+    use std::io::Write;
+    let c = connection();
+    let key = format!("{}fixture", prefix());
+    let scratch = || {
+        let path = std::env::temp_dir().join(format!(
+            "simultafs-part-{}",
+            uuid::Uuid::from_bytes(crypto::random_uuid().unwrap())
+        ));
+        let mut f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        std::fs::remove_file(path).unwrap();
+        f.write_all(b"pack").unwrap();
+        f
+    };
+    let digest: [u8; 32] = Sha256::digest(b"pack").into();
+    assert!(c.put_data_file(&key, scratch(), 4, [0; 32]).await.is_err());
+    assert!(c.get(&key, 4).await.unwrap().is_none());
+    assert!(matches!(
+        c.put_data(&key, b"old".to_vec(), None).await.unwrap(),
+        PutResult::Applied(_)
+    ));
+    assert!(matches!(
+        c.put_data_file(&key, scratch(), 4, digest).await.unwrap(),
+        PutResult::Conflict
+    ));
+    assert_eq!(c.get(&key, 4).await.unwrap().unwrap().bytes, b"old");
+    let expected: [u8; 32] = Sha256::digest(b"old").into();
+    assert_eq!(c.data_digest(&key, 3).await.unwrap(), Some(expected));
+    assert!(c.data_digest(&key, 4).await.is_err());
 }

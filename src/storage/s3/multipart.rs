@@ -50,6 +50,7 @@ impl Connection {
         key: &str,
         mut file: File,
         len: u64,
+        expected_digest: [u8; 32],
     ) -> Result<PutResult, ConnectionError> {
         if file.metadata()?.len() != len
             || len == 0
@@ -69,15 +70,18 @@ impl Connection {
         let id = upload.upload_id().ok_or("missing multipart upload ID")?;
         let result: Result<PutResult, ConnectionError> = async {
             let mut parts = Vec::new();
+            let mut hash = Sha256::new();
             let mut offset = 0;
             while offset < len {
                 let n = (len - offset).min(PART_BYTES as u64) as usize;
-                let (source, bytes) = tokio::task::spawn_blocking(move || {
+                let (source, bytes, updated) = tokio::task::spawn_blocking(move || {
                     let mut bytes = vec![0; n];
                     file.read_exact_at(&mut bytes, offset)?;
-                    Ok::<_, std::io::Error>((file, bytes))
+                    hash.update(&bytes);
+                    Ok::<_, std::io::Error>((file, bytes, hash))
                 })
                 .await??;
+                hash = updated;
                 file = source;
                 let number = i32::try_from(parts.len() + 1)?;
                 let part = self
@@ -97,6 +101,11 @@ impl Connection {
                         .build(),
                 );
                 offset += n as u64;
+            }
+            // Do not complete an object whose scratch file no longer matches
+            // the immutable reservation that preceded the upload.
+            if <[u8; 32]>::from(hash.finalize()) != expected_digest {
+                return Err("multipart scratch file digest mismatch".into());
             }
             let completed = CompletedMultipartUpload::builder()
                 .set_parts(Some(parts))

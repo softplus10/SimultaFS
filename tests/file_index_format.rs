@@ -134,3 +134,28 @@ fn slice_index_records_validate_source_bounds_and_reject_old_pages() {
         ))
     ));
 }
+
+#[test]
+fn record_positions_above_four_gib_roundtrip_without_truncation() {
+    let mut record = Record {
+        start: 0,
+        end: 4096,
+        value: Value::Extent {
+            object: [7; 16],
+            record_offset: (1 << 32) + 120,
+            chunk_offset: 0,
+            chunk_len: 4096,
+            data: simultafs::format::inode::DataContext {
+                id: [1; 16],
+                key: [2; 32],
+            },
+            lifetime: Default::default(),
+        },
+    };
+    let page = Page::Leaf(vec![record.clone()]);
+    assert_eq!(Page::decode(&page.encode().unwrap()).unwrap(), page);
+    if let Value::Extent { record_offset, .. } = &mut record.value {
+        *record_offset = u64::MAX;
+    }
+    assert!(Page::Leaf(vec![record]).encode().is_err());
+}

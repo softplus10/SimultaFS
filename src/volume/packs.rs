@@ -297,12 +297,18 @@ impl PackWriter {
                 let name = volume.data_name(&pack.id);
                 if let Some(spill) = pack.spill {
                     let len = pack.encoded_bytes;
+                    let digest: [u8; 32] = spill.hash.finalize().into();
                     let result = if len <= crate::storage::s3::PART_BYTES as u64 {
                         let file = spill.file;
                         let bytes = tokio::task::spawn_blocking(move || {
                             use std::os::unix::fs::FileExt;
                             let mut bytes = vec![0; len as usize];
                             file.read_exact_at(&mut bytes, 0)?;
+                            if <[u8; 32]>::from(Sha256::digest(&bytes)) != digest {
+                                return Err(std::io::Error::other(
+                                    "pack scratch file digest mismatch",
+                                ));
+                            }
                             Ok::<_, std::io::Error>(bytes)
                         })
                         .await??;
@@ -310,12 +316,14 @@ impl PackWriter {
                     } else {
                         volume
                             .store
-                            .put_data_file(&name, spill.file, len, spill.hash.finalize().into())
+                            .put_data_file(&name, spill.file, len, digest)
                             .await?
                     };
                     return match result {
                         PutResult::Applied(_) => Ok(()),
-                        PutResult::Conflict => Err(Error::Conflict),
+                        PutResult::Conflict => {
+                            Err(Error::Other("immutable UUID pack collision".into()))
+                        }
                     };
                 }
                 let fs = volume.fs_id;

@@ -232,9 +232,9 @@ impl ObjectStore for Connection {
         key: &'a str,
         file: std::fs::File,
         len: u64,
-        _hash: [u8; 32],
+        hash: [u8; 32],
     ) -> BoxFuture<'a, Result<PutResult, ConnectionError>> {
-        Box::pin(self.multipart_pack(key, file, len))
+        Box::pin(self.multipart_pack(key, file, len, hash))
     }
     fn data_digest<'a>(
         &'a self,
