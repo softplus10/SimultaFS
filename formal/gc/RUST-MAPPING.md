@@ -23,6 +23,8 @@ can stop between any two durable transitions. Recovery uses those same steps.
 | EpochCollision Reserve, Put | The reversible physical address binds type, epoch and object identity. The authenticated batch precedes create-only upload. A collision never grants authority over the existing bytes. |
 | EpochCollision Advance, Commit, Retry | A due R CAS issues the next epoch and closes through the predecessor of the old current epoch. Scans between ticks preserve both boundaries. Resolve an uncertain previous CAS before checking first publications against the new R. Old live references remain valid. |
 | EpochCollision Retire, Select, Delete | G can retire an open object logically. Leave its reservation intact until the epoch closes and exclude it from physical deletion. Repeated stale DELETEs are confined to that cohort, including when a later writer draws the same UUID. |
+| PackRetry Publish, Resolve | `NamespaceStore::commit` resolves a lost CAS reply before reporting `UploadEpochExpired`. The queue preserves this reason across replies. An unresolved outcome or a stale inode never authorizes replacement. |
+| PackRetry Reserve, Upload | `FileSession` handles definitive expiry within its bounded commit loop. `UploadPipeline::discard_expired` drops staged records through the closed epoch. `seal_gaps` reads their remaining ranges from the spool and the pack writer reserves new addresses before PUT. Committed extents, open grants and local WAL IDs stay intact. |
 | WalReservation Prepare, Put, Crash | Keep encrypted local bytes through publication. A retry can bind them to a new epoch without changing the logical identity. |
 | WalReservation Commit, Ack, Sweep | Read the remote ledger before replay. The remote CAS covers the new physical binding and ledger together. Only then may the cache discard the local record. |
 | WalRetirement ReadR, CheckG, DeleteCAS | gc_resume captures an R transaction, verifies the exact manifest is still pending in G and requires an unchanged root before dropping a journal binding. gc_forget_seals runs only after G acknowledges the manifest. |
@@ -52,6 +54,13 @@ can still leak. The other projections use symbolic unique keys to isolate GC.
 | WalReservation, one pending member | 95 | 3 |
 | EpochCollision, two writers with reuse | 7,187 | 6 |
 | WalRetirement, two workers and a reused ID | 24 | 3 |
+| PackRetry, two dirty ranges and three closures | 221 | 4 |
+
+PackRetry starts with two completed uploads in different open epochs. Closure
+can race a replacement PUT or resolution of an uncertain CAS. The controls
+exercise publishing expired data, latching expiry, replaying a successful CAS
+and discarding an open pack. Each range represents one physical pack. The
+Rust tests also check the bytes read back and the number of actual PUTs.
 
 These finite checks assume linearizable register CAS, injective physical naming,
 and one contiguous lifetime per physical identity. Eventual cleanup also

@@ -92,3 +92,8 @@ run_check WalRetirement
 run_check WalRetirement SkipCheck Intact
 run_check WalRetirement Rebase Intact
 run_check WalRetirement EarlyReuse Intact
+run_check PackRetry
+run_check PackRetry Bypass Intact
+run_check PackRetry Latch NoLatch
+run_check PackRetry Replay Once
+run_check PackRetry ResetAll Selective
