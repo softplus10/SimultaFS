@@ -5,13 +5,10 @@
 //! directories from interrupted cross-directory renames, missing/mismatched
 //! directory entries and drifted link counts).
 //! Never deletes data packs; run offline GC after repair to reclaim orphans.
-use super::{Error, Loaded, Result, Volume, gc::Inventory, pieces};
+use super::{Error, Loaded, Result, Volume, file_index::scan::Reference, gc::Inventory};
 use crate::{
     crypto::encryption,
-    format::{
-        directory::Directory,
-        inode::{self, InodeContent},
-    },
+    format::{directory::Directory, inode},
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -71,52 +68,44 @@ impl Volume {
         unrepairable: &mut Vec<String>,
     ) {
         let id = uuid::Uuid::from_bytes(loaded.body.id);
-        let mut hydrated = loaded.clone();
-        if let Err(error) = self.hydrate_file(&mut hydrated).await {
-            unrepairable.push(format!("file {id}: failed to load file index: {error}"));
-            return;
-        }
-        match self.index_page_names(&hydrated) {
-            Ok(pages) => {
-                for page in pages {
-                    if !inventory.contains_key(&page) {
-                        unrepairable.push(format!("file {id}: missing index page {page}"));
+        let mut missing_packs = BTreeSet::new();
+        if let Err(error) = self
+            .scan_file(loaded, |reference| {
+                match reference {
+                    Reference::Page(page) => {
+                        if !inventory.contains_key(&page) {
+                            unrepairable.push(format!("file {id}: missing index page {page}"));
+                        }
                     }
-                }
-            }
-            Err(error) => {
-                unrepairable.push(format!("file {id}: invalid index page names: {error}"));
-                return;
-            }
-        }
-        if let InodeContent::Chunks(_) = &hydrated.body.content {
-            let nonce_size = match encryption::nonce_size(&hydrated.suite) {
-                Ok(n) => n as u64,
-                Err(error) => {
-                    unrepairable.push(format!("file {id}: invalid cipher suite: {error}"));
-                    return;
-                }
-            };
-            let mut missing_packs = BTreeSet::new();
-            for piece in pieces(&hydrated.body) {
-                let pack_key = self.data_name(&piece.object);
-                let Some(object) = inventory.get(&pack_key) else {
-                    if missing_packs.insert(pack_key.clone()) {
-                        unrepairable.push(format!("file {id}: missing data pack {pack_key}"));
-                    }
-                    continue;
-                };
-                let end = u64::from(piece.record_offset)
-                    + u64::from(piece.chunk_len)
-                    + nonce_size
-                    + encryption::TAG_SIZE as u64;
-                if end > object.size || object.size > crate::format::data_chunk::MAX_PACK_BYTES {
-                    unrepairable.push(format!(
+                    Reference::Piece(piece) => {
+                        let nonce_size = encryption::nonce_size(&loaded.suite)? as u64;
+                        let pack_key = self.data_name(&piece.object);
+                        let Some(object) = inventory.get(&pack_key) else {
+                            if missing_packs.insert(pack_key.clone()) {
+                                unrepairable
+                                    .push(format!("file {id}: missing data pack {pack_key}"));
+                            }
+                            return Ok(());
+                        };
+                        let end = u64::from(piece.record_offset)
+                            + u64::from(piece.chunk_len)
+                            + nonce_size
+                            + encryption::TAG_SIZE as u64;
+                        if end > object.size
+                            || object.size > crate::format::data_chunk::MAX_PACK_BYTES
+                        {
+                            unrepairable.push(format!(
                         "file {id}: data record out of bounds in {pack_key} (end={end}, size={})",
                         object.size
                     ));
+                        }
+                    }
                 }
-            }
+                Ok(())
+            })
+            .await
+        {
+            unrepairable.push(format!("file {id}: failed to load file index: {error}"));
         }
     }
 

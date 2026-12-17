@@ -930,3 +930,25 @@ async fn cold_point_writes_fit_below_one_expanded_index_and_preserve_old_readers
     queue.shutdown().await;
     worker.await.unwrap();
 }
+
+#[tokio::test]
+async fn offline_scans_need_one_page_not_a_working_copy() {
+    let server = Server::new();
+    let (v, id) = large(&server).await;
+    let v = v.cold_view();
+    v.resources
+        .configure(crate::volume::resources::Limits {
+            memory_bytes: 1 << 20,
+            spool_bytes: 1 << 20,
+        })
+        .unwrap();
+    let mut full = v.load(id).await.unwrap();
+    assert!(matches!(
+        v.hydrate_file(&mut full).await,
+        Err(Error::NoMemory)
+    ));
+    let report = v.collect_garbage(GcOptions::default()).await.unwrap();
+    assert_eq!((report.live_inodes, report.unreferenced_objects), (2, 0));
+    assert_eq!(report.logical_file_bytes, 5000 * 128);
+    assert_eq!(v.fsck(Default::default()).await.unwrap().issues_found(), 0);
+}

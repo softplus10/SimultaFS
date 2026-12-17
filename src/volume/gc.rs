@@ -1,10 +1,11 @@
 //! Offline reachability scan and sweep. Never repairs namespace state.
+use super::file_index::scan::Reference;
 use super::{Error, Loaded, Piece, Result, Volume, snapshots::LoadedCatalog};
 use crate::{
     crypto::{encryption, kdf},
     format::{
         header::{Header, ProtectedConfig},
-        inode::{self, InodeContent},
+        inode,
     },
     storage::s3::ListedObject,
 };
@@ -178,11 +179,7 @@ impl Volume {
         while let Some((id, kind)) = todo.pop() {
             let name = self.inode_name(&id)?;
             mark(&mut live, inventory, name.clone())?;
-            let mut loaded = self.load(id).await?;
-            self.hydrate_file(&mut loaded).await?;
-            for page in self.index_page_names(&loaded)? {
-                mark(&mut live, inventory, page)?;
-            }
+            let loaded = self.load(id).await?;
             if loaded.body.kind != kind || loaded.body.deleted {
                 return Err(Error::Invalid);
             }
@@ -215,26 +212,32 @@ impl Volume {
                 }
                 inode::FILE => {
                     add(&mut logical_bytes, loaded.body.size()?)?;
-                    if let InodeContent::Chunks(content) = &loaded.body.content {
-                        for piece in &content.extents {
-                            let name = self.data_name(&piece.object);
-                            mark(&mut live, inventory, name.clone())?;
-                            let shared = self.shared_pack_name(&piece.object);
-                            if inventory.contains_key(&shared) {
-                                mark(&mut live, inventory, shared)?;
+                    self.scan_file(&loaded, |reference| {
+                        match reference {
+                            Reference::Page(key) => mark(&mut live, inventory, key)?,
+                            Reference::Piece(piece) => {
+                                let name = self.data_name(&piece.object);
+                                mark(&mut live, inventory, name.clone())?;
+                                let shared = self.shared_pack_name(&piece.object);
+                                if inventory.contains_key(&shared) {
+                                    mark(&mut live, inventory, shared)?;
+                                }
+                                let end = u64::from(piece.record_offset)
+                                    + u64::from(piece.chunk_len)
+                                    + encryption::nonce_size(&loaded.suite)? as u64
+                                    + encryption::TAG_SIZE as u64;
+                                if end > inventory[&name].size
+                                    || inventory[&name].size
+                                        > crate::format::data_chunk::MAX_PACK_BYTES
+                                {
+                                    return Err(Error::Invalid);
+                                }
+                                inspect(&loaded, piece)?;
                             }
-                            let end = u64::from(piece.record_offset)
-                                + u64::from(piece.chunk_len)
-                                + encryption::nonce_size(&loaded.suite)? as u64
-                                + encryption::TAG_SIZE as u64;
-                            if end > inventory[&name].size
-                                || inventory[&name].size > crate::format::data_chunk::MAX_PACK_BYTES
-                            {
-                                return Err(Error::Invalid);
-                            }
-                            inspect(&loaded, piece)?;
                         }
-                    }
+                        Ok(())
+                    })
+                    .await?;
                 }
                 inode::SYMLINK => {} // Do not follow pathname targets.
                 _ => return Err(Error::Invalid),

@@ -1,5 +1,6 @@
 //! Encrypted file-index pages and batched COW path edits.
 mod patch;
+pub(super) mod scan;
 use super::{Error, Loaded, Piece, Result, Volume};
 use crate::{
     btree::{Address, Change, Engine, Input, Node, Packing, Prepared, Spec, Store, View},
