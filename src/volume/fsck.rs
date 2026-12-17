@@ -73,14 +73,14 @@ impl Volume {
             .scan_file(loaded, |reference| {
                 match reference {
                     Reference::Page(page) => {
-                        if !inventory.contains_key(&page) {
+                        if !inventory.contains_key(&page)? {
                             unrepairable.push(format!("file {id}: missing index page {page}"));
                         }
                     }
                     Reference::Piece(piece) => {
                         let nonce_size = encryption::nonce_size(&loaded.suite)? as u64;
                         let pack_key = self.data_name(&piece.object);
-                        let Some(object) = inventory.get(&pack_key) else {
+                        let Some(object) = inventory.get(&pack_key)? else {
                             if missing_packs.insert(pack_key.clone()) {
                                 unrepairable
                                     .push(format!("file {id}: missing data pack {pack_key}"));
@@ -129,7 +129,7 @@ impl Volume {
             return Err(Error::Invalid);
         }
         if inventory
-            .get(&root_name)
+            .get(&root_name)?
             .is_none_or(|o| o.etag != root_loaded.etag)
         {
             return Err(Error::Conflict);
@@ -157,7 +157,7 @@ impl Volume {
                 }
             };
             for page in pages {
-                if !inventory.contains_key(&page) {
+                if !inventory.contains_key(&page)? {
                     traversal_complete = false;
                     report.unrepairable_issues.push(format!(
                         "directory {}: missing directory page {page}",
@@ -173,7 +173,7 @@ impl Volume {
 
             for mut entry in directory.entries {
                 let child_name = self.inode_name(&entry.id)?;
-                let Some(listed) = inventory.get(&child_name) else {
+                let Some(listed) = inventory.get(&child_name)? else {
                     report.missing_entries += 1;
                     continue;
                 };
@@ -300,9 +300,7 @@ impl Volume {
 
         // Re-verify inventory before issuing any writes. Fail closed on observed
         // concurrent activity; this is an offline guard, not an online lock.
-        if inventory != self.gc_inventory(options.max_objects).await? {
-            return Err(Error::Conflict);
-        }
+        inventory.verify(&self.gc_inventory(options.max_objects).await?)?;
 
         for (&dir_id, loaded) in &dir_inodes {
             let new_dir = dir_repairs.get(&dir_id);

@@ -678,14 +678,15 @@ impl NamespaceStore {
             etag,
         }))
     }
-    async fn entries(
+    async fn visit_entries(
         &self,
         root: &Root,
         prefix: &str,
         limit: usize,
-    ) -> Result<BTreeMap<String, Reference>> {
+        visit: &mut (dyn FnMut(ListedObject) -> Result<()> + Send),
+    ) -> Result<usize> {
         let scan_limit = limit.max(MAX_INVENTORY);
-        let mut entries = BTreeMap::new();
+        let mut entries = 0;
         let mut todo: Vec<_> = root.tree.clone().into_iter().map(|r| (r, vec![])).collect();
         let mut visited = BTreeSet::new();
         let mut scanned = 0usize;
@@ -703,10 +704,15 @@ impl NamespaceStore {
                         if !format!("{}{}", self.inner.prefix, entry.key).starts_with(prefix) {
                             continue;
                         }
-                        if entries.len() >= limit {
+                        if entries >= limit {
                             return Err("namespace inventory object limit exceeded".into());
                         }
-                        entries.insert(entry.key.clone(), entry.value.clone());
+                        entries += 1;
+                        visit(ListedObject {
+                            key: format!("{}{}", self.inner.prefix, entry.key),
+                            etag: entry.value.etag(),
+                            size: u64::from(entry.value.len),
+                        })?;
                     }
                 }
                 Page::Branch(children) => {
@@ -725,7 +731,8 @@ impl NamespaceStore {
         tree: &Reference,
         prefix: &str,
         limit: usize,
-    ) -> Result<Vec<ListedObject>> {
+        visit: &mut (dyn FnMut(ListedObject) -> Result<()> + Send),
+    ) -> Result<()> {
         let root = Root {
             generation: 0,
             tree: Some(tree.clone()),
@@ -733,16 +740,8 @@ impl NamespaceStore {
             gc: Default::default(),
             flock_leases: Vec::new(),
         };
-        Ok(self
-            .entries(&root, prefix, limit)
-            .await?
-            .into_iter()
-            .map(|(key, value)| ListedObject {
-                key: format!("{}{}", self.inner.prefix, key),
-                etag: value.etag(),
-                size: u64::from(value.len),
-            })
-            .collect())
+        self.visit_entries(&root, prefix, limit, visit).await?;
+        Ok(())
     }
     async fn inventory(
         &self,
@@ -750,19 +749,28 @@ impl NamespaceStore {
         prefix: &str,
         limit: usize,
     ) -> Result<ObjectPage> {
-        let mut objects: Vec<_> = self
-            .entries(&snapshot.root, prefix, limit)
-            .await?
-            .into_iter()
-            .filter_map(|(key, value)| {
-                let name = format!("{}{}", self.inner.prefix, key);
-                name.starts_with(prefix).then(|| ListedObject {
-                    key: name,
-                    etag: value.etag(),
-                    size: u64::from(value.len),
-                })
-            })
-            .collect();
+        let mut objects = Vec::new();
+        self.visit_inventory(snapshot, prefix, limit, &mut |o| {
+            objects.push(o);
+            Ok(())
+        })
+        .await?;
+        objects.sort_by(|a, b| a.key.cmp(&b.key));
+        Ok(ObjectPage {
+            objects,
+            next: None,
+        })
+    }
+    async fn visit_inventory(
+        &self,
+        snapshot: &Snapshot,
+        prefix: &str,
+        limit: usize,
+        visit: &mut (dyn FnMut(ListedObject) -> Result<()> + Send),
+    ) -> Result<()> {
+        let mut count = self
+            .visit_entries(&snapshot.root, prefix, limit, visit)
+            .await?;
         // Delimiter-aware providers never enumerate the retired namespace subtree.
         // Keep foreign-object accounting by descending every other physical directory.
         let excluded = format!("{}namespace/", self.inner.prefix);
@@ -802,10 +810,11 @@ impl NamespaceStore {
                     if !object.key.starts_with(&directory) {
                         return Err("namespace physical inventory key outside prefix".into());
                     }
-                    if objects.len() >= limit {
+                    if count >= limit {
                         return Err("namespace inventory object limit exceeded".into());
                     }
-                    objects.push(object);
+                    count += 1;
+                    visit(object)?;
                 }
                 match listing.page.next {
                     Some(next) if Some(&next) != token.as_ref() => token = Some(next),
@@ -818,11 +827,7 @@ impl NamespaceStore {
                 }
             }
         }
-        objects.sort_by(|a, b| a.key.cmp(&b.key));
-        Ok(ObjectPage {
-            objects,
-            next: None,
-        })
+        Ok(())
     }
     async fn validate_reads(
         &self,
@@ -2047,6 +2052,56 @@ impl ObjectStore for Transaction {
             self.stage_delete(key, Some(etag)).await
         })
     }
+    fn scan_inventory<'a>(
+        &'a self,
+        prefix: &'a str,
+        limit: usize,
+        visit: &'a mut (dyn FnMut(ListedObject) -> Result<()> + Send),
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            self.require_unchanged_root();
+            let overlay = {
+                let mut stage = self.stage.lock().unwrap();
+                stage.delete_budget = stage.delete_budget.max(limit);
+                stage
+                    .writes
+                    .iter()
+                    .map(|(k, v)| {
+                        (
+                            format!("{}{}", self.owner.inner.prefix, k),
+                            v.as_ref().map(|v| v.reference.clone()),
+                        )
+                    })
+                    .collect::<BTreeMap<_, _>>()
+            };
+            let mut count = 0;
+            self.owner
+                .visit_inventory(&self.snapshot, prefix, limit, &mut |o| {
+                    if !overlay.contains_key(&o.key) {
+                        count += 1;
+                        visit(o)?
+                    }
+                    Ok(())
+                })
+                .await?;
+            for (key, value) in overlay {
+                if key.starts_with(prefix)
+                    && let Some(value) = value
+                {
+                    if count >= limit {
+                        return Err("namespace inventory object limit exceeded".into());
+                    }
+                    count += 1;
+                    visit(ListedObject {
+                        key,
+                        etag: value.etag(),
+                        size: u64::from(value.len),
+                    })?;
+                }
+            }
+            Ok(())
+        })
+    }
     fn list_page<'a>(
         &'a self,
         prefix: &'a str,
@@ -2074,35 +2129,17 @@ impl Transaction {
         if token.is_some() {
             return Err("unexpected namespace listing token".into());
         }
-        self.require_unchanged_root();
-        let mut page = self.owner.inventory(&self.snapshot, prefix, limit).await?;
-        let mut s = self.stage.lock().unwrap();
-        s.delete_budget = s.delete_budget.max(limit);
-        // Remove replacements/deletions first: a new key sorting before a
-        // deleted one must not transiently consume an extra inventory slot.
-        page.objects.retain(|object| {
-            !object
-                .key
-                .strip_prefix(&self.owner.inner.prefix)
-                .is_some_and(|relative| s.writes.contains_key(relative))
-        });
-        for (key, value) in &s.writes {
-            let full = format!("{}{}", self.owner.inner.prefix, key);
-            if full.starts_with(prefix)
-                && let Some(v) = value
-            {
-                if page.objects.len() >= limit {
-                    return Err("namespace inventory object limit exceeded".into());
-                }
-                page.objects.push(ListedObject {
-                    key: full,
-                    etag: v.reference.etag(),
-                    size: u64::from(v.reference.len),
-                });
-            }
-        }
-        page.objects.sort_by(|a, b| a.key.cmp(&b.key));
-        Ok(page)
+        let mut objects = Vec::new();
+        self.scan_inventory(prefix, limit, &mut |o| {
+            objects.push(o);
+            Ok(())
+        })
+        .await?;
+        objects.sort_by(|a, b| a.key.cmp(&b.key));
+        Ok(ObjectPage {
+            objects,
+            next: None,
+        })
     }
 }
 

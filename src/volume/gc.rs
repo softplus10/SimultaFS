@@ -7,7 +7,7 @@ use crate::{
         header::{Header, ProtectedConfig},
         inode,
     },
-    storage::s3::ListedObject,
+    storage::sweep_spool::SweepSpool,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -49,11 +49,11 @@ pub struct GcReport {
         BTreeMap<[u8; 16], (crate::format::gc::PackStamp, BTreeSet<[u8; 16]>)>,
     pub deleted_bytes: u64,
 }
-pub(super) type Inventory = BTreeMap<String, ListedObject>;
+mod inventory;
+pub(super) use inventory::Inventory;
 pub(super) struct Reachable {
     links: BTreeMap<[u8; 16], u32>,
     pub packs: BTreeMap<[u8; 16], (crate::format::gc::PackStamp, BTreeSet<[u8; 16]>)>,
-    pub objects: BTreeSet<String>,
     pub inodes: BTreeMap<[u8; 16], u8>,
     pub etags: BTreeMap<String, String>,
     pub logical_bytes: u64,
@@ -72,15 +72,6 @@ fn note_snapshot(
 
 fn add(total: &mut u64, value: u64) -> Result<()> {
     *total = total.checked_add(value).ok_or(Error::TooLarge)?;
-    Ok(())
-}
-fn mark(live: &mut BTreeSet<String>, inventory: &Inventory, key: String) -> Result<()> {
-    if !inventory.contains_key(&key) {
-        return Err(Error::Other(
-            format!("GC: referenced object missing from inventory: {key}").into(),
-        ));
-    }
-    live.insert(key);
     Ok(())
 }
 fn owned_key(prefix: &str, key: &str) -> bool {
@@ -120,34 +111,14 @@ impl Volume {
         if max == 0 {
             return Err(Error::Invalid);
         }
-        let mut inventory = BTreeMap::new();
-        let mut token = None;
-        loop {
-            let page = self
-                .store
-                .list_page_limited(
-                    &self.prefix,
-                    token.as_deref(),
-                    max.saturating_sub(inventory.len()),
-                )
-                .await?;
-            for object in page.objects {
-                if inventory.len() >= max {
-                    return Err(Error::Other(
-                        "GC inventory exceeds --max-objects; nothing deleted".into(),
-                    ));
-                }
-                if inventory.insert(object.key.clone(), object).is_some() {
-                    return Err(Error::Other(
-                        "GC inventory repeated an object; nothing deleted".into(),
-                    ));
-                }
-            }
-            match page.next {
-                Some(next) => token = Some(next),
-                None => return Ok(inventory),
-            }
-        }
+        let mut inventory = Inventory::new(max)?;
+        self.store
+            .scan_inventory(&self.prefix, max, &mut |object| {
+                inventory.push(object)?;
+                Ok(())
+            })
+            .await?;
+        Ok(inventory)
     }
     pub(super) async fn reachable(&self, inventory: &Inventory) -> Result<Reachable> {
         let mut packs: BTreeMap<[u8; 16], (crate::format::gc::PackStamp, BTreeSet<[u8; 16]>)> =
@@ -170,7 +141,6 @@ impl Volume {
         inventory: &Inventory,
         inspect: &mut impl FnMut(&Loaded, &Piece) -> Result<()>,
     ) -> Result<Reachable> {
-        let mut live = BTreeSet::new();
         let mut links = BTreeMap::new();
         let mut seen = BTreeMap::from([(self.root, inode::DIRECTORY)]);
         let mut todo = vec![(self.root, inode::DIRECTORY)];
@@ -178,12 +148,12 @@ impl Volume {
         let mut logical_bytes = 0;
         while let Some((id, kind)) = todo.pop() {
             let name = self.inode_name(&id)?;
-            mark(&mut live, inventory, name.clone())?;
+            inventory.mark(&name)?;
             let loaded = self.load(id).await?;
             if loaded.body.kind != kind || loaded.body.deleted {
                 return Err(Error::Invalid);
             }
-            if inventory[&name].etag != loaded.etag {
+            if inventory.get(&name)?.ok_or(Error::Invalid)?.etag != loaded.etag {
                 return Err(Error::Conflict);
             }
             links.insert(id, loaded.body.nlink);
@@ -192,7 +162,7 @@ impl Volume {
                 inode::DIRECTORY => {
                     let (directory, pages) = self.directory_pages(&loaded).await?;
                     for page in pages {
-                        mark(&mut live, inventory, page)?;
+                        inventory.mark(&page)?;
                     }
                     for entry in directory.entries {
                         if let Some(previous) = seen.get(&entry.id) {
@@ -214,22 +184,18 @@ impl Volume {
                     add(&mut logical_bytes, loaded.body.size()?)?;
                     self.scan_file(&loaded, |reference| {
                         match reference {
-                            Reference::Page(key) => mark(&mut live, inventory, key)?,
+                            Reference::Page(key) => inventory.mark(&key)?,
                             Reference::Piece(piece) => {
                                 let name = self.data_name(&piece.object);
-                                mark(&mut live, inventory, name.clone())?;
+                                inventory.mark(&name)?;
                                 let shared = self.shared_pack_name(&piece.object);
-                                if inventory.contains_key(&shared) {
-                                    mark(&mut live, inventory, shared)?;
-                                }
+                                inventory.mark_if_present(&shared)?;
+                                let size = inventory.get(&name)?.ok_or(Error::Invalid)?.size;
                                 let end = u64::from(piece.record_offset)
                                     + u64::from(piece.chunk_len)
                                     + encryption::nonce_size(&loaded.suite)? as u64
                                     + encryption::TAG_SIZE as u64;
-                                if end > inventory[&name].size
-                                    || inventory[&name].size
-                                        > crate::format::data_chunk::MAX_PACK_BYTES
-                                {
+                                if end > size || size > crate::format::data_chunk::MAX_PACK_BYTES {
                                     return Err(Error::Invalid);
                                 }
                                 inspect(&loaded, piece)?;
@@ -246,7 +212,6 @@ impl Volume {
         Ok(Reachable {
             links,
             packs: BTreeMap::new(),
-            objects: live,
             inodes: seen,
             etags,
             logical_bytes,
@@ -274,14 +239,14 @@ impl Volume {
             return Err(Error::Conflict);
         }
         if inventory
-            .get(&header_key)
+            .get(&header_key)?
             .is_none_or(|o| o.etag != stored.etag)
         {
             return Err(Error::Conflict);
         }
         let catalog = self.read_snapshot_catalog().await?;
         if inventory
-            .get(&self.snapshot_catalog_name())
+            .get(&self.snapshot_catalog_name())?
             .is_none_or(|o| o.etag != catalog.etag)
         {
             return Err(Error::Conflict);
@@ -291,13 +256,17 @@ impl Volume {
     /// All clients, including unlinked open files/mappings and upload workers,
     /// MUST be stopped for the entire scan/sweep. ETags detect some violations,
     /// but cannot turn this protocol into an online collector.
-    async fn collect_garbage_inner(&self, options: GcOptions) -> Result<GcReport> {
+    async fn collect_garbage_inner(&self, options: GcOptions, rebuild: bool) -> Result<GcReport> {
         let inventory = self.gc_inventory(options.max_objects).await?;
         let catalog = self.read_inventory_catalog(&inventory).await?.catalog;
-        let tree = self.reachable(&inventory).await?;
-        let current_objects = tree.objects.clone();
-        let mut live = tree.objects;
-        mark(&mut live, &inventory, format!("{}header", self.prefix))?;
+        // Only exclusive checkpoint recovery needs per-pack owner maps.
+        let tree = if rebuild {
+            self.reachable(&inventory).await?
+        } else {
+            self.reachable_with_records(&inventory, &mut |_, _| Ok(()))
+                .await?
+        };
+        inventory.mark(&format!("{}header", self.prefix))?;
         let mut report = GcReport {
             listed_objects: inventory.len(),
             live_inodes: tree.inodes.len(),
@@ -306,12 +275,24 @@ impl Volume {
             logical_file_bytes: tree.logical_bytes,
             ..Default::default()
         };
-        mark(&mut live, &inventory, self.snapshot_catalog_name())?;
+        inventory.mark(&self.snapshot_catalog_name())?;
         for info in &catalog.snapshots {
             let view = self.snapshot_volume(info);
             let saved_inventory = self
                 .snapshot_inventory(info, &inventory, options.max_objects)
                 .await?;
+            if !rebuild {
+                let tree = view
+                    .reachable_with_records(&saved_inventory, &mut |_, p| {
+                        inventory.mark(&self.data_name(&p.object))?;
+                        inventory.mark_if_present(&self.shared_pack_name(&p.object))?;
+                        Ok(())
+                    })
+                    .await?;
+                report.snapshots += 1;
+                report.snapshot_inodes += tree.inodes.len();
+                continue;
+            }
             let tree = view.reachable(&saved_inventory).await?;
             use crate::format::gc::Identity;
             for id in tree
@@ -323,36 +304,22 @@ impl Volume {
             {
                 note_snapshot(&mut report.snapshot_lifetimes, id, info.generation);
             }
-            for key in &tree.objects {
-                if !current_objects.contains(key)
-                    && let Some(id) = self
-                        .store
-                        .namespace_store()
-                        .ok_or(Error::Invalid)?
-                        .pack_id(key)
+            for id in tree.packs.keys() {
+                if !report.current_packs.contains_key(id) && report.snapshot_only_packs.insert(*id)
                 {
-                    report.snapshot_only_packs.insert(id);
-                }
-            }
-            for id in &report.snapshot_only_packs {
-                let key = self.shared_pack_name(id);
-                if inventory.contains_key(&key) {
-                    live.insert(key);
+                    inventory.mark(&self.data_name(id))?;
+                    inventory.mark_if_present(&self.shared_pack_name(id))?;
                 }
             }
             report.snapshots += 1;
             report.snapshot_inodes += tree.inodes.len();
-            live.extend(
-                tree.objects
-                    .into_iter()
-                    .filter(|key| key.starts_with(&format!("{}packs/", self.data_prefix))),
-            );
         }
-        report.live_objects = live.len();
-        let mut candidates = Vec::new();
-        for (name, object) in &inventory {
+        let mut candidates = options.delete.then(SweepSpool::new).transpose()?;
+        inventory.visit(|object, live| {
+            let name = &object.key;
             add(&mut report.listed_bytes, object.size)?;
-            if live.contains(name) {
+            if live {
+                report.live_objects += 1;
                 add(&mut report.live_bytes, object.size)?;
             } else if owned_key(&self.prefix, name)
                 || self
@@ -362,23 +329,24 @@ impl Volume {
             {
                 report.unreferenced_objects += 1;
                 add(&mut report.unreferenced_bytes, object.size)?;
-                candidates.push(object);
+                if let Some(spool) = &mut candidates {
+                    spool.push(&object)?;
+                }
             } else {
                 report.ignored_objects += 1;
             }
-        }
-        // Re-list before any DELETE. Fail closed on observed concurrent changes
-        // or incomplete inventories. This is deliberately not an online lock.
-        if inventory != self.gc_inventory(options.max_objects).await? {
-            return Err(Error::Conflict);
-        }
-        if options.delete {
+            Ok(())
+        })?;
+        let candidates = candidates.map(SweepSpool::finish).transpose()?;
+        // Re-list before any DELETE, comparing the complete ordered inventories.
+        inventory.verify(&self.gc_inventory(options.max_objects).await?)?;
+        if let Some(mut candidates) = candidates {
             let mut jobs = tokio::task::JoinSet::new();
-            for object in candidates {
+            while let Some((key, etag)) = candidates.next()? {
                 let store = self.store.clone();
-                let object = object.clone();
+                let object = inventory.get(&key)?.ok_or(Error::Invalid)?;
                 jobs.spawn(async move {
-                    store.delete_checked(&object.key, &object.etag).await
+                    store.delete_checked(&key, &etag).await
                         .map_err(|e| Error::Other(format!("GC delete failed for {}: {e}; earlier deletions may have completed", object.key).into()))?;
                     Ok::<_, Error>(object.size)
                 });
@@ -488,19 +456,23 @@ impl Volume {
         if options.delete {
             let preflight = self
                 .transaction_once(|v| async move {
-                    v.collect_garbage_inner(GcOptions {
-                        delete: false,
-                        ..options
-                    })
+                    v.collect_garbage_inner(
+                        GcOptions {
+                            delete: false,
+                            ..options
+                        },
+                        true,
+                    )
                     .await
                 })
                 .await?;
-            for group in preflight
-                .current_packs
-                .iter()
-                .collect::<Vec<_>>()
-                .chunks(128)
-            {
+            let mut packs = preflight.current_packs.iter();
+            loop {
+                let group = packs.by_ref().take(128).collect::<Vec<_>>();
+                if group.is_empty() {
+                    break;
+                }
+                let group = &group;
                 self.transaction(|view| async move {
                     for (id, (stamp, refs)) in group {
                         let old = view.read_shared_pack(id).await?;
@@ -524,7 +496,9 @@ impl Volume {
                 .await?;
         }
         let mut report = self
-            .transaction_once(|v| async move { v.collect_garbage_inner(options).await })
+            .transaction_once(
+                |v| async move { v.collect_garbage_inner(options, options.delete).await },
+            )
             .await?;
         if options.delete
             && let Some(namespace) = self.store.namespace_store()

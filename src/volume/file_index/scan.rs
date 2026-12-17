@@ -35,7 +35,7 @@ impl Volume {
             }
             InodeContent::Inline(_) => return Ok(()),
         };
-        let db = contexts().map_err(|e| Error::Other(e.into()))?;
+        let db = contexts()?;
         let mut allocated = root.inline.len() as u64;
         for (tree, extents) in [(&root.extents, true), (&root.versions, false)] {
             let Some(tree) = tree else { continue };
@@ -51,9 +51,9 @@ impl Volume {
                         todo.extend(children.into_iter().rev().map(|c| (c, h - 1)))
                     }
                     Page::Leaf(records) if extents => {
-                        let mut check=db.prepare_cached("INSERT INTO records VALUES (?1,?2,?3)
+                        let mut check = db.prepare_cached("INSERT INTO records VALUES (?1,?2,?3)
                             ON CONFLICT(pack,off) DO UPDATE SET digest=excluded.digest WHERE digest=excluded.digest")
-                            .map_err(|e|Error::Other(e.into()))?;
+                            ?;
                         for r in records {
                             let piece = r.piece()?;
                             let digest = Sha256::new()
@@ -61,10 +61,11 @@ impl Volume {
                                 .chain_update(piece.data.id)
                                 .chain_update(piece.data.key)
                                 .finalize();
-                            if check
-                                .execute(params![piece.object, piece.record_offset, &digest[..]])
-                                .map_err(|e| Error::Other(e.into()))?
-                                != 1
+                            if check.execute(params![
+                                piece.object,
+                                piece.record_offset,
+                                &digest[..]
+                            ])? != 1
                             {
                                 return Err(Error::Invalid);
                             }

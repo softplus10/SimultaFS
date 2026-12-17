@@ -8,11 +8,11 @@ use std::{
 };
 type Result<T> = std::result::Result<T, ConnectionError>;
 const MAX_RECORD: usize = 64 * 1024;
-pub(super) struct SweepSpool {
+pub(crate) struct SweepSpool {
     writer: BufWriter<File>,
     count: usize,
 }
-pub(super) struct SweepReader {
+pub(crate) struct SweepReader {
     reader: BufReader<File>,
     remaining: usize,
 }

@@ -2,7 +2,7 @@
 mod metadata_cache;
 pub mod namespace;
 pub mod s3;
-mod sweep_spool;
+pub(crate) mod sweep_spool;
 
 use s3::{Connection, ConnectionError, DirectoryPage, ObjectPage, PutResult, StoredObject};
 use std::{future::Future, pin::Pin, sync::Arc};
@@ -116,6 +116,34 @@ pub trait ObjectStore: Send + Sync {
         bytes: Vec<u8>,
     ) -> BoxFuture<'a, Result<PutResult, ConnectionError>> {
         self.put(key, bytes, None)
+    }
+    /// Stream one complete inventory without materializing a synthetic page.
+    fn scan_inventory<'a>(
+        &'a self,
+        prefix: &'a str,
+        limit: usize,
+        visit: &'a mut (dyn FnMut(s3::ListedObject) -> Result<(), ConnectionError> + Send),
+    ) -> BoxFuture<'a, Result<(), ConnectionError>> {
+        Box::pin(async move {
+            let mut token = None;
+            let mut remaining = limit;
+            loop {
+                let page = self
+                    .list_page_limited(prefix, token.as_deref(), remaining)
+                    .await?;
+                for object in page.objects {
+                    remaining = remaining
+                        .checked_sub(1)
+                        .ok_or("GC inventory exceeds --max-objects")?;
+                    visit(object)?;
+                }
+                match page.next {
+                    Some(next) if Some(&next) != token.as_ref() => token = Some(next),
+                    Some(_) => return Err("inventory pagination did not advance".into()),
+                    None => return Ok(()),
+                }
+            }
+        })
     }
     /// Remaining inventory budget for adapters which synthesize a logical page.
     /// Native paginated stores retain their bounded page behavior; callers also

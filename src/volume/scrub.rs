@@ -54,8 +54,7 @@ impl Volume {
             let inventory = view.gc_inventory(options.max_objects).await?;
             let result = view.scrub_inner(options, &inventory).await;
             let checked = match view.gc_inventory(options.max_objects).await {
-                Ok(current) if current != inventory => Err(Error::Conflict),
-                Ok(_) => result,
+                Ok(current) => inventory.verify(&current).and(result),
                 Err(check) => match result {
                     Ok(_) => Err(check),
                     Err(scan) => Err(Error::Other(
@@ -163,7 +162,7 @@ impl Volume {
         let mut last_pack = None;
         while let Some((&(pack, offset), _)) = records.first_key_value() {
             let name = self.data_name(&pack);
-            let etag = inventory[&name].etag.clone();
+            let etag = inventory.get(&name)?.ok_or(Error::Invalid)?.etag;
             let mut batch = Vec::new();
             let mut len = 0;
             let mut plaintext = 0;

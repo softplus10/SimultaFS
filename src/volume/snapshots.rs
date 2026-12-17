@@ -213,25 +213,25 @@ impl Volume {
     ) -> Result<Inventory> {
         let packs = format!("{}packs/", self.data_prefix);
         let header = format!("{}header", self.prefix);
-        let mut inventory: Inventory = physical
-            .iter()
-            .filter(|(key, _)| key.starts_with(&packs) || **key == header)
-            .map(|(key, object)| (key.clone(), object.clone()))
-            .collect();
+        let mut inventory = Inventory::new(max)?;
+        physical.visit(|object, _| {
+            if object.key.starts_with(&packs) || object.key == header {
+                inventory.push(object)?
+            }
+            Ok(())
+        })?;
         let namespace = self.store.namespace_store().ok_or(Error::Invalid)?;
-        for object in namespace
+        namespace
             .tree_inventory(
                 &info.tree,
                 &self.prefix,
                 max.saturating_sub(inventory.len()),
+                &mut |object| {
+                    inventory.push(object)?;
+                    Ok(())
+                },
             )
-            .await?
-        {
-            if inventory.len() >= max {
-                return Err(Error::TooLarge);
-            }
-            inventory.insert(object.key.clone(), object);
-        }
+            .await?;
         Ok(inventory)
     }
 
