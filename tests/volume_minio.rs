@@ -27,6 +27,55 @@ fn prefix() -> String {
     )
 }
 
+// Move the authenticated clock back on the disposable volume. Let real
+// orphan GC issue the next epoch and leave the second tick due for used GC.
+// This keeps zero-retention deletion tests independent of wall-clock sleeps.
+async fn age_uploads(c: &Connection, v: &Volume, prefix: &str, password: &[u8]) {
+    use simultafs::{
+        crypto::{kdf, objects},
+        format::{header, namespace},
+    };
+    let header = header::Header::decode(
+        &c.get(&format!("{prefix}header"), header::MAX_SIZE)
+            .await
+            .unwrap()
+            .unwrap()
+            .bytes,
+    )
+    .unwrap();
+    let unlocked = objects::unlock_header(&header, password, &header.keyslots[0].id).unwrap();
+    let fs = header.filesystem_id;
+    let key = kdf::derive(&unlocked.master_key, &fs, kdf::Purpose::Namespace).unwrap();
+    let name = format!("{prefix}namespace/root");
+    for step in 0..2 {
+        let obj = c
+            .get(&name, namespace::MAX_ROOT + 1024)
+            .await
+            .unwrap()
+            .unwrap();
+        let plain = namespace::open(&key, &fs, &name, &obj.bytes, true).unwrap();
+        let mut root = namespace::Root::decode(&plain).unwrap();
+        root.gc.epoch_started = 0;
+        root.gc.control += 1;
+        let bytes = namespace::seal(
+            &key,
+            &fs,
+            &name,
+            &header.protected.algorithm,
+            &root.encode().unwrap(),
+            true,
+        )
+        .unwrap();
+        assert!(matches!(
+            c.put(&name, bytes, Some(&obj.etag)).await.unwrap(),
+            PutResult::Applied(_)
+        ));
+        if step == 0 {
+            assert_eq!(v.collect_orphans(true).await.unwrap().expired_logs, 0);
+        }
+    }
+}
+
 async fn format_online_gc_volume(
     store: impl Into<Arc<dyn simultafs::storage::ObjectStore>>,
     prefix: String,
@@ -96,6 +145,7 @@ async fn online_gc_shared_pack_snapshots_and_open_unlinked_files() {
     drop(f);
     let mut open = v.file(v.load(clone).await.unwrap(), &cache).unwrap();
     v.unlink(v.root, "clone").await.unwrap();
+    age_uploads(&c, &v, &prefix, b"online gc").await;
     v.collect_garbage_online(true).await.unwrap();
     assert_eq!(open.read(0, 8192).await.unwrap(), vec![1; 8192]);
     drop(open);
@@ -287,6 +337,7 @@ async fn online_gc_reopens_a_durable_manifest_after_delete_failure() {
     f.write(0, &vec![8; 8192]).await.unwrap();
     f.commit().await.unwrap();
     drop(f);
+    age_uploads(&c, &v, &prefix, b"durable GC").await;
     interrupted.fail.store(true, Ordering::SeqCst);
     assert!(v.collect_garbage_online(true).await.is_err());
     v.create(v.root, "survivor", inode::FILE).await.unwrap();
@@ -547,17 +598,11 @@ async fn persistence_cow_sparse_truncate_conflicts_and_directory_merge() {
     let route = logical.strip_prefix(&prefix).unwrap();
     let physical_name = crypto::naming::route_hmac(route).unwrap();
     assert!(!physical_name.contains("~inode:"));
-    let revision_prefix = format!("{prefix}namespace/objects/{physical_name}.");
-    let revisions = c.list_page(&revision_prefix, None).await.unwrap();
-    assert!(
-        revisions.objects.is_empty(),
-        "embedded inode has no duplicate revision"
-    );
-    assert!(revisions.next.is_none());
     let pages = c
-        .list_page(&format!("{prefix}namespace/pages/"), None)
+        .list_page(&format!("{prefix}namespace/data/"), None)
         .await
         .unwrap();
+    assert!(pages.objects.iter().all(|o| !o.key.contains(physical_name)));
     assert!(!pages.objects.is_empty());
     for revision in pages.objects {
         let root = c
@@ -1532,10 +1577,28 @@ async fn canonical_revisions_rebase_across_root_collapse_without_reupload_and_su
         winner.delete(&format!("{prefix}k{i:04}")).await.unwrap();
     }
     assert!(n.commit(&winner).await.unwrap());
-    let pages = format!("{prefix}namespace/pages/");
-    let before = c.list_page(&pages, None).await.unwrap().objects.len();
+    // History and pages share opaque routing. Inspect framing in this
+    // disposable bucket to count each class independently.
+    async fn count(c: &Connection, prefix: &str) -> (usize, usize) {
+        let inventory = c
+            .list_page(&format!("{prefix}namespace/data/"), None)
+            .await
+            .unwrap();
+        assert!(inventory.next.is_none());
+        let (mut pages, mut controls) = (0, 0);
+        for o in inventory.objects {
+            let bytes = c.get(&o.key, 1024 * 1024).await.unwrap().unwrap().bytes;
+            match &bytes[..8] {
+                b"SMTFSNPE" => pages += 1,
+                b"SMTFSGCE" => controls += 1,
+                _ => panic!("embedded ciphertext unexpectedly uploaded"),
+            }
+        }
+        (pages, controls)
+    }
+    let (before, _) = count(&c, &prefix).await;
     assert!(n.commit(&writer).await.unwrap());
-    let after = c.list_page(&pages, None).await.unwrap().objects.len();
+    let (after, history) = count(&c, &prefix).await;
     assert_eq!(
         after - before,
         2,
@@ -1543,19 +1606,22 @@ async fn canonical_revisions_rebase_across_root_collapse_without_reupload_and_su
     );
     assert_eq!(n.metrics().rebases, 1);
     assert_eq!(n.metrics().cas_conflicts, 1);
-    assert!(
-        c.list_page(&format!("{prefix}namespace/objects/"), None)
-            .await
-            .unwrap()
-            .objects
-            .is_empty()
-    );
-    assert_eq!(
-        n.sweep_versions(&[snapshot_tree], None, 10000)
-            .await
-            .unwrap(),
-        5 // one old metadata page and four history objects
-    );
+    // Ready PUTs can coalesce differently on each run. The sweep also
+    // reserves the live and snapshot-only leaves before inventory.
+    let logs = format!("{prefix}namespace/reservations/");
+
+    let batches = c.list_page(&logs, None).await.unwrap().objects.len();
+    assert!(batches > 0);
+    assert_eq!(history, 4);
+    let swept = n
+        .sweep_versions(&[snapshot_tree], None, 10000)
+        .await
+        .unwrap();
+    let (remaining, rc) = count(&c, &prefix).await;
+    assert_eq!(rc, 2);
+    assert_eq!(swept, 1 + history + batches + rc);
+    assert_eq!(remaining, after - 1);
+    assert!(c.list_page(&logs, None).await.unwrap().objects.is_empty());
     assert_eq!(
         frozen.get(&key, 8).await.unwrap().unwrap().bytes,
         vec![42; 8]
@@ -1596,10 +1662,15 @@ async fn online_gc_background_makes_progress_while_an_independent_writer_keeps_c
                 // continues. Delaying every namespace page also delays OCC
                 // read-set validation and measures asymmetric writer starvation
                 // instead of whether new commits invalidate a GC mark pass.
-                if k.contains("/namespace/history/") {
+                let result = self.0.get(k, n).await?;
+                if k.contains("/namespace/data/")
+                    && result
+                        .as_ref()
+                        .is_some_and(|o| o.bytes.starts_with(b"SMTFSGCE"))
+                {
                     tokio::time::sleep(Duration::from_millis(8)).await;
                 }
-                self.0.get(k, n).await
+                Ok(result)
             })
         }
         fn get_data_range<'a>(
@@ -1684,6 +1755,7 @@ async fn online_gc_background_makes_progress_while_an_independent_writer_keeps_c
     )
     .await
     .unwrap();
+    age_uploads(&c, &v, &prefix, b"continuous gc").await;
     let store: Arc<dyn ObjectStore> = Arc::new(SlowScan(c.clone()));
     let collector = Volume::open(
         store,
@@ -1804,6 +1876,7 @@ async fn online_gc_releases_more_than_a_transaction_of_real_packs() {
     f.resize(0).unwrap();
     f.commit().await.unwrap();
     drop(f);
+    age_uploads(&c, &v, &prefix, b"large release").await;
     let report = v.collect_garbage_online(true).await.unwrap();
     assert!(
         c.list_page(&format!("{prefix}packs/"), None)

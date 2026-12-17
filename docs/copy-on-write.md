@@ -92,22 +92,20 @@ key. Cloning is proportional to extent metadata, not file bytes; it is not a
 constant-time index-root clone. Index roots/pages are not shared, so normal source
 page retirement remains safe.
 
-All clone index pages upload before a create-only inode PUT. Only then is the
-destination entry published by the existing directory CAS. Competing creates
-cannot overwrite an existing name. A failure can leave an unreachable inode or
-index pages for offline GC; there is no cross-object transaction/recovery log.
+Clone index pages and the inode revision upload before the namespace root
+CAS publishes the destination entry. Competing creates cannot overwrite an
+existing name. A failed preparation can leave objects for the reservation sweep.
 Clones retain no runtime dependency on the source inode.
 
 ## Reclamation and compatibility
 
-Runtime commits retain data packs. Exclusive offline GC marks pack references
-from all reachable files, including clones, and only deletes a pack after its
-last reachable reference disappears. Deleting or overwriting the source cannot
+[Online GC](online-gc.md) counts pack owners including clones. It waits
+for the last reference, retention and any snapshot protection to expire. Deleting or overwriting the source cannot
 reclaim records still referenced by a clone. Dead records inside live packs
 remain until a future compactor is implemented.
 
 Inode envelopes/bodies are v16 and file-index pages are v5. Record AAD retains
-schema 2. Header v13 requires inode v16; directory payloads and metadata chunk v2 keep their encodings.
+schema 2. Header v17 requires inode v16; directory payloads and metadata chunk v2 keep their encodings.
 Inode v1–v15 volumes are rejected; no in-place migration is provided.
 
 Loopback tests cover both cipher suites, zero data I/O during clone, overlapping

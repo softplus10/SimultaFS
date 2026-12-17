@@ -1,0 +1,256 @@
+# Batch reservations and generation-based garbage collection
+
+This design is implemented in the [atomic namespace](../atomic-namespace.md)
+on the reservation GC branch. See [operations](../online-gc.md) and
+[the checked models](../../formal/gc/RUST-MAPPING.md).
+
+Two jobs can run at different intervals. Orphan GC finds abandoned uploads from
+reservation logs. Used-object GC retires objects that were published and later
+lost their last reference. Both read the same authenticated publication history.
+Neither job can infer ownership from age or a successful PUT alone.
+
+## One reservation immediately before each upload batch
+
+1. Finalize the batch of new immutable objects and allocate their physical names.
+   PUT **one** independent, create-only, authenticated and encrypted log containing
+   the current epoch and a list of keys, sizes and SHA-256 ciphertext
+   digests. The log path contains the encrypted epoch group and a fresh
+   UUID. The first ready writer schedules a flush after one scheduler yield.
+   At most 128 members from one epoch share a log. Include
+   packs, external revisions, COW pages, RC deltas and GC tree pages as applicable.
+   Embedded revisions have no separate physical key. Both mutable registers and the
+   reservation itself need no reservation.
+2. Wait for the log PUT to succeed before starting **any** member PUT. On an
+   unresolved result, stop the batch. Upload members in parallel within existing
+   resource limits. An additional batch gets a new log. A pack flush or external
+   preupload can precede the final COW batch. The number of batches need not
+   equal the number of root commits or the number of in-flight requests.
+3. Require successful uploads for all new dependencies before publishing the
+   namespace tree and its exact delta by one root CAS. A batch can have a mix of
+   committed, abandoned and never-uploaded members. A commit receipt for one
+   member cannot release the entire log.
+
+R starts with `current_epoch = 1` and `closed_epoch = 0`. A new address uses
+the current epoch. A root CAS can publish a batch spanning both open epochs.
+For example, after rotation to 8 with 6 closed, uploads from 7 and 8 can
+commit together. The next rotation closes 7. Recheck the oldest dependency,
+including the tail of each release job, and the newest grant against the
+CAS base. Resolve an uncertain previous commit before enforcing closure.
+
+When the current epoch is at least an hour old, the next mutating used or
+orphan scan can advance it by one and close through the previous epoch's
+predecessor. The namespace CAS sets the new start time to the sampled time.
+An overdue scan never skips the grace interval. Dry runs do not rotate.
+An exclusive offline sweep closes all prior epochs before removing their logs.
+
+A writer that wins first is reflected in the root GC must read.
+If GC wins first, the old ETag fails. Every attempt, including a rebase, checks
+the epoch of each proposed first publication against its CAS base. Discard
+expired preparations and reserve fresh IDs for replacement uploads. An
+already published positive reference can still be shared through the normal RC rules.
+
+For example, a file session has staged packs from epochs 7 and 8 when R
+advances to 9 and closes 7. After a definitive refusal, the session removes
+the staged pieces from 7, retains the pack from 8 and seals the uncovered
+ranges from the local spool under new addresses in 9. The commit rebuilds
+dependent metadata and validates every grant again. This also works if an
+orphan sweep already removed the old pack. The session never uses a generic
+`ESTALE` or a lost CAS reply as proof of expiry.
+
+This closes a race even when every PUT completes on time. A writer can upload,
+pause, then try to publish after GC. A separate limitation remains by design.
+An in-flight object PUT can arrive after GC confirmed absence and removed its log.
+That object can leak until an independent inventory sweep. No additional protocol
+for late PUTs is proposed. On a writeback gateway the ordering guarantee applies
+only where PUT success is acknowledged. Remote durability requires separate
+ordering of log, members and root.
+
+## Publication and compaction
+
+The namespace register R names the delta head, GC floor, active scan and
+current and closed epochs. A separate register G names both RC trees and the pending deletion
+queue. Its generations satisfy `cleaned <= applied <= floor <= current`. Each winning delta identifies its root
+generation and predecessor. Two contenders for the same generation can produce
+different objects. Follow only the chain selected by the root. Account for every
+content generation. Maintenance CAS updates have a separate control revision. Reject
+missing history, invalid authentication, overflows and inconsistent checkpoints.
+
+Count live references to packs and logical inodes, and track the physical
+lifetimes of namespace pages and external revisions. A live inode can change
+physical revisions many times. A hard link adds an inode reference without
+duplicating its pack edges. Shared packs must retain all contributing owners.
+Diff the final old and new trees, excluding abandoned preparations.
+
+| Effective state at the CAS base | Allowed operation |
+| --- | --- |
+| Absent (`null`) | First publication of a freshly created identity with a valid creation record |
+| Positive | Add or drop references, with no underflow |
+| Zero | Retain until eligible for deletion. Never increment or create again under this identity |
+
+Effective state includes the RC checkpoint **and all subsequent winning deltas**.
+Aggregate changes within a root commit. Replay commits in generation order so
+that a decrement to zero followed by an increment cannot cancel across commits.
+Enforce the rule when publishing. Discovering resurrection during compaction is
+too late. A writer may prove an existing positive edge from the validated live
+tree. A stale handle, an upload receipt or a missing RC entry cannot prove birth.
+A shared pack gets one birth. The pack writer groups records for one inode.
+Its first publication consumes the upload receipt. Another inode can share
+the pack only on evidence of a live owner. On removal of the last owner, an
+empty OCC row blocks sharing until physical deletion. The [encrypted local WAL](../encrypted-writeback.md)
+binds its pending payloads at remote flush.
+
+## Epoch-qualified addresses
+
+Derive separate name-encryption and nonce keys from the master-protected
+namespace secret with HKDF-SHA256 and the filesystem ID. Encode a kind byte,
+big-endian u64 epoch and 16-byte ID. The first 12 bytes of the keyed HMAC-SHA256
+of that input form the deterministic nonce. AES-256-GCM-SIV authenticates the
+input with AAD `SimultaFS/name/v1`. Encode nonce and ciphertext as lowercase
+hex, splitting off the first two pairs as directories. Decoding verifies
+the canonical spelling and path type. A nonce collision alone cannot alias two
+addresses because the entire authenticated message must decode to one tuple.
+The backend can distinguish the [prefixes](../atomic-namespace.md), group logs
+from one epoch and observe sizes and access patterns.
+
+Normal pack IDs fit existing 16-byte extents by using a u32 epoch and 96
+random bits. Epoch exhaustion stops advancement. Zero is reserved for WAL
+logical bindings. Namespace and GC records carry their epoch separately.
+Direct pack record AAD uses its physical name. WAL data uses a stable logical
+key and every spill attempt can choose a new physical address.
+
+A reservation proves intent only. Two writers can reserve the same address,
+but only a successful create-only PUT can grant first publication. Never
+adopt a conflicting object, even on byte equality. Retry log and control
+collisions with fresh IDs. Other collisions can fail preparation. The
+successful history creation identifies an attempted root CAS in its receipt
+window. After closure no new first publication is legal in that epoch.
+Repeating a stale DELETE cannot touch the same UUID in another epoch.
+
+## Used-object GC and snapshots
+
+A snapshot records its source tree and generation. Every publication attempt
+requires `source_generation >= floor`, including rebases. Previously registered
+snapshots below the floor remain valid. The collector saves an immutable scan,
+then raises the floor to the captured generation and links that scan by R CAS.
+Writers continue to append deltas. Replay starts after G.applied and stops at
+the first retained generation. The floor can therefore be ahead of applied.
+This conservative choice also fences older in-flight writers on an idle
+collection. An unexpired transition blocks all later ones.
+The oldest unconsumed delta can have a dangling predecessor. Never fetch it.
+
+One contiguous lifetime runs from first publication `b` to first zero `d`.
+While live RC is positive, snapshot RC stays zero. At death the collector
+sorts catalog source generations together with sources of drops still in the
+retained suffix. Two binary searches give the number of IDs in `[b,d)`.
+A snapshot at birth counts, one at death does not. If two IDs pin generation
+8 of a pack live from 5 through 9, its snapshot RC becomes two. Each drop in a
+subsequent expired prefix subtracts one. Live edge multiplicity does not
+multiply the number of snapshots. A delayed release records the generation
+that removed the edge. The last logical loss across owners determines death.
+
+Live entries and snapshot-only entries occupy separate trees. The fold
+loads touched hash paths from both. A snapshot drop also scans all pinned
+entries. A first zero with surviving pins moves from the live tree to the
+snapshot-only tree. A final drop removes it. Both path copies form one
+proposal, so a reader never observes half a move.
+
+G publishes both RC references, applied generation, scan ID and pending
+queue with one CAS. The proposal depends on the G revision read before
+rechecking the R scan. Even an idle scan changes that revision before closing
+R. This prevents a stalled installer from publishing after orphan GC resumes.
+A restart seeing the same installed scan closes R without replaying drops.
+A zero row without pins leaves the index in this CAS. Closed objects go
+to the queue by exact physical key. A WAL binding goes to the queue as a
+logical key for a checked namespace CAS. Open physical objects, including
+replaced RC pages and the scan record, still have their original reservation
+logs because orphan GC ignores open cohorts. They remain create-only until
+orphan collection can delete them after closure. This also prevents a
+delayed DELETE from targeting a reused address within the same epoch. Shared pages stay reachable. G itself is
+overwritten in place. Successful DELETEs can be repeated. Only acknowledgment
+of the same queue advances cleaned and clears pending. Reservation logs
+cover abandoned preparations and interrupted cleanup of queue pages.
+
+Restore copies records from retired packs under new identities. A stale view
+can return `ESTALE` after collection. The floor protects snapshot registration
+and publication, without promising indefinite reader lifetime.
+
+## Orphan GC and RC pages
+
+Capture R after epoch closure. Defer under a scan or pending queue. List
+reservations and authenticate the epoch group before reading any log. Before
+deletion verify that the closed epoch and GC revision are unchanged.
+Ordinary commits can advance the namespace ETag. The epoch fence prevents
+new first publications of expired keys. Later sharing requires an existing
+positive source that was already protected at capture. An active scan or
+a changed GC revision invalidates the plan.
+A size or digest mismatch keeps that key and its log for investigation.
+Other members can proceed. Authentication and transport errors abort the pass.
+
+- For ordinary objects, consult the checkpoint plus winning delta suffix. Hand
+  off **both positive and zero** entries to used-object GC. Only an untracked,
+  owned key can be an orphan. A missing delta or unreadable tree aborts deletion.
+- For GC metadata, traverse both published RC trees once per orphan pass
+  and mark the required delta suffix and release jobs. Snapshots retain
+  namespace trees only. RC pages never count themselves. The RC tree
+  routes on successive SHA-256 nibbles of tagged identities. Branches have
+  up to 16 children and leaves hold up to 128 entries. Ordinary compaction
+  reads touched paths and rewrites only changed pages. A drop scans only
+  the snapshot-only partition in addition to the paths needed by the delta.
+  Orphan marking fetches up to eight pages concurrently and retains counts
+  only for candidates and rows needed to replay the suffix. It retains the
+  page names for reachability. Exclusive rebuilds still use a full census.
+- A reachable control page or delta transfers to the published retirement
+  protocol. Its log can go away. Unpublished pages from a failed compaction
+  remain unmarked candidates. Queue pages written in the open epoch keep
+  their logs and are eligible after closure and queue acknowledgment.
+- Delete owned orphans and confirm absence, including members never uploaded.
+  After a partial failure keep the log and retry idempotently. Delete the log
+  only when **every** member is confirmed absent or durably handed off. Finish
+  paginated listing before deleting logs to avoid skipping keys.
+
+## Request budget
+
+For `B` actual upload batches, add `B` log PUTs and eventually `B` log DELETEs.
+Each batch adds one ordered PUT before its payloads. For `N` listed logs
+and `C` closed logs a scan costs about `ceil(N / 1000)` LISTs (at least one)
+and `C` log GETs. Both open groups are skipped before GET. The default
+100,000-member budget covers decoded closed members. A completed scan
+records `cleaned_epoch` in G. Late logs below this watermark remain eligible
+on subsequent passes. A watermark never authorizes a write or a deletion.
+
+At one batch per second and a scan every 300 seconds, about 3,600 logs
+close at each hourly rotation. Just before a steady-state rotation there can
+be 7,200 logs across the two open epochs. After rotation, about eight LISTs
+and 3,600 log GETs are needed if the backend returns 1,000 keys per page.
+Intermediate scans still list the open groups but issue no log GETs for
+them. Add any backlog, candidate reads, RC tree and history reads and
+deletion requests. Size the member budget for a full closing epoch. For
+example, 28 members per second for an hour exceeds the 100,000-member
+default. These are request estimates.
+
+### Local MinIO measurements
+
+These reservation-only measurements used the prior v14 draft on an isolated
+loopback MinIO server backed by tmpfs, using the
+debug build, a two-thread Tokio runtime, eight requests in flight at most
+and writer parallelism two. Format each volume first, count physical objects
+before and after the workload, then run `collect_orphans(false)` three times
+before any deadline expires. The added logs and ciphertext bytes exclude
+formatting. The scans include formatting logs.
+
+| Writes | Added logs | Added log bytes | GETs per scan | Scan time range |
+| --- | ---: | ---: | ---: | ---: |
+| 300 files of 4 KiB in five atomic imports plus two directory creates | 43 | 36,891 | 44 | 146–198 ms |
+| 300 empty files created in separate commits | 821 | 194,721 | 823 | 2.72–4.98 s |
+
+Each scan needed one LIST. The atomic case used groups of 64, 64, 64, 64
+and 44 files. A private import writer stages the encrypted packs, reserves
+them together and dispatches PUTs within the writer limit. This reduced
+additional logs from 336 to 43 in this run. The workload published 300
+packs, 35 pages or spills, seven deltas and seven root changes. The 43
+additional PUTs add about 12% to those 349 writes. The scheduler can group
+other ready uploads differently across runs. Serial commits offer fewer
+opportunities to batch. These local timings exclude remote network latency,
+the work to authenticate expired candidates and index traversal.
+
+Run `scripts/check-gc-tla.sh` for the seven bounded models and negative controls.

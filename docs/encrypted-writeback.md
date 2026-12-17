@@ -3,7 +3,9 @@
 The optional client disk queue acknowledges eligible local changes after an
 encrypted, FULL-synchronous SQLite WAL commit. Namespace publication runs in the
 background through the existing root CAS. This is separate from the gateway's
-cache. Remote header v9, inode v13 and namespace v4 are unchanged.
+cache. Header v17 requires inode v16 and namespace v14. Journal protocol 4
+stores the inputs needed to regenerate deferred release pages. Drain the
+previous client before exporting an older volume. Start with a fresh queue.
 
 ```sh
 simultafs mount /home/me/mnt/volume \
@@ -89,13 +91,34 @@ stores the last processed namespace sequence in the same root CAS. This is a
 reserved logical namespace, not an independent mutable root. Together these
 receipts prevent duplicate replay after a remote commit followed by a lost local
 acknowledgement. Pending encrypted data objects remain until their namespace
-publication is known; restart can reupload missing prepared objects with the same
-UUID and verify bytes on an existing-object response. Completed entries are
-removed: the queue is not a retained read cache or backup.
+publication is known. Completed entries are removed. The queue is neither a
+retained read cache nor a backup.
 
 For rclone writeback, publication means the S3 gateway acknowledged the root. It
 does not establish that Drive has flushed it or upgrade gateway power-loss
 semantics. Remote object durability remains part of the S3 contract.
+
+## Reservation at remote flush
+
+Local admission stores encrypted bytes and stable logical pack IDs in SQLite.
+It needs no remote reservation. Before replay the worker checks the remote
+sequence ledger. For each uncovered record it stages the encrypted pack under
+a create-only logical namespace key. The binding, inode changes and sequence
+become visible together at the namespace CAS. Small values can be embedded.
+Larger values and external metadata revisions receive fresh physical addresses
+in the publication epoch and join the regular reservation batches.
+
+If a competing collector closes the epoch first, replay can stage the same
+ciphertext again under a fresh physical address. Record AAD binds the stable
+logical pack key, so retries do not re-encrypt the file. If the worker loses
+the CAS response, the ledger distinguishes a committed record from an abandoned
+attempt. A disconnected client leaves no permanent remote hold. Losing the
+only copy of an unflushed queue still loses the unpublished data.
+
+A sealed dead pack first loses its logical binding by a checked namespace CAS
+under the pending GC manifest. A later metadata delta retires its spill. A
+stalled worker must still see the same pending manifest after reading its CAS
+base and may not rebase that deletion.
 
 ## Recovery and conflicts
 
@@ -115,8 +138,7 @@ A separate mount without this queue can inspect the remote winner.
 
 Private clone/share construction inside an unpublished transaction does not
 create recoverable file-session intents. Administration still follows its normal
-online/offline rules. Online GC is not implemented by this change; see the
-[retained-root design direction](design/online-gc-retention.md).
+online/offline rules. See [online collection](online-gc.md) for epoch and snapshot handling.
 
 ## Validation
 

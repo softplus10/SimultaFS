@@ -8,7 +8,7 @@ use crate::{
     format::namespace as wire,
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -33,6 +33,8 @@ struct Memory {
     reject_page: AtomicBool,
     value_gate: Mutex<Option<Arc<tokio::sync::Barrier>>>,
     reject_value: AtomicBool,
+    reject_reservation: AtomicBool,
+    collide_history: AtomicBool,
     ambiguous_conflict: AtomicBool,
     forced_root_conflicts: AtomicU64,
     root_reads: AtomicU64,
@@ -61,10 +63,10 @@ impl ObjectStore for Memory {
                     }
                 };
                 if let Some(ns) = fence {
-                    ns.discard_history_offline().await?;
+                    ns.gc_begin().await?;
                 }
             }
-            if key.contains("/namespace/pages/") {
+            if test_key(key).contains("/namespace/pages/") {
                 let delay = self.page_read_delay_ms.load(Ordering::SeqCst);
                 if delay > 0 {
                     tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
@@ -85,7 +87,12 @@ impl ObjectStore for Memory {
     ) -> BoxFuture<'a, Result<PutResult>> {
         Box::pin(async move {
             let root = key.ends_with("namespace/root");
-            if key.contains("/namespace/objects/") {
+            if key.contains("/namespace/reservations/")
+                && self.reject_reservation.load(Ordering::SeqCst)
+            {
+                return Err("injected reservation failure".into());
+            }
+            if test_key(key).contains("/namespace/objects/") {
                 if self.reject_value.swap(false, Ordering::SeqCst) {
                     return Err("injected revision failure".into());
                 }
@@ -94,7 +101,7 @@ impl ObjectStore for Memory {
                     gate.wait().await;
                 }
             }
-            if key.contains("/namespace/pages/") {
+            if test_key(key).contains("/namespace/pages/") {
                 if self.reject_page.swap(false, Ordering::SeqCst) {
                     return Err("injected page failure".into());
                 }
@@ -134,6 +141,17 @@ impl ObjectStore for Memory {
                 return Err("injected root failure".into());
             }
             let mut objects = self.objects.lock().unwrap();
+            if test_key(key).contains("/namespace/history/")
+                && self.collide_history.swap(false, Ordering::SeqCst)
+            {
+                objects.insert(
+                    key.to_owned(),
+                    StoredObject {
+                        bytes: vec![17],
+                        etag: "existing".into(),
+                    },
+                );
+            }
             if objects.get(key).map(|v| v.etag.as_str()) != expected {
                 return Ok(PutResult::Conflict);
             }
@@ -300,9 +318,15 @@ async fn failed_root_publish_leaves_no_partial_metadata_and_offline_sweep_reclai
     assert!(n.commit(&t).await.is_err());
     assert!(bytes(&n, "unit/parent").await.is_none());
     assert!(bytes(&n, "unit/child").await.is_none());
-    assert_eq!(n.sweep_versions(&[], None, 100_000).await.unwrap(), 2);
+    let logs = reservation_keys(&m);
+    assert!(!logs.is_empty());
+    assert_eq!(
+        n.sweep_versions(&[], None, 100_000).await.unwrap(),
+        2 + logs.len()
+    );
     let objects = m.objects.lock().unwrap();
-    assert_eq!(objects.len(), 1);
+    assert_eq!(objects.len(), 2);
+    assert!(objects.contains_key("unit/namespace/gc-root"));
     assert!(objects.contains_key("unit/namespace/root"));
 }
 #[tokio::test]
@@ -416,7 +440,7 @@ async fn a_stale_first_cas_rebases_disjoint_work_and_reuses_preparations() {
             .lock()
             .unwrap()
             .keys()
-            .filter(|k| k.contains("/namespace/pages/"))
+            .filter(|k| test_key(k).contains("/namespace/pages/"))
             .count()
     };
     let before = pages();
@@ -443,7 +467,7 @@ async fn a_stale_first_cas_rebases_disjoint_work_and_reuses_preparations() {
             .lock()
             .unwrap()
             .keys()
-            .filter(|k| k.contains("/namespace/objects/"))
+            .filter(|k| test_key(k).contains("/namespace/objects/"))
             .count()
     };
     let before_revisions = revisions();
@@ -536,7 +560,7 @@ async fn an_unresolved_put_still_fails_closed_after_its_receipt_window_expires()
     let root = crate::format::namespace::Root {
         generation: 257,
         tree: None,
-        recent: (1u128..=256).map(u128::to_le_bytes).collect(),
+        recent: (1u128..=256).map(|v| (1, v.to_le_bytes())).collect(),
         gc: n.gc_root().await.unwrap().0.gc,
         flock_leases: Vec::new(),
     };
@@ -629,6 +653,8 @@ async fn sweep_rejects_a_shared_page_before_listing_or_deleting_candidates() {
         key,
         inline: Vec::new(),
         value: wire::Reference {
+            attempt: None,
+            epoch: 1,
             id: [9; 16],
             len: 1,
         },
@@ -637,13 +663,12 @@ async fn sweep_rejects_a_shared_page_before_listing_or_deleting_candidates() {
     for (id, page) in [([3; 16], leaf)] {
         let plain = page.encode().unwrap();
         let reference = wire::Reference {
+            attempt: None,
+            epoch: 1,
             id,
             len: plain.len() as u32,
         };
-        let name = format!(
-            "unit/namespace/pages/{}",
-            uuid::Uuid::from_bytes(id).simple()
-        );
+        let name = n.page_key(&reference);
         let sealed = wire::seal(
             &SecretKey::from_bytes([2; 32]),
             &[1; 16],
@@ -672,13 +697,12 @@ async fn sweep_rejects_a_shared_page_before_listing_or_deleting_candidates() {
     ]);
     let plain = branch.encode().unwrap();
     let reference = wire::Reference {
+        attempt: None,
+        epoch: 1,
         id: [4; 16],
         len: plain.len() as u32,
     };
-    let name = format!(
-        "unit/namespace/pages/{}",
-        uuid::Uuid::from_bytes(reference.id).simple()
-    );
+    let name = n.page_key(&reference);
     let sealed = wire::seal(
         &SecretKey::from_bytes([2; 32]),
         &[1; 16],
@@ -1055,7 +1079,7 @@ async fn embedded_limit_survives_cold_reads_replacement_and_snapshot_sweep() {
             .lock()
             .unwrap()
             .keys()
-            .filter(|key| key.contains("/namespace/objects/"))
+            .filter(|key| test_key(key).contains("/namespace/objects/"))
             .count()
     };
     assert_eq!(external(), 2, "only the spill and empty value are external");
@@ -1174,10 +1198,7 @@ async fn btree_root_collapse_and_shared_snapshot_child_survive_sweep() {
     }
     assert!(n.commit(&delete).await.unwrap());
     let current = n.begin().await.unwrap().capture_tree().unwrap();
-    let name = format!(
-        "unit/namespace/pages/{}",
-        uuid::Uuid::from_bytes(current.id).simple()
-    );
+    let name = n.page_key(&current);
     let ciphertext = memory.get(&name, 65536 + 256).await.unwrap().unwrap();
     let plain = crate::format::namespace::open(
         &SecretKey::from_bytes([2; 32]),
@@ -1255,7 +1276,7 @@ async fn embedded_values_survive_value_cache_eviction_without_any_external_objec
             .lock()
             .unwrap()
             .keys()
-            .filter(|k| k.contains("/namespace/objects/"))
+            .filter(|k| test_key(k).contains("/namespace/objects/"))
             .count(),
         1
     );
@@ -1283,9 +1304,14 @@ async fn embedded_values_survive_value_cache_eviction_without_any_external_objec
     );
     let duplicate = format!("unit/namespace/objects/e00.{}", old.trim_matches('"'));
     m.put(&duplicate, vec![0; 128], None).await.unwrap();
-    assert_eq!(
-        n.sweep_versions(&[old_tree], None, 100000).await.unwrap(),
-        1 + n.metrics().commits as usize
+    let logs = reservation_keys(&m);
+    assert!(
+        n.sweep_versions(&[old_tree], None, 100000).await.unwrap()
+            >= 1 + n.metrics().commits as usize + logs.len()
+    );
+    assert!(
+        logs.iter()
+            .all(|k| !m.objects.lock().unwrap().contains_key(k))
     );
     assert!(!m.objects.lock().unwrap().contains_key(&duplicate));
     n.evict_value_cache();
@@ -1318,16 +1344,18 @@ async fn prepared_embedded_replacements_publish_only_the_final_value() {
     let writes = recorder.finish().await.unwrap();
     assert_eq!(
         m.objects.lock().unwrap().len(),
-        1,
+        2,
         "recording compact values has no physical PUT"
     );
     let tx = n.begin().await.unwrap();
     assert!(tx.stage_prepared(&writes).await.unwrap());
     assert!(n.commit(&tx).await.unwrap());
+    let logs = reservation_keys(&m);
+    assert!(!logs.is_empty());
     assert_eq!(
         m.objects.lock().unwrap().len(),
-        3,
-        "only the leaf, root register, and retirement history persist"
+        4 + logs.len(),
+        "only the leaf, root registers, delta and reservations persist"
     );
     assert_eq!(
         bytes(&n.with_empty_caches(), "unit/key").await,
@@ -1348,6 +1376,8 @@ async fn sparse_tree(groups: &[(usize, usize)]) -> (Arc<Memory>, NamespaceStore,
             entries.push(wire::Entry {
                 key: key.clone(),
                 value: wire::Reference {
+                    attempt: None,
+                    epoch: 1,
                     id,
                     len: size as u32,
                 },
@@ -1360,13 +1390,12 @@ async fn sparse_tree(groups: &[(usize, usize)]) -> (Arc<Memory>, NamespaceStore,
         let plain = page.encode().unwrap();
         let (first, last, height) = page.bounds();
         let r = wire::Reference {
+            attempt: None,
+            epoch: 1,
             id: [g as u8 + 10; 16],
             len: plain.len() as u32,
         };
-        let name = format!(
-            "unit/namespace/pages/{}",
-            uuid::Uuid::from_bytes(r.id).simple()
-        );
+        let name = n.page_key(&r);
         let ciphertext = wire::seal(
             &SecretKey::from_bytes([2; 32]),
             &[1; 16],
@@ -1387,13 +1416,12 @@ async fn sparse_tree(groups: &[(usize, usize)]) -> (Arc<Memory>, NamespaceStore,
     let page = wire::Page::Branch(children);
     let plain = page.encode().unwrap();
     let r = wire::Reference {
+        attempt: None,
+        epoch: 1,
         id: [200; 16],
         len: plain.len() as u32,
     };
-    let name = format!(
-        "unit/namespace/pages/{}",
-        uuid::Uuid::from_bytes(r.id).simple()
-    );
+    let name = n.page_key(&r);
     m.put(
         &name,
         wire::seal(
@@ -1448,7 +1476,7 @@ async fn deleting_one_key_does_not_compact_unrelated_sparse_siblings() {
             .lock()
             .unwrap()
             .keys()
-            .filter(|k| k.contains("/namespace/pages/"))
+            .filter(|k| test_key(k).contains("/namespace/pages/"))
             .count()
     };
     let before = pages();
@@ -1470,7 +1498,7 @@ async fn merged_drafts_and_collapsed_root_are_never_uploaded() {
             .lock()
             .unwrap()
             .keys()
-            .filter(|k| k.contains("/namespace/pages/"))
+            .filter(|k| test_key(k).contains("/namespace/pages/"))
             .count()
     };
     let before = pages();
@@ -1511,7 +1539,7 @@ async fn rebase_reuses_a_prepared_leaf_when_a_winner_collapses_the_root() {
         .lock()
         .unwrap()
         .keys()
-        .filter(|k| k.contains("/namespace/pages/"))
+        .filter(|k| test_key(k).contains("/namespace/pages/"))
         .count();
     assert!(n.commit(&writer).await.unwrap());
     let after = m
@@ -1519,7 +1547,7 @@ async fn rebase_reuses_a_prepared_leaf_when_a_winner_collapses_the_root() {
         .lock()
         .unwrap()
         .keys()
-        .filter(|k| k.contains("/namespace/pages/"))
+        .filter(|k| test_key(k).contains("/namespace/pages/"))
         .count();
     assert_eq!(
         after - before,
@@ -1538,7 +1566,7 @@ async fn online_gc_prepared_segment_survives_new_content_commits() {
     ns.put("unit/a", vec![1], None).await.unwrap();
     let captured = ns.gc_begin().await.unwrap();
     let history = ns.gc_history(&captured, 100).await.unwrap();
-    let records: Vec<_> = history.iter().map(|(_, h)| h.clone()).collect();
+    let records = ns.gc_fold(&captured, &history, 100).await.unwrap();
     ns.put("unit/new", vec![2], None).await.unwrap();
     let active = ns.gc_root().await.unwrap().0.gc.history;
     let keys = history
@@ -1554,7 +1582,7 @@ async fn online_gc_prepared_segment_survives_new_content_commits() {
             .await
             .unwrap()
             .len(),
-        history.len() + 1
+        1
     );
 }
 
@@ -1565,6 +1593,8 @@ async fn online_gc_backoff_refresh_rechecks_the_publication_floor() {
     tx.put("unit/pending", vec![8], None).await.unwrap();
     ns.put("unit/unrelated", vec![1], None).await.unwrap();
     memory.root_reads.store(0, Ordering::SeqCst);
+    // The unrelated commit defeats CAS #1. Force the rebase and the
+    // independent online collector to conflict, so both reload the register.
     memory.forced_root_conflicts.store(2, Ordering::SeqCst);
     *memory.fence_on_root_read.lock().unwrap() = Some((3, ns.with_empty_caches()));
     assert!(!ns.commit(&tx).await.unwrap());
@@ -1588,4 +1618,561 @@ async fn committed_reads_do_not_register_or_write_to_the_root() {
             .keys()
             .all(|key| !key.contains("/pins/"))
     );
+}
+
+fn reservation_keys(m: &Memory) -> Vec<String> {
+    m.objects
+        .lock()
+        .unwrap()
+        .keys()
+        .filter(|k| k.starts_with("unit/namespace/reservations/"))
+        .cloned()
+        .collect()
+}
+
+#[tokio::test]
+async fn rejected_batch_log_prevents_all_member_puts() {
+    let (m, n) = setup().await;
+    m.reject_reservation.store(true, Ordering::SeqCst);
+    let transaction = n.begin().await.unwrap();
+    transaction
+        .put("unit/spill", vec![5; wire::MAX_INLINE + 1], None)
+        .await
+        .unwrap();
+    assert!(n.commit(&transaction).await.is_err());
+    let name = &n.pack_name(n.new_pack_id(false).unwrap());
+    assert!(n.put_data(name, vec![1], None).await.is_err());
+    assert!(n.put_gc("history", vec![2]).await.is_err());
+    assert_eq!(
+        m.objects.lock().unwrap().len(),
+        2,
+        "only the initial registers exist"
+    );
+}
+
+#[tokio::test]
+async fn reservation_covers_each_immutable_put_and_batches_ready_members() {
+    let (m, n) = setup().await;
+    let tx = n.begin().await.unwrap();
+    for id in 0..4 {
+        tx.put(
+            &format!("unit/spill{id}"),
+            vec![id; wire::MAX_INLINE + 1],
+            None,
+        )
+        .await
+        .unwrap();
+    }
+    assert!(n.commit(&tx).await.unwrap());
+    n.put_data(&n.pack_name(n.new_pack_id(false).unwrap()), vec![8], None)
+        .await
+        .unwrap();
+    let mut covered = std::collections::BTreeSet::new();
+    let mut batched = false;
+    for key in reservation_keys(&m) {
+        let log = n.get_reservation(&key).await.unwrap();
+        batched |= log.members.len() > 1;
+        for member in log.members {
+            assert!(n.matches_reservation(&member).await.unwrap());
+            assert!(covered.insert(member.key));
+        }
+    }
+    assert!(batched);
+    let objects = m.objects.lock().unwrap();
+    assert_eq!(
+        covered,
+        objects
+            .keys()
+            .filter(|k| !k.contains("/namespace/reservations/")
+                && *k != "unit/namespace/root"
+                && *k != "unit/namespace/gc-root")
+            .cloned()
+            .collect()
+    );
+}
+
+#[tokio::test]
+async fn losing_cas_cannot_rebase_a_pack_across_its_closed_epoch() {
+    let (m, n) = setup().await;
+    let id = n.new_pack_id(false).unwrap();
+    let key = n.pack_name(id);
+    n.put_data(&key, vec![42], None).await.unwrap();
+    let epoch = n
+        .get_reservation(&reservation_keys(&m)[0])
+        .await
+        .unwrap()
+        .epoch;
+    let tx = n.begin().await.unwrap();
+    tx.put("unit/publish", vec![3], None).await.unwrap();
+    tx.rc_pack(id, 1, true).unwrap();
+    let mut root = n.gc_root().await.unwrap().0;
+    root.gc.current_epoch = epoch + 2;
+    root.gc.closed_epoch = epoch;
+    root.gc.control += 1;
+    *m.root_replacement.lock().unwrap() = Some(
+        wire::seal(
+            &SecretKey::from_bytes([2; 32]),
+            &[1; 16],
+            "unit/namespace/root",
+            &encryption::algorithm(1).unwrap(),
+            &root.encode().unwrap(),
+            true,
+        )
+        .unwrap(),
+    );
+    let err = n.commit(&tx).await.unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<UploadEpochExpired>()
+            .unwrap()
+            .closed_epoch,
+        epoch
+    );
+    assert_eq!(n.metrics().cas_conflicts, 1);
+    assert_eq!(bytes(&n, "unit/publish").await, None);
+}
+
+#[tokio::test]
+async fn pack_birth_requires_an_unused_receipt_from_a_successful_create() {
+    let (_, n) = setup().await;
+    let id = n.new_pack_id(false).unwrap();
+    for (index, expected) in [false, true, false].into_iter().enumerate() {
+        if index == 1 {
+            let key = n.pack_name(id);
+            n.put_data(&key, vec![42], None).await.unwrap();
+        }
+        let tx = n.begin().await.unwrap();
+        tx.rc_pack(id, 1, true).unwrap();
+        tx.put(&format!("unit/publish{index}"), vec![3], None)
+            .await
+            .unwrap();
+        assert_eq!(matches!(n.commit(&tx).await, Ok(true)), expected);
+    }
+}
+
+#[tokio::test]
+async fn gc_record_collision_reallocates_reserves_and_reseals() {
+    let (m, n) = setup().await;
+    m.collide_history.store(true, Ordering::SeqCst);
+    let reference = n.put_gc("history", vec![1, 2, 3]).await.unwrap();
+    let winner = n.gc_key("history", &reference);
+    assert_eq!(
+        &**n.get_gc("history", &reference).await.unwrap(),
+        &[1, 2, 3]
+    );
+    let logs = reservation_keys(&m);
+    assert_eq!(logs.len(), 2);
+    let mut found = false;
+    for log in logs {
+        let reservation = n.get_reservation(&log).await.unwrap();
+        let member = &reservation.members[0];
+        if member.key == winner {
+            assert!(n.matches_reservation(member).await.unwrap());
+        } else {
+            assert!(n.matches_reservation(member).await.is_err());
+            assert_eq!(m.objects.lock().unwrap()[&member.key].bytes, vec![17]);
+            found = true;
+        }
+    }
+    assert!(found);
+}
+
+#[tokio::test]
+async fn rc_compaction_requires_exact_delta_coverage_and_a_matching_floor() {
+    let (_, ns) = setup().await;
+    ns.put("unit/a", vec![1], None).await.unwrap();
+    ns.put("unit/b", vec![2], None).await.unwrap();
+    let cut = ns.gc_begin().await.unwrap();
+    let deltas = ns.gc_history(&cut, 100).await.unwrap();
+    assert_eq!(deltas.len(), 2);
+    assert!(ns.gc_fold(&cut, &deltas[1..], 100).await.is_err());
+    assert!(ns.gc_fold(&cut, &deltas[..1], 100).await.is_err());
+    let index = ns.gc_fold(&cut, &deltas, 100).await.unwrap();
+    let keys = deltas
+        .iter()
+        .map(|(r, _)| ns.gc_key("history", r))
+        .collect();
+    assert!(ns.gc_install(&cut, &index, &keys).await.unwrap());
+    ns.gc_resume(100).await.unwrap();
+    let first = ns.gc_root().await.unwrap().0;
+    assert_eq!(ns.gc_register().await.unwrap().0.applied, cut.generation);
+    assert!(ns.gc_fold(&first, &[], 100).await.is_ok());
+    ns.put("unit/c", vec![3], None).await.unwrap();
+    let next = ns.gc_begin().await.unwrap();
+    let deltas = ns.gc_history(&next, 100).await.unwrap();
+    let index = ns.gc_fold(&next, &deltas, 100).await.unwrap();
+    assert!(
+        ns.gc_install(&next, &index, &Default::default())
+            .await
+            .unwrap()
+    );
+    let mut mixed = ns.gc_root().await.unwrap().0;
+    mixed.gc.floor = first.gc.floor;
+    assert!(ns.gc_fold(&mixed, &[], 100).await.is_err());
+}
+
+#[tokio::test]
+async fn history_limits_are_checked_before_publication() {
+    let (_, ns) = setup().await;
+    for packs in [true, false] {
+        let tx = ns.begin().await.unwrap();
+        tx.put("unit/sentinel", vec![1], None).await.unwrap();
+        if packs {
+            for n in 1..=crate::format::gc::MAX_PACK_DELTAS + 1 {
+                tx.rc_pack((n as u128).to_be_bytes(), -1, false).unwrap();
+            }
+        } else {
+            for n in 1..=crate::format::gc::MAX_ITEMS + 1 {
+                tx.rc_inode((n as u128).to_be_bytes(), 1).unwrap();
+            }
+        }
+        let error = ns.commit(&tx).await.unwrap_err();
+        assert!(
+            error.to_string().contains("GC delta entry limit"),
+            "{error}"
+        );
+        assert_eq!(bytes(&ns, "unit/sentinel").await, None);
+    }
+}
+
+#[tokio::test]
+async fn standalone_sweep_preserves_snapshot_retirements_and_release_jobs() {
+    use crate::format::gc::{Identity, ReleaseJob};
+    let (_, ns) = setup().await;
+    let job = ns
+        .put_gc(
+            "releases",
+            ReleaseJob {
+                inode: [1; 16],
+                next: None,
+                packs: vec![],
+                keys: vec!["unit/private".into()],
+            }
+            .encode()
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let tx = ns.begin().await.unwrap();
+    tx.put("unit/k", vec![1], None).await.unwrap();
+    tx.retire_pack_refs(job.clone()).unwrap();
+    assert!(ns.commit(&tx).await.unwrap());
+    let saved = ns.gc_root().await.unwrap().0.tree.unwrap();
+    let etag = ns.get("unit/k", 1).await.unwrap().unwrap().etag;
+    ns.put("unit/k", vec![2], Some(&etag)).await.unwrap();
+    ns.sweep_versions(&[saved], None, 1000).await.unwrap();
+    let root = ns.gc_root().await.unwrap().0;
+    let history = ns.gc_history(&root, 1000).await.unwrap();
+    let index = ns.gc_fold(&root, &history, 1000).await.unwrap();
+    assert!(
+        index
+            .counts
+            .iter()
+            .any(|(id, c)| matches!(id, Identity::Metadata(_)) && c.refs == 0)
+    );
+    assert!(history.iter().any(|(_, h)| h.releases.contains(&job)));
+    ns.get_gc("releases", &job).await.unwrap();
+}
+
+#[tokio::test]
+async fn failed_import_does_not_grant_any_partial_pack_birth() {
+    let (m, ns) = setup().await;
+    let id = ns.new_pack_id(false).unwrap();
+    let first = ns.pack_name(id);
+    let second = ns.pack_name(ns.new_pack_id(false).unwrap());
+    m.put(&second, vec![99], None).await.unwrap();
+    let result = ns
+        .put_import_batch(vec![(first.clone(), vec![1]), (second.clone(), vec![2])], 1)
+        .await;
+    assert!(result.is_err());
+    assert_eq!(m.objects.lock().unwrap()[&first].bytes, vec![1]);
+    assert_eq!(m.objects.lock().unwrap()[&second].bytes, vec![99]);
+    let tx = ns.begin().await.unwrap();
+    tx.put("unit/sentinel", vec![1], None).await.unwrap();
+    tx.rc_pack(id, 1, true).unwrap();
+    let err = ns.commit(&tx).await.unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<std::io::Error>().unwrap().raw_os_error(),
+        Some(libc::ESTALE)
+    );
+    assert_eq!(bytes(&ns, "unit/sentinel").await, None);
+}
+
+#[tokio::test]
+async fn split_gc_recovers_after_g_install_before_r_close_and_preserves_appends() {
+    let (m, ns) = setup().await;
+    ns.put("unit/a", vec![1], None).await.unwrap();
+    ns.close_uploads().await;
+    let scan = ns.gc_begin().await.unwrap();
+    let history = ns.gc_history(&scan, 100).await.unwrap();
+    let index = ns.gc_fold(&scan, &history, 100).await.unwrap();
+    let old = ns.gc_key("history", &history[0].0);
+    let keys = BTreeSet::from([
+        old.clone(),
+        ns.gc_key("scans", scan.gc.scanning.as_ref().unwrap()),
+    ]);
+    m.reject_root.store(true, Ordering::SeqCst);
+    assert!(ns.gc_install(&scan, &index, &keys).await.is_err());
+    let peer = ns.with_empty_caches();
+    let gc = peer.gc_register().await.unwrap().0;
+    assert_eq!((gc.applied, gc.cleaned), (1, 0));
+    assert!(gc.pending.is_some());
+    assert!(peer.gc_root().await.unwrap().0.gc.scanning.is_some());
+    assert!(m.objects.lock().unwrap().contains_key(&old));
+    peer.put("unit/b", vec![2], None).await.unwrap();
+    assert_eq!(peer.gc_resume(100).await.unwrap(), 1); // open scan remains reserved
+    assert!(!m.objects.lock().unwrap().contains_key(&old));
+    let root = peer.gc_root().await.unwrap().0;
+    assert!(root.gc.scanning.is_none());
+    assert_eq!(peer.gc_register().await.unwrap().0.cleaned, 1);
+    let suffix = peer.gc_history(&root, 100).await.unwrap();
+    assert_eq!(suffix.len(), 1);
+    assert_eq!(suffix[0].1.generation, 1);
+    peer.gc_fold(&root, &suffix, 100).await.unwrap();
+    assert!(!ns.gc_install(&scan, &index, &keys).await.unwrap());
+}
+
+#[tokio::test]
+async fn rc_path_copy_keeps_unread_siblings_and_queues_only_replaced_pages() {
+    use crate::format::gc::Identity;
+    let (m, ns) = setup().await;
+    let tx = ns.begin().await.unwrap();
+    tx.put("unit/a", vec![1], None).await.unwrap();
+    for i in 1_u128..=300 {
+        tx.rc_inode(i.to_be_bytes(), 1).unwrap();
+    }
+    assert!(ns.commit(&tx).await.unwrap());
+    let scan = ns.gc_begin().await.unwrap();
+    let history = ns.gc_history(&scan, 1000).await.unwrap();
+    let index = ns.gc_fold(&scan, &history, 1000).await.unwrap();
+    let work = BTreeSet::from([ns.gc_key("history", &history[0].0)]);
+    assert!(ns.gc_install(&scan, &index, &work).await.unwrap());
+    ns.gc_resume(1000).await.unwrap();
+    let before = ns
+        .gc_fold(&ns.gc_root().await.unwrap().0, &[], 1000)
+        .await
+        .unwrap();
+    let tx = ns.begin().await.unwrap();
+    tx.put("unit/b", vec![2], None).await.unwrap();
+    tx.rc_inode(2_u128.to_be_bytes(), 2).unwrap();
+    assert!(ns.commit(&tx).await.unwrap());
+    ns.close_uploads().await;
+    let scan = ns.gc_begin().await.unwrap();
+    let history = ns.gc_history(&scan, 1000).await.unwrap();
+    let index = ns
+        .gc_fold_prefix(&scan, &history, scan.generation, 1000, false)
+        .await
+        .unwrap();
+    assert!(index.pages.len() < before.pages.len());
+    let work = BTreeSet::from([ns.gc_key("history", &history[0].0)]);
+    assert!(ns.gc_install(&scan, &index, &work).await.unwrap());
+    ns.gc_resume(1000).await.unwrap();
+    let after = ns
+        .gc_fold(&ns.gc_root().await.unwrap().0, &[], 1000)
+        .await
+        .unwrap();
+    assert_eq!(after.counts[&Identity::Inode(2_u128.to_be_bytes())].refs, 2);
+    assert!(before.pages.intersection(&after.pages).count() >= 12);
+    let objects = m.objects.lock().unwrap();
+    for key in before.pages {
+        assert_eq!(objects.contains_key(&key), after.pages.contains(&key));
+    }
+}
+
+#[tokio::test]
+async fn snapshot_drop_walk_skips_unrelated_live_paths_even_above_the_row_budget() {
+    use crate::format::gc::Identity;
+    let (_, ns) = setup().await;
+    let tx = ns.begin().await.unwrap();
+    tx.put("unit/a", vec![1], None).await.unwrap();
+    for i in 1_u128..=300 {
+        tx.rc_inode(i.to_be_bytes(), 1).unwrap();
+    }
+    assert!(ns.commit(&tx).await.unwrap());
+    let tx = ns.begin().await.unwrap();
+    tx.put("unit/b", vec![2], None).await.unwrap();
+    tx.rc_inode(1_u128.to_be_bytes(), 0).unwrap();
+    assert!(ns.commit(&tx).await.unwrap());
+    let scan = ns.gc_begin().await.unwrap();
+    let history = ns.gc_history(&scan, 1000).await.unwrap();
+    let mut index = ns.gc_fold(&scan, &history, 1000).await.unwrap();
+    let id = Identity::Inode(1_u128.to_be_bytes());
+    index.counts.get_mut(&id).unwrap().snapshot_rc = 1;
+    let work = history
+        .iter()
+        .map(|(r, _)| ns.gc_key("history", r))
+        .collect();
+    assert!(ns.gc_install(&scan, &index, &work).await.unwrap());
+    ns.gc_resume(1000).await.unwrap();
+    let g = ns.gc_register().await.unwrap().0;
+    assert!(g.pinned.is_some() && g.pinned != g.rc);
+    let tx = ns.begin().await.unwrap();
+    tx.retire_snapshot_tree(1).unwrap();
+    tx.put("unit/c", vec![3], None).await.unwrap();
+    assert!(ns.commit(&tx).await.unwrap());
+    let scan = ns.gc_begin().await.unwrap();
+    let history = ns.gc_history(&scan, 64).await.unwrap();
+    let index = ns
+        .gc_fold_prefix(&scan, &history, scan.generation, 64, false)
+        .await
+        .unwrap();
+    assert_eq!(index.counts[&id].snapshot_rc, 1);
+    assert!(index.pages.len() <= 4);
+    let all = ns.gc_fold(&scan, &history, 64).await.unwrap();
+    assert!(all.counts.len() > 300 && all.pages.len() < 64);
+}
+
+#[tokio::test]
+async fn wal_spill_rebinds_after_failed_root_cas_and_rotation() {
+    let (m, ns) = setup().await;
+    let key = "unit/large";
+    let bytes = vec![9; wire::MAX_INLINE + 1];
+    let reference = wire::Reference {
+        attempt: None,
+        epoch: 1,
+        id: [42; 16],
+        len: bytes.len() as u32,
+    };
+    let writes = [PreparedWrite::Put {
+        key: key.into(),
+        reference: reference.clone(),
+        bytes: bytes.clone(),
+        expected: None,
+    }];
+    let tx = ns.begin().await.unwrap();
+    assert!(tx.stage_journaled(&writes).await.unwrap());
+    m.reject_root.store(true, Ordering::SeqCst);
+    assert!(ns.commit(&tx).await.is_err());
+    let old = reservation_keys(&m);
+    ns.close_uploads().await;
+    let retry = ns.with_empty_caches();
+    let tx = retry.begin().await.unwrap();
+    assert!(tx.stage_journaled(&writes).await.unwrap());
+    assert!(retry.commit(&tx).await.unwrap());
+    ns.collect_orphans(true, 100).await.unwrap();
+    assert!(
+        old.iter()
+            .all(|k| !m.objects.lock().unwrap().contains_key(k))
+    );
+    assert_eq!(
+        retry
+            .with_empty_caches()
+            .get(key, bytes.len())
+            .await
+            .unwrap()
+            .unwrap()
+            .bytes,
+        bytes
+    );
+}
+
+#[tokio::test]
+async fn colliding_pack_writers_cannot_adopt_or_overwrite_the_winner() {
+    let (memory, first) = setup().await;
+    let second = first.with_empty_caches();
+    let id = first.new_pack_id(false).unwrap();
+    let name = first.pack_name(id);
+    assert!(matches!(
+        first.put_data(&name, vec![11], None).await.unwrap(),
+        PutResult::Applied(_)
+    ));
+    for bytes in [vec![22], vec![11]] {
+        assert!(matches!(
+            second.put_data(&name, bytes, None).await.unwrap(),
+            PutResult::Conflict
+        ));
+        let tx = second.begin().await.unwrap();
+        tx.put("unit/loser", vec![5], None).await.unwrap();
+        tx.rc_pack(id, 1, true).unwrap();
+        assert!(second.commit(&tx).await.is_err());
+    }
+    let tx = first.begin().await.unwrap();
+    tx.rc_pack(id, 1, true).unwrap();
+    tx.put("unit/winner", vec![1], None).await.unwrap();
+    assert!(first.commit(&tx).await.unwrap());
+    first.close_uploads().await;
+    first.collect_orphans(true, 100).await.unwrap();
+    assert_eq!(memory.objects.lock().unwrap()[&name].bytes, vec![11]);
+    assert_eq!(bytes(&first, "unit/loser").await, None);
+}
+
+#[tokio::test]
+async fn old_epoch_delete_never_targets_reused_uuid_and_keys_are_canonical() {
+    let (memory, ns) = setup().await;
+    let id = crate::crypto::random_uuid().unwrap();
+    let old = ns.address(Kind::Value, 1, id);
+    let current = ns.address(Kind::Value, 2, id);
+    assert_ne!(old, current);
+    assert_ne!(current, ns.address(Kind::Page, 2, id));
+    assert!(!current.contains(&uuid::Uuid::from_bytes(id).simple().to_string()));
+    assert_eq!(ns.parse_address(&current), Some((Kind::Value, 2, id)));
+    assert_eq!(ns.parse_address(&current.to_uppercase()), None);
+    let mut broken = current.clone();
+    let last = broken.pop().unwrap();
+    broken.push(if last == 'a' { 'b' } else { 'a' });
+    assert_eq!(ns.parse_address(&broken), None);
+    let mut first = ns.new_pack_id(false).unwrap();
+    let old_pack = ns.pack_name(first);
+    ns.put_data(&old_pack, vec![1], None).await.unwrap();
+    ns.close_uploads().await;
+    first[..4].copy_from_slice(&3u32.to_be_bytes());
+    let new_pack = ns.pack_name(first);
+    ns.put_data(&new_pack, vec![2], None).await.unwrap();
+    let tx = ns.begin().await.unwrap();
+    tx.put("unit/live", vec![1], None).await.unwrap();
+    tx.rc_pack(first, 1, true).unwrap();
+    assert!(ns.commit(&tx).await.unwrap());
+    ns.collect_orphans(true, 100).await.unwrap();
+    assert!(!memory.objects.lock().unwrap().contains_key(&old_pack));
+    memory.delete(&old_pack).await.unwrap();
+    assert_eq!(memory.objects.lock().unwrap()[&new_pack].bytes, vec![2]);
+    assert_eq!(ns.gc_register().await.unwrap().0.cleaned_epoch, 1);
+}
+
+#[tokio::test]
+async fn epoch_switch_after_preparation_retries_metadata_without_publishing_stale_tree() {
+    let (_, ns) = setup().await;
+    let writer = ns.begin().await.unwrap();
+    writer.put("unit/late", vec![8; 8192], None).await.unwrap();
+    let other = ns.with_empty_caches();
+    other.close_uploads().await;
+    assert!(!ns.commit(&writer).await.unwrap());
+    assert_eq!(bytes(&other, "unit/late").await, None);
+    let retry = ns.begin().await.unwrap();
+    retry.put("unit/late", vec![9; 8192], None).await.unwrap();
+    assert!(ns.commit(&retry).await.unwrap());
+    other.collect_orphans(true, 100).await.unwrap();
+    assert_eq!(bytes(&other, "unit/late").await, Some(vec![9; 8192]));
+}
+
+#[tokio::test]
+async fn losing_cas_rebases_a_pack_across_rotation_while_still_open() {
+    let (_, ns) = setup().await;
+    let id = ns.new_pack_id(false).unwrap();
+    ns.put_data(&ns.pack_name(id), vec![7], None).await.unwrap();
+    let tx = ns.begin().await.unwrap();
+    tx.put("unit/late", vec![1; 8192], None).await.unwrap();
+    tx.rc_pack(id, 1, true).unwrap();
+    let peer = ns.with_empty_caches();
+    peer.tick_epoch().await;
+    assert!(ns.commit(&tx).await.unwrap());
+    assert_eq!(ns.metrics().cas_conflicts, 1);
+    peer.tick_epoch().await;
+    peer.collect_orphans(true, 100).await.unwrap();
+    assert!(peer.get_data(&ns.pack_name(id), 1).await.unwrap().is_some());
+    assert_eq!(bytes(&peer, "unit/late").await, Some(vec![1; 8192]));
+}
+
+#[test]
+fn epoch_rotation_does_not_skip_grace_after_long_idle() {
+    let mut state = crate::format::gc::State {
+        epoch_started: 100,
+        ..Default::default()
+    };
+    assert!(!state.rotate_if_due(99).unwrap());
+    assert!(!state.rotate_if_due(3699).unwrap());
+    assert!(state.rotate_if_due(100_000).unwrap());
+    assert_eq!((state.current_epoch, state.closed_epoch), (2, 0));
+    assert!(!state.rotate_if_due(103_599).unwrap());
+    assert!(state.rotate_if_due(103_600).unwrap());
+    assert_eq!((state.current_epoch, state.closed_epoch), (3, 1));
 }

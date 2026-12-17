@@ -1,14 +1,17 @@
 use super::*;
 
 #[tokio::test]
-async fn lost_chunk_put_reply_is_resolved_by_exact_readback() {
+async fn lost_chunk_put_reply_leaves_an_orphan_and_retry_uses_a_fresh_name() {
     let server = Server::new();
     let (volume, mut file) = server.file_with_single_record_packs(128 * 1024).await;
     *server.state.lose_put_once.lock().unwrap() = Some((false, true));
     let data = vec![7; 128 * 1024];
     file.write(0, &data).await.unwrap();
-    file.commit().await.unwrap();
+    assert!(file.commit().await.is_err());
+    assert!(file.is_dirty());
     assert_eq!(server.state.completed.load(Ordering::SeqCst), 1);
+    file.commit().await.unwrap();
+    assert_eq!(server.state.completed.load(Ordering::SeqCst), 2);
     let mut reader = volume.file(file.base.clone(), &server.cache).unwrap();
     assert_eq!(reader.read(0, data.len()).await.unwrap(), data);
 }
@@ -39,7 +42,7 @@ async fn unapplied_chunk_put_connection_loss_fails_fsync_and_retry_keeps_bytes()
 }
 
 #[tokio::test]
-async fn lost_inode_put_reply_readback_confirms_commit_without_deleting_packs() {
+async fn lost_inode_put_reply_requires_fresh_revision_without_deleting_packs() {
     let server = Server::new();
     let (volume, mut file) = server
         .external_file_with_single_record_packs(128 * 1024)
@@ -51,6 +54,8 @@ async fn lost_inode_put_reply_readback_confirms_commit_without_deleting_packs() 
     let mut replacement = vec![2; 128 * 1024];
     replacement[..3].copy_from_slice(b"new");
     file.write(0, &replacement).await.unwrap();
+    assert!(file.commit().await.is_err());
+    assert!(file.is_dirty());
     file.commit().await.unwrap();
     assert!(!file.is_dirty());
     assert!(
@@ -68,7 +73,7 @@ async fn lost_inode_put_reply_readback_confirms_commit_without_deleting_packs() 
 }
 
 #[tokio::test]
-async fn ambiguous_inode_put_with_failed_readback_reports_error_without_cleanup() {
+async fn ambiguous_inode_put_preserves_previous_revision_without_readback() {
     let server = Server::new();
     let (volume, mut file) = server
         .external_file_with_single_record_packs(128 * 1024)
@@ -93,6 +98,7 @@ async fn ambiguous_inode_put_with_failed_readback_reports_error_without_cleanup(
             .unwrap()
             .contains_key(&retired[0])
     );
+    assert!(server.state.deny_get_once.lock().unwrap().take().is_some());
     // The ambiguous immutable revision upload did not publish the namespace root.
     // Its old committed inode and data remain visible.
     let latest = volume.load(file.base.body.id).await.unwrap();
@@ -403,4 +409,36 @@ async fn a_full_upload_window_backpressures_writes_without_publishing_the_inode(
         volume.load(id).await.unwrap().body.size().unwrap(),
         384 * 1024
     );
+}
+
+#[tokio::test]
+async fn pack_collision_keeps_existing_bytes_and_retry_reseals_under_fresh_id() {
+    let server = Server::new();
+    let chunk = 128 * 1024;
+    let (volume, mut file) = server
+        .file_with_policy(WriterPolicy {
+            chunk_size: chunk,
+            pack_size: 4 * chunk,
+            parallelism: 2,
+        })
+        .await;
+    let data = vec![71; chunk];
+    file.write(0, &data).await.unwrap();
+    let first = file.uploads.staged_pieces().next().unwrap().object;
+    let key = volume.data_name(&first);
+    server
+        .state
+        .objects
+        .lock()
+        .unwrap()
+        .insert(key.clone(), (vec![1, 2], "other".into()));
+    assert!(file.commit().await.is_err());
+    assert!(file.is_dirty());
+    file.commit().await.unwrap();
+    assert_eq!(server.state.objects.lock().unwrap()[&key].0, [1, 2]);
+    assert_ne!(pieces(&file.base.body)[0].object, first);
+    let mut reader = volume
+        .file(volume.load(file.base.body.id).await.unwrap(), &server.cache)
+        .unwrap();
+    assert_eq!(reader.read(0, data.len()).await.unwrap(), data);
 }

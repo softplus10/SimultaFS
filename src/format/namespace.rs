@@ -1,11 +1,11 @@
-//! Atomic namespace v10: shared COW metadata, retained roots and online GC fences.
+//! Atomic namespace v14: shared COW metadata, retained roots and online GC fences.
 use super::{
     codec,
     header::{Algorithm, FormatError, SealedRegion},
 };
 use serde::{Deserialize, Serialize};
 
-pub const VERSION: u16 = 10;
+pub const VERSION: u16 = 14;
 pub const MAX_INLINE: usize = 4096;
 pub const MAX_PAGE: usize = 64 * 1024;
 pub const MAX_ROOT: usize = 16 * 1024;
@@ -18,12 +18,20 @@ pub const MAX_DEPTH: usize = 64;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Reference {
+    /// A retried WAL publication preserves its logical ETag while allocating
+    /// a fresh external ciphertext address on each remote attempt.
+    pub attempt: Option<[u8; 16]>,
+    pub epoch: u64,
     pub id: [u8; 16],
     pub len: u32,
 }
 impl Reference {
     pub fn validate(&self, max: usize) -> Result<(), FormatError> {
-        if self.id == [0; 16] || self.len as usize > max {
+        if self.attempt == Some([0; 16])
+            || self.epoch == 0
+            || self.id == [0; 16]
+            || self.len as usize > max
+        {
             return Err(FormatError::Invalid("namespace reference"));
         }
         Ok(())
@@ -37,7 +45,7 @@ pub struct Root {
     pub generation: u64,
     pub tree: Option<Reference>,
     #[serde(deserialize_with = "codec::bounded::<_, _, RECENT_COMMITS>")]
-    pub recent: Vec<[u8; 16]>,
+    pub recent: Vec<(u64, [u8; 16])>,
     pub gc: super::gc::State,
     #[serde(deserialize_with = "codec::bounded::<_, _, MAX_FLOCK_LEASES>")]
     pub flock_leases: Vec<FlockLease>,
@@ -144,7 +152,7 @@ impl Root {
         if let Some(r) = &root.tree {
             r.validate(MAX_PAGE)?;
         }
-        if root.recent.contains(&[0; 16])
+        if root.recent.iter().any(|(e, id)| *e == 0 || *id == [0; 16])
             || root
                 .recent
                 .iter()

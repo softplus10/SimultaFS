@@ -29,6 +29,10 @@ async fn namespace_links_rename_replacement_symlink_and_deleted_directory() {
     assert_eq!(v.load(file.body.id).await.unwrap().body.nlink, 1);
     assert_eq!(open.read(0, 12).await.unwrap(), b"old snapshot");
     v.unlink(b, "alias").await.unwrap();
+    assert!(matches!(
+        v.link(file.body.id, b, "revive").await,
+        Err(Error::Missing)
+    ));
     open.write(0, b"new").await.unwrap();
     open.commit().await.unwrap();
     assert_eq!(open.base.body.nlink, 0);

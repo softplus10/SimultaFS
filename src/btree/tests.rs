@@ -36,6 +36,7 @@ impl Spec for TestTree {
     }
     fn address(child: &Child) -> Address {
         Address {
+            epoch: 0,
             id: child.id,
             len: child.len,
         }

@@ -39,6 +39,15 @@ pub struct Connection {
 
 pub type ConnectionError = Box<dyn Error + Send + Sync>;
 
+#[derive(Debug)]
+pub(crate) struct ReadLimitExceeded;
+impl std::fmt::Display for ReadLimitExceeded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("S3 object exceeds read limit")
+    }
+}
+impl Error for ReadLimitExceeded {}
+
 fn attempt_timeout(total: Duration) -> Duration {
     (total / 2).max(Duration::from_millis(1))
 }
@@ -396,7 +405,7 @@ impl Connection {
             .content_length()
             .is_some_and(|n| n < 0 || n as u64 > limit as u64)
         {
-            return Err("S3 object exceeds read limit".into());
+            return Err(Box::new(ReadLimitExceeded));
         }
         if let Some((start, end)) = range {
             let expected = format!("bytes {start}-{}/", end - 1);
@@ -424,7 +433,7 @@ impl Connection {
                 .map_err(|_| "S3 GET body stream timed out")??;
             let Some(part) = part else { break };
             if part.len() > limit.saturating_sub(bytes.len()) {
-                return Err("S3 object exceeds read limit".into());
+                return Err(Box::new(ReadLimitExceeded));
             }
             bytes.extend_from_slice(&part);
         }
@@ -486,7 +495,9 @@ impl Connection {
             .build();
         let root_cas = !data
             && expected.is_some()
-            && (key == "namespace/root" || key.ends_with("/namespace/root"));
+            && ["namespace/root", "namespace/gc-root"].iter().any(|&name| {
+                key == name || key.strip_suffix(name).is_some_and(|p| p.ends_with('/'))
+            });
         let mut overrides = aws_sdk_s3::config::Builder::new().timeout_config(put_timeouts);
         if root_cas {
             // A 412 must describe this attempt, not an automatic replay after a
@@ -518,10 +529,11 @@ impl Connection {
                         status,
                     );
                 }
-                // Exact-byte readback resolves ambiguous/retried failures (including a
-                // lost 200 whose retry returned 409/412), while skipping deterministic
-                // client/auth rejections such as 400/401/403/404.
-                if should_readback(status) && !(root_cas && conflict) {
+                // A successful immutable create grants first publication.
+                // Matching bytes after a lost response cannot distinguish our
+                // upload from another writer's. Abandon the attempt instead.
+                let immutable_create = !cache_metadata && expected.is_none();
+                if !immutable_create && should_readback(status) && !(root_cas && conflict) {
                     match self.get_class(key, bytes.len(), data, None, None).await {
                         Ok((Some(current), _)) if current.bytes.as_slice() == bytes.as_ref() => {
                             log::info!(
@@ -977,17 +989,13 @@ mod tests {
             let (mut stalled, _) = listener.accept().await.unwrap();
             let (headers, _) = read_http_request(&mut stalled).await;
             assert!(headers.starts_with("PUT "));
-            // Keep the PUT response pending until its total timeout triggers
-            // the separate exact-byte readback request.
-            let (mut readback, _) = listener.accept().await.unwrap();
-            let (headers, _) = read_http_request(&mut readback).await;
-            assert!(headers.starts_with("GET "));
-            readback
-                .write_all(
-                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                )
-                .await
-                .unwrap();
+            // Keep the PUT response pending. Immutable creates cannot
+            // recover ownership with a second readback request.
+            assert!(
+                tokio::time::timeout(Duration::from_secs(2), listener.accept())
+                    .await
+                    .is_err()
+            );
         });
         let conn = prod_connection(endpoint, Duration::from_secs(1));
         let result = tokio::time::timeout(
@@ -999,7 +1007,7 @@ mod tests {
         assert!(result.is_err());
         tokio::time::timeout(Duration::from_secs(3), server)
             .await
-            .expect("mock PUT/readback server must finish")
+            .expect("mock PUT server must finish")
             .unwrap();
     }
 
@@ -1101,7 +1109,6 @@ mod tests {
         for status in ["412 Precondition Failed", "500 Internal Server Error"] {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let endpoint = format!("http://{}", listener.local_addr().unwrap());
-            let status = status.to_owned();
             let server = tokio::spawn(async move {
                 loop {
                     let (mut stream, _) = listener.accept().await.unwrap();
@@ -1124,6 +1131,19 @@ mod tests {
             });
 
             let conn = prod_connection(endpoint, Duration::from_secs(5));
+            // An identical payload at the losing address is not a grant.
+            if status.starts_with("412") {
+                assert!(matches!(
+                    conn.put_immutable("revision", b"data".to_vec())
+                        .await
+                        .unwrap(),
+                    PutResult::Conflict
+                ));
+                assert!(matches!(
+                    conn.put_data("pack", b"data".to_vec(), None).await.unwrap(),
+                    PutResult::Conflict
+                ));
+            }
             let res = conn.put("ambiguous", b"data".to_vec(), None).await.unwrap();
             assert!(matches!(res, PutResult::Applied(ref e) if e == "\"confirmed\""));
             assert!(server.await.unwrap());

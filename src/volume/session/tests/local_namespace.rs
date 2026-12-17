@@ -20,11 +20,16 @@ async fn remote(server: &Server) -> Arc<Volume> {
     .unwrap()
 }
 async fn configured(server: &Server) -> Arc<Volume> {
-    let base = Volume::format(
+    let base = Volume::format_with_metadata_and_gc_policy(
         Connection::test_client(&server.endpoint),
         "unit/".into(),
         b"local WAL",
         WriterPolicy::default(),
+        crate::format::metadata::Metadata::new(0, 0, 0o755),
+        crate::volume::GcPolicy {
+            retention_seconds: 0,
+            ..Default::default()
+        },
     )
     .await
     .unwrap();
@@ -294,7 +299,7 @@ async fn encrypted_cache_read_yields_while_sqlite_is_busy() {
         release.send(()).unwrap();
     });
     let read =
-        tokio::spawn(async move { v.store.get_data_range(&v.data_name(&[9; 16]), 0, 1).await });
+        tokio::spawn(async move { v.store.get_data_range(&v.data_name(&[0; 16]), 0, 1).await });
     let before = std::time::Instant::now();
     tokio::time::sleep(Duration::from_millis(20)).await;
     assert!(
@@ -660,4 +665,148 @@ async fn flock_namespace_wal_replay_rejects_the_recaptured_inode() {
     assert!(local.journal().unwrap().conflict(id).unwrap().is_some());
     assert_eq!(remote.load(id).await.unwrap().body.size().unwrap(), 0);
     finish(&q, worker).await;
+}
+
+#[tokio::test]
+async fn replay_uploads_the_cached_pack_only_in_the_publication_lane() {
+    let server = Server::new();
+    let v = configured(&server).await;
+    let q = v.enable_commit_queue().unwrap();
+    let loaded = v.create(v.root, "prepared", FILE).await.unwrap();
+    let id = loaded.body.id;
+    let mut file = v.file(loaded, &server.cache).unwrap();
+    let data = vec![74; 4096];
+    file.write(0, &data).await.unwrap();
+    file.commit().await.unwrap();
+    assert_eq!(server.state.pack_puts.load(Ordering::SeqCst), 0);
+    let observer = remote(&server).await;
+    assert!(
+        observer
+            .lookup(observer.root, "prepared")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    drop(file);
+    drop(q);
+    drop(v);
+
+    let resumed = attach(&server, remote(&server).await).await;
+    let q = resumed.enable_commit_queue().unwrap();
+    let worker = tokio::spawn(q.clone().run());
+    q.barrier().await.unwrap();
+    let mut reader = observer
+        .file(observer.load(id).await.unwrap(), &server.cache)
+        .unwrap();
+    assert_eq!(reader.read(0, data.len()).await.unwrap(), data);
+    finish(&q, worker).await;
+}
+
+#[tokio::test]
+async fn wal_pack_survives_epoch_closure_and_restart_before_publication() {
+    let server = Server::new();
+    let observer;
+    let id;
+    let data = vec![79; 8192];
+    let extra = crate::crypto::random_uuid().unwrap();
+    let pack;
+    {
+        let v = configured(&server).await;
+        let _queue = v.enable_commit_queue().unwrap();
+        let loaded = v.create(v.root, "delayed", FILE).await.unwrap();
+        id = loaded.body.id;
+        let mut file = v.file(loaded, &server.cache).unwrap();
+        file.write(0, &data).await.unwrap();
+        file.commit().await.unwrap();
+        observer = remote(&server).await;
+        pack = pieces(&file.base.body)[0].object;
+        assert_eq!(crate::storage::namespace::pack_epoch(&pack), 0);
+        assert!(v.journal().unwrap().cached_object(pack).unwrap().is_some());
+        // A discarded preparation shares this receipt. Keep the admitted
+        // owner's encrypted cache until replay confirms publication.
+        let journal = v.journal().unwrap();
+        let (records, _) = journal.namespace_records().unwrap();
+        let owner = records.iter().find_map(|r| r.owner).unwrap();
+        journal.cache_object(extra, owner, vec![9; 32]).unwrap();
+        v.local_namespace()
+            .unwrap()
+            .abandon_uploads(owner)
+            .await
+            .unwrap();
+        assert!(journal.cached_object(extra).unwrap().is_some());
+    }
+    let ns = observer.store.namespace_store().unwrap();
+    ns.close_uploads().await;
+    observer.collect_orphans(true).await.unwrap();
+    assert!(ns.gc_root().await.unwrap().0.gc.current_epoch > 1);
+    let v = attach(&server, remote(&server).await).await;
+    let q = v.enable_commit_queue().unwrap();
+    let worker = tokio::spawn(q.clone().run());
+    q.barrier().await.unwrap();
+    assert!(v.journal().unwrap().conflict(id).unwrap().is_none());
+    assert!(v.journal().unwrap().cached_object(extra).unwrap().is_none());
+    ns.close_uploads().await;
+    observer.collect_orphans(true).await.unwrap();
+    let mut reader = observer
+        .file(observer.load(id).await.unwrap(), &server.cache)
+        .unwrap();
+    assert_eq!(reader.read(0, data.len()).await.unwrap(), data);
+    finish(&q, worker).await;
+    drop(reader);
+    let spilled = || {
+        server
+            .state
+            .objects
+            .lock()
+            .unwrap()
+            .keys()
+            .filter(|key| key.contains("/namespace/packs/"))
+            .count()
+    };
+    assert_eq!(spilled(), 1);
+    observer.unlink(observer.root, "delayed").await.unwrap();
+    for _ in 0..4 {
+        observer.collect_garbage_online(true).await.unwrap();
+        ns.close_uploads().await;
+        observer.collect_orphans(true).await.unwrap();
+    }
+    assert_eq!(spilled(), 0);
+}
+
+#[tokio::test]
+async fn abandoned_wal_upload_before_admission_is_released_on_restart() {
+    use crate::volume::persistent_writeback::Receipt;
+    let server = Server::new();
+    let id = crate::crypto::random_uuid().unwrap();
+    {
+        let volume = configured(&server).await;
+        let owner = Receipt {
+            inode: volume.root,
+            intent: crate::crypto::random_uuid().unwrap(),
+            sequence: 1,
+        };
+        let journal = volume.journal().unwrap();
+        journal.cache_object(id, owner, vec![12; 32]).unwrap();
+    }
+    let observer = remote(&server).await;
+    let key = observer.data_name(&id);
+    assert!(!server.state.objects.lock().unwrap().contains_key(&key));
+    let resumed = attach(&server, remote(&server).await).await;
+    assert!(
+        resumed
+            .journal()
+            .unwrap()
+            .cached_object(id)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        observer
+            .collect_orphans(true)
+            .await
+            .unwrap()
+            .deleted_objects,
+        0
+    );
+    assert!(!server.state.objects.lock().unwrap().contains_key(&key));
 }

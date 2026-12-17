@@ -15,6 +15,7 @@ mod metadata_cache;
 mod namespace;
 mod offline_snapshots;
 mod online_gc;
+mod orphan_gc;
 mod packs;
 mod persistent;
 mod record_keys;

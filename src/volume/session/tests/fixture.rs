@@ -327,22 +327,23 @@ fn serve(mut stream: TcpStream, s: &State) -> std::io::Result<()> {
             }
         }
     }
+    let label = crate::storage::namespace::test_key(&key);
     let inode_key = s.inode.lock().unwrap().clone();
     let relative = inode_key.split_once('/').map(|(_, r)| r).unwrap_or("");
     let relative = crate::crypto::naming::route_hmac(relative).unwrap_or(relative);
     let is_inode = key == inode_key
-        || (!relative.is_empty() && key.contains(&format!("/namespace/objects/{relative}.")));
+        || (!relative.is_empty() && label.contains(&format!("/namespace/objects/{relative}.")));
     let is_payload = !is_inode && !key.contains("/namespace/");
     if method == "GET" && key.ends_with("/namespace/root") {
         s.root_gets.fetch_add(1, Ordering::SeqCst);
     }
-    if method == "GET" && (!key.contains("/namespace/") || key.contains("/namespace/objects/")) {
+    if method == "GET" && (!key.contains("/namespace/") || label.contains("/namespace/objects/")) {
         s.payload_gets.fetch_add(1, Ordering::SeqCst);
     }
     let take_key = |rule: &Mutex<Option<String>>| {
         let mut rule = rule.lock().unwrap();
         let matches_revision = rule.as_ref().is_some_and(|wanted| {
-            key.contains(&format!(
+            label.contains(&format!(
                 "/namespace/objects/{}.",
                 crate::crypto::naming::route_hmac(
                     wanted.split_once('/').map(|(_, r)| r).unwrap_or(wanted)
@@ -359,7 +360,9 @@ fn serve(mut stream: TcpStream, s: &State) -> std::io::Result<()> {
     };
     let denied_get = method == "GET" && take_key(&s.deny_get_once);
     let truncated_get = method == "GET" && take_key(&s.truncate_get_once);
-    let lost_put = if method == "PUT" {
+    // Faults aimed at a payload or inode must survive its reservation PUT.
+    let reservation = key.contains("/namespace/reservations/");
+    let lost_put = if method == "PUT" && !reservation {
         let mut rule = s.lose_put_once.lock().unwrap();
         if rule.is_some_and(|(target_inode, _)| target_inode == is_inode) {
             rule.take().map(|(_, apply)| apply)
@@ -419,7 +422,7 @@ fn serve(mut stream: TcpStream, s: &State) -> std::io::Result<()> {
                     gate = s.gate.wait(gate).unwrap();
                 }
             }
-            if is_payload || key.contains("/snapshots/") {
+            if is_payload || label.contains("/snapshots/") {
                 s.started.fetch_add(1, Ordering::SeqCst);
                 let mut gate = s.block.lock().unwrap();
                 while *gate && !s.stop.load(Ordering::SeqCst) {
@@ -430,7 +433,7 @@ fn serve(mut stream: TcpStream, s: &State) -> std::io::Result<()> {
                 let mut rule = s.deny_put_once.lock().unwrap();
                 if let Some((wanted, left)) = rule.as_mut() {
                     if wanted == &key
-                        || key.contains(&format!(
+                        || label.contains(&format!(
                             "/namespace/objects/{}.",
                             crate::crypto::naming::route_hmac(
                                 wanted.split_once('/').map(|(_, r)| r).unwrap_or(wanted)
@@ -455,6 +458,7 @@ fn serve(mut stream: TcpStream, s: &State) -> std::io::Result<()> {
             if forced
                 || (!is_inode
                     && !key.contains("/namespace/pins/")
+                    && !reservation
                     && s.deny_chunks.load(Ordering::SeqCst))
                 || (is_inode && s.deny_inode.load(Ordering::SeqCst))
             {
@@ -483,13 +487,13 @@ fn serve(mut stream: TcpStream, s: &State) -> std::io::Result<()> {
                     if key.contains("/packs/") {
                         s.pack_puts.fetch_add(1, Ordering::SeqCst);
                     }
-                    if key.contains("/namespace/objects/") {
+                    if label.contains("/namespace/objects/") {
                         s.metadata_puts.fetch_add(1, Ordering::SeqCst);
                     }
                     if body.starts_with(b"SMTFSINO") {
                         s.inode_puts.fetch_add(1, Ordering::SeqCst);
                     }
-                    if key.contains("/namespace/pages/") {
+                    if label.contains("/namespace/pages/") {
                         s.page_puts.fetch_add(1, Ordering::SeqCst);
                     }
                     if key.ends_with("/namespace/root") {

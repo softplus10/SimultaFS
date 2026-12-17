@@ -47,6 +47,7 @@ impl Database {
             CREATE TABLE IF NOT EXISTS intents(id TEXT PRIMARY KEY, inode BLOB NOT NULL, sequence INTEGER NOT NULL, owner BLOB, pinned INTEGER NOT NULL DEFAULT 0);
             CREATE INDEX IF NOT EXISTS inode_intents ON intents(inode,sequence);
             CREATE TABLE IF NOT EXISTS pack_members(pack TEXT NOT NULL, token BLOB NOT NULL, PRIMARY KEY(pack,token)) WITHOUT ROWID;
+            CREATE INDEX IF NOT EXISTS pack_owner ON pack_members(token);
             CREATE TABLE IF NOT EXISTS namespace_state(sequence INTEGER PRIMARY KEY, failed INTEGER NOT NULL DEFAULT 0);
             CREATE TABLE IF NOT EXISTS publication_owners(owner TEXT PRIMARY KEY, sequence INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS usage(singleton INTEGER PRIMARY KEY CHECK(singleton=1), used INTEGER NOT NULL, quota INTEGER NOT NULL);")?;

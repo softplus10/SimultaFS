@@ -4,6 +4,8 @@ use simultafs::{
 };
 fn reference() -> Reference {
     Reference {
+        attempt: None,
+        epoch: 1,
         id: [1; 16],
         len: 32,
     }
@@ -44,7 +46,7 @@ fn root_history_is_bounded_unique_and_matches_generation() {
     let root = Root {
         generation: 2,
         tree: Some(reference()),
-        recent: vec![[1; 16], [2; 16]],
+        recent: vec![(1, [1; 16]), (1, [2; 16])],
         gc: Default::default(),
         flock_leases: Vec::new(),
     };
@@ -55,11 +57,11 @@ fn root_history_is_bounded_unique_and_matches_generation() {
             ..root.clone()
         },
         Root {
-            recent: vec![[1; 16], [1; 16]],
+            recent: vec![(1, [1; 16]), (1, [1; 16])],
             ..root.clone()
         },
         Root {
-            recent: vec![[0; 16], [1; 16]],
+            recent: vec![(1, [0; 16]), (1, [1; 16])],
             ..root
         },
     ] {
@@ -124,6 +126,8 @@ fn entry() -> Entry {
     Entry {
         key: "inode-key".into(),
         value: Reference {
+            attempt: None,
+            epoch: 1,
             id: [1; 16],
             len: 3,
         },
@@ -179,17 +183,49 @@ fn rejects_older_namespace_versions_before_reading_canonical_values() {
 }
 
 #[test]
-fn gc_control_rejects_invalid_floors_and_worker_identities() {
-    use simultafs::format::gc::{State, Worker};
+fn gc_control_rejects_invalid_floors_and_checkpoints() {
+    use simultafs::format::gc::{GcRoot, State};
     for gc in [
+        GcRoot {
+            cleaned: 1,
+            ..Default::default()
+        },
+        GcRoot {
+            applied: 1,
+            cleaned: 1,
+            ..Default::default()
+        },
+        GcRoot {
+            installed: Some(Reference {
+                id: [0; 16],
+                ..reference()
+            }),
+            ..Default::default()
+        },
+    ] {
+        assert!(gc.validate().is_err());
+    }
+    for gc in [
+        State {
+            current_epoch: 2,
+            closed_epoch: 2,
+            ..Default::default()
+        },
+        State {
+            current_epoch: 4,
+            closed_epoch: 1,
+            ..Default::default()
+        },
         State {
             floor: 2,
             ..Default::default()
         },
         State {
-            worker: Some(Worker {
+            scanning: Some(simultafs::format::namespace::Reference {
+                attempt: None,
+                epoch: 1,
                 id: [0; 16],
-                expires: 120,
+                len: 1,
             }),
             ..Default::default()
         },
@@ -197,7 +233,7 @@ fn gc_control_rejects_invalid_floors_and_worker_identities() {
         let root = Root {
             generation: 1,
             tree: None,
-            recent: vec![[1; 16]],
+            recent: vec![(1, [1; 16])],
             gc,
             flock_leases: Vec::new(),
         };
@@ -213,6 +249,8 @@ fn shared_tree_branches_accept_128_children_and_reject_namespace_v4() {
             last: format!("k{i:04}"),
             height: 0,
             page: Reference {
+                attempt: None,
+                epoch: 1,
                 id: [(i + 1) as u8; 16],
                 len: 32,
             },
@@ -255,6 +293,8 @@ fn embedded_byte_codec_preserves_sequence_wire_bytes_in_both_directions() {
         let value = Entry {
             key: "key".into(),
             value: Reference {
+                attempt: None,
+                epoch: 1,
                 id: [1; 16],
                 len: len as u32,
             },

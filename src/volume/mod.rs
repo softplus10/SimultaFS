@@ -75,7 +75,11 @@ impl Error {
             Self::NoSpace => Self::NoSpace,
             Self::NoMemory => Self::NoMemory,
             Self::Other(source) => {
-                if let Some(code) = source
+                if let Some(expired) =
+                    source.downcast_ref::<crate::storage::namespace::UploadEpochExpired>()
+                {
+                    Self::Other((*expired).into())
+                } else if let Some(code) = source
                     .downcast_ref::<std::io::Error>()
                     .and_then(|e| e.raw_os_error())
                 {
@@ -146,6 +150,8 @@ pub mod flock;
 mod fsck;
 mod gc;
 mod online_gc;
+mod orphan_gc;
+pub use crate::storage::namespace::OrphanGcReport;
 #[cfg(test)]
 use online_gc::OnlineGcOptions;
 pub use online_gc::OnlineGcReport;
@@ -633,11 +639,10 @@ impl Volume {
         ))
     }
     fn data_name(&self, object: &[u8; 16]) -> String {
-        format!(
-            "{}packs/{}",
-            self.data_prefix,
-            uuid::Uuid::from_bytes(*object).simple()
-        )
+        self.store
+            .namespace_store()
+            .expect("pack requires namespace")
+            .pack_name(*object)
     }
     fn data_record_len(piece: &Piece, suite: &Algorithm) -> Result<usize> {
         Ok(piece.chunk_len as usize + encryption::nonce_size(suite)? + encryption::TAG_SIZE)
@@ -745,6 +750,9 @@ impl Volume {
         body: &InodeBody,
         expected: Option<&str>,
     ) -> Result<String> {
+        if expected.is_some() && loaded.body.nlink == 0 && body.nlink != 0 {
+            return Err(Error::Missing);
+        }
         let name = self.inode_name(&body.id)?;
         let object = objects::seal_inode_with_extensions(
             &self.master,
@@ -757,13 +765,22 @@ impl Volume {
         )?;
         match self.store.put(&name, object.encode()?, expected).await? {
             PutResult::Applied(etag) => {
-                if body.nlink == 0 && self.store.capture_generation().is_some() {
-                    self.store.retire_inode(body.id, etag.clone())?;
+                if self.store.capture_generation().is_some() {
+                    self.record_inode_refs(body, &etag)?;
                 }
                 Ok(etag)
             }
             PutResult::Conflict => Err(Error::Conflict),
         }
+    }
+    // Preuploads and journal replay stage the final revision separately. Record
+    // its absolute count in the same transaction that publishes that revision.
+    fn record_inode_refs(&self, body: &InodeBody, etag: &str) -> Result<()> {
+        self.store.rc_inode(body.id, body.nlink)?;
+        if body.nlink == 0 {
+            self.store.retire_inode(body.id, etag.to_owned())?;
+        }
+        Ok(())
     }
     async fn create_inode(
         &self,

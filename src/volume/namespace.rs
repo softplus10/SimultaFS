@@ -252,7 +252,9 @@ impl Volume {
             let mut l = self.load_writable(id).await?;
             let mut b = l.body.clone();
             b.nlink = if delta < 0 {
-                b.nlink.saturating_sub(delta.unsigned_abs())
+                b.nlink
+                    .checked_sub(delta.unsigned_abs())
+                    .ok_or(Error::Invalid)?
             } else {
                 b.nlink.checked_add(delta as u32).ok_or(Error::TooLarge)?
             };
@@ -278,6 +280,9 @@ impl Volume {
     ) -> Result<Loaded> {
         validate_name(name)?;
         let l = self.load(id).await?;
+        if l.body.nlink == 0 {
+            return Err(Error::Missing);
+        }
         if l.body.kind == inode::DIRECTORY {
             return Err(Error::Permission);
         }

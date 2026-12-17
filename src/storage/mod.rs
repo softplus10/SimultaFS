@@ -11,6 +11,12 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// Provider-neutral conditional object store used by `volume`.
 pub trait ObjectStore: Send + Sync {
+    fn rc_pack(&self, _pack: [u8; 16], _delta: i64, _fresh: bool) -> Result<(), ConnectionError> {
+        Err("pack delta outside a namespace transaction".into())
+    }
+    fn rc_inode(&self, _inode: [u8; 16], _links: u32) -> Result<(), ConnectionError> {
+        Err("inode count outside a namespace transaction".into())
+    }
     fn retire_pack_refs(
         &self,
         _job: crate::format::namespace::Reference,
@@ -22,10 +28,7 @@ pub trait ObjectStore: Send + Sync {
     fn index_reader(&self, _roots: &[String]) -> Option<Arc<dyn ObjectStore>> {
         None
     }
-    fn retire_snapshot_tree(
-        &self,
-        _tree: crate::format::namespace::Reference,
-    ) -> Result<(), ConnectionError> {
+    fn retire_snapshot_tree(&self, _generation: u64) -> Result<(), ConnectionError> {
         Err("snapshot retirement outside a namespace transaction".into())
     }
     fn capture_generation(&self) -> Option<u64> {
@@ -64,6 +67,10 @@ pub trait ObjectStore: Send + Sync {
     }
     /// Guard offline scans by the entire pinned root, without per-key read tracking.
     fn require_unchanged_root(&self) {}
+    /// Record when a deferred pack edge was logically removed.
+    fn set_release_origin(&self, _generation: u64) -> Result<(), ConnectionError> {
+        Err("release outside transaction".into())
+    }
     /// Fence GC maintenance writes against checkpoint retirement.
     fn require_gc_scan(&self, _scan: &crate::format::namespace::Reference) -> bool {
         false

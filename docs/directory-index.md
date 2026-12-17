@@ -45,16 +45,16 @@ within the writer limits; unrelated sparse siblings are not compacted.
 New pages and directory inode revisions are staged in the same [namespace
 transaction](atomic-namespace.md). A single namespace-root CAS publishes every
 parent and link-count change, including cross-directory rename. Retired physical
-metadata remains available until exclusive offline GC.
+metadata is subject to retention and snapshot protection.
 
 Full directory listing remains O(number of pages). FUSE directory handles use
 bounded name cursors and read at most 128 entries per batch; the bulk Volume::list
 API still materializes the entry list for callers that request it. A bulk directory replacement rebuilds an index;
-ordinary namespace callbacks use path edits. There is no interrupted-operation
-recovery or online orphan sweep. Unpublished pages and failed cleanup can leak
-objects; an [offline collector](garbage-collection.md) can reclaim them.
+ordinary namespace callbacks use path edits. The [reservation sweep](online-gc.md)
+collects unpublished pages. An [offline collector](garbage-collection.md)
+can reclaim late arrivals.
 
 ## Compatibility
 
-Header v13/inode v16 require a fresh volume. Directory payload v1/v2 and file-index
-payloads retain their encodings; directory page v2 and namespace v10 require the new client.
+Header v17/inode v16 require a fresh volume. Directory payload v1/v2 and file-index
+payloads retain their encodings; directory page v2 and namespace v14 require the new client.

@@ -42,17 +42,31 @@ pub struct GcReport {
     pub deleted_objects: usize,
     /// Retired physical namespace pages/revisions reclaimed only by offline sweep.
     pub namespace_versions_deleted: usize,
+    snapshot_lifetimes: BTreeMap<crate::format::gc::Identity, (u64, u64, u64)>,
+    inode_links: BTreeMap<[u8; 16], u32>,
     pub(super) current_packs:
         BTreeMap<[u8; 16], (crate::format::gc::PackStamp, BTreeSet<[u8; 16]>)>,
     pub deleted_bytes: u64,
 }
 pub(super) type Inventory = BTreeMap<String, ListedObject>;
 pub(super) struct Reachable {
+    links: BTreeMap<[u8; 16], u32>,
     pub packs: BTreeMap<[u8; 16], (crate::format::gc::PackStamp, BTreeSet<[u8; 16]>)>,
     pub objects: BTreeSet<String>,
     pub inodes: BTreeMap<[u8; 16], u8>,
     pub etags: BTreeMap<String, String>,
     pub logical_bytes: u64,
+}
+
+fn note_snapshot(
+    lifetimes: &mut BTreeMap<crate::format::gc::Identity, (u64, u64, u64)>,
+    id: crate::format::gc::Identity,
+    g: u64,
+) {
+    let (min, max, count) = lifetimes.entry(id).or_insert((g, g, 0));
+    *min = (*min).min(g);
+    *max = (*max).max(g);
+    *count += 1;
 }
 
 fn add(total: &mut u64, value: u64) -> Result<()> {
@@ -156,6 +170,7 @@ impl Volume {
         inspect: &mut impl FnMut(&Loaded, &Piece) -> Result<()>,
     ) -> Result<Reachable> {
         let mut live = BTreeSet::new();
+        let mut links = BTreeMap::new();
         let mut seen = BTreeMap::from([(self.root, inode::DIRECTORY)]);
         let mut todo = vec![(self.root, inode::DIRECTORY)];
         let mut etags = BTreeMap::new();
@@ -174,6 +189,7 @@ impl Volume {
             if inventory[&name].etag != loaded.etag {
                 return Err(Error::Conflict);
             }
+            links.insert(id, loaded.body.nlink);
             etags.insert(name, loaded.etag.clone());
             match kind {
                 inode::DIRECTORY => {
@@ -225,6 +241,7 @@ impl Volume {
             }
         }
         Ok(Reachable {
+            links,
             packs: BTreeMap::new(),
             objects: live,
             inodes: seen,
@@ -281,6 +298,7 @@ impl Volume {
         let mut report = GcReport {
             listed_objects: inventory.len(),
             live_inodes: tree.inodes.len(),
+            inode_links: tree.links,
             current_packs: tree.packs,
             logical_file_bytes: tree.logical_bytes,
             ..Default::default()
@@ -292,15 +310,25 @@ impl Volume {
                 .snapshot_inventory(info, &inventory, options.max_objects)
                 .await?;
             let tree = view.reachable(&saved_inventory).await?;
+            use crate::format::gc::Identity;
+            for id in tree
+                .inodes
+                .keys()
+                .copied()
+                .map(Identity::Inode)
+                .chain(tree.packs.keys().copied().map(Identity::Pack))
+            {
+                note_snapshot(&mut report.snapshot_lifetimes, id, info.generation);
+            }
             for key in &tree.objects {
                 if !current_objects.contains(key)
-                    && let Some(id) = key.strip_prefix(&format!("{}packs/", self.data_prefix))
+                    && let Some(id) = self
+                        .store
+                        .namespace_store()
+                        .ok_or(Error::Invalid)?
+                        .pack_id(key)
                 {
-                    report.snapshot_only_packs.insert(
-                        *uuid::Uuid::parse_str(id)
-                            .map_err(|_| Error::Invalid)?
-                            .as_bytes(),
-                    );
+                    report.snapshot_only_packs.insert(id);
                 }
             }
             for id in &report.snapshot_only_packs {
@@ -323,7 +351,12 @@ impl Volume {
             add(&mut report.listed_bytes, object.size)?;
             if live.contains(name) {
                 add(&mut report.live_bytes, object.size)?;
-            } else if owned_key(&self.prefix, name) {
+            } else if owned_key(&self.prefix, name)
+                || self
+                    .store
+                    .namespace_store()
+                    .is_some_and(|n| n.pack_id(name).is_some())
+            {
                 report.unreferenced_objects += 1;
                 add(&mut report.unreferenced_bytes, object.size)?;
                 candidates.push(object);
@@ -361,6 +394,93 @@ impl Volume {
 }
 
 impl Volume {
+    // Exclusive GC can reconstruct the complete checkpoint even when old
+    // history is corrupt. Keep snapshot-only bytes as zero references with
+    // conservative intervals so online snapshot deletion can retire them.
+    async fn rebuild_gc_indexes(&self, report: &GcReport, limit: usize) -> Result<()> {
+        use crate::format::gc::{Count, Identity};
+        let ns = self.store.namespace_store().ok_or(Error::Invalid)?;
+        let (root, etag) = ns.gc_root().await?;
+        let mut index = crate::storage::namespace::Checkpoint::default();
+        let mut lifetimes = report.snapshot_lifetimes.clone();
+        let view = self.view(ns.frozen(root.tree.clone().ok_or(Error::Invalid)?));
+        let mut live = BTreeSet::new();
+        ns.gc_mark_tree(
+            root.tree.as_ref().ok_or(Error::Invalid)?,
+            &mut live,
+            &mut BTreeMap::new(),
+            limit,
+            None,
+        )
+        .await?;
+        for snapshot in view.read_snapshot_catalog().await?.catalog.snapshots {
+            let mut saved = BTreeSet::new();
+            ns.gc_mark_tree(
+                &snapshot.tree,
+                &mut saved,
+                &mut BTreeMap::new(),
+                limit,
+                None,
+            )
+            .await?;
+            for key in saved {
+                note_snapshot(&mut lifetimes, Identity::Metadata(key), snapshot.generation);
+            }
+            if lifetimes.len() > limit {
+                return Err(Error::TooLarge);
+            }
+        }
+        let current = report
+            .inode_links
+            .iter()
+            .map(|(&id, &n)| (Identity::Inode(id), u64::from(n)))
+            .chain(
+                report
+                    .current_packs
+                    .iter()
+                    .map(|(&id, (_, owners))| (Identity::Pack(id), owners.len() as u64)),
+            )
+            .chain(live.into_iter().map(|k| (Identity::Metadata(k), 1)));
+        for (id, refs) in current {
+            let birth = lifetimes.remove(&id).map_or(root.generation, |v| v.0);
+            index.counts.insert(
+                id,
+                Count {
+                    birth,
+                    refs,
+                    ..Default::default()
+                },
+            );
+        }
+        for (id, (birth, last, snapshot_rc)) in lifetimes {
+            let retirement = if let Identity::Pack(pack) = &id {
+                let (row, _) = view.read_shared_pack(pack).await?.ok_or(Error::Invalid)?;
+                if !row.inodes.is_empty() || row.retirement.is_none() {
+                    return Err(Error::Invalid);
+                }
+                row.retirement
+            } else {
+                None
+            };
+            let death = last
+                .checked_add(1)
+                .filter(|&d| d <= root.generation)
+                .ok_or(Error::Invalid)?;
+            index.counts.insert(
+                id,
+                Count {
+                    birth,
+                    death: Some(death),
+                    snapshot_rc,
+                    retirement,
+                    ..Default::default()
+                },
+            );
+        }
+        ns.reset_checkpoint(root, etag, &index).await?;
+        Ok(())
+    }
+
     pub async fn collect_garbage(&self, options: GcOptions) -> Result<GcReport> {
         if options.delete {
             let preflight = self
@@ -371,11 +491,6 @@ impl Volume {
                     })
                     .await
                 })
-                .await?;
-            self.store
-                .namespace_store()
-                .ok_or(Error::Invalid)?
-                .discard_history_offline()
                 .await?;
             for group in preflight
                 .current_packs
@@ -411,7 +526,8 @@ impl Volume {
         if options.delete
             && let Some(namespace) = self.store.namespace_store()
         {
-            namespace.discard_history_offline().await?;
+            self.rebuild_gc_indexes(&report, options.max_objects)
+                .await?;
             let namespace = namespace.with_empty_caches();
             let transaction = namespace.begin().await?;
             let view = self.view(transaction.clone());

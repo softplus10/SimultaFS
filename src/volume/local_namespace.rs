@@ -122,6 +122,8 @@ pub(crate) struct Record {
     pub owner: Option<Receipt>,
     objects: Vec<Id>,
     fence: Option<super::flock::WriteFence>,
+    /// Recreate deferred release pages with fresh IDs on every remote attempt.
+    release_pages: Vec<crate::format::gc::ReleaseJob>,
 }
 pub(super) struct Prepared {
     transaction: Arc<Transaction>,
@@ -180,6 +182,17 @@ impl Volume {
         let namespace = self.store.namespace_store().ok_or(Error::Invalid)?;
         let transaction = namespace.begin().await?.fork_workspace()?;
         let (records, sequence) = journal.blocking(|j| j.namespace_records()).await?;
+        // This client exclusively owns the queue and admission has not begun.
+        // Keep all packs named by a recoverable record, even without an owner.
+        let pending: BTreeSet<_> = records
+            .iter()
+            .flat_map(|r| r.objects.iter().copied())
+            .collect();
+        for id in journal.blocking(|j| j.unadmitted_packs()).await? {
+            if !pending.contains(&id) {
+                journal.blocking(move |j| j.forget_unadmitted(id)).await?;
+            }
+        }
         let local = Arc::new(LocalNamespace {
             admission: tokio::sync::Mutex::new(()),
             state: Mutex::new(State {
@@ -455,17 +468,15 @@ impl LocalNamespace {
         } else {
             None
         };
-        let objects = if let Reply::Loaded(loaded) = &reply
-            && matches!(kind, Kind::Publish { .. })
-        {
-            pieces(&loaded.body)
-                .into_iter()
-                .map(|p| p.object)
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .collect()
-        } else {
-            vec![]
+        let objects = match &kind {
+            Kind::Publish {
+                id, before, after, ..
+            } => after
+                .iter()
+                .filter(|(pack, stamp)| stamp.owner == *id && !before.contains_key(*pack))
+                .map(|(pack, _)| *pack)
+                .collect(),
+            _ => Vec::new(),
         };
         let mut dependencies = parents.into_iter().collect::<Vec<_>>();
         dependencies.extend(
@@ -474,6 +485,21 @@ impl LocalNamespace {
                 .copied()
                 .filter(|_| !matches!(kind, Kind::Create { .. } | Kind::AclCreate { .. })),
         );
+        let mut release_pages = Vec::new();
+        if let Kind::Publish { release, .. } = &kind {
+            let mut next = release.clone();
+            let mut seen = BTreeSet::new();
+            while let Some(r) = next {
+                if !seen.insert(r.id) || seen.len() > 100_000 {
+                    return Err(Error::Invalid);
+                }
+                let mut page = crate::format::gc::ReleaseJob::decode(
+                    &self.namespace.get_gc("releases", &r).await?,
+                )?;
+                next = page.next.take();
+                release_pages.push(page);
+            }
+        }
         let record = Record {
             sequence: 0,
             kind,
@@ -485,6 +511,7 @@ impl LocalNamespace {
             owner,
             objects,
             fence,
+            release_pages,
         };
         Ok(Prepared {
             transaction,
@@ -606,12 +633,21 @@ impl LocalNamespace {
                     return Err(Error::Conflict);
                 }
                 let after = volume.load(*id).await?;
+                let mut fresh = None;
+                if !tx.is_workspace() {
+                    for job in record.release_pages.iter().rev() {
+                        let mut page = job.clone();
+                        page.next = fresh;
+                        fresh = Some(self.namespace.put_gc("releases", page.encode()?).await?);
+                    }
+                    if fresh.is_some() != release.is_some() {
+                        return Err(Error::Invalid);
+                    }
+                }
+                let release = if tx.is_workspace() { release } else { &fresh };
                 volume
                     .reconcile_pack_maps(*id, before, packs, release.as_ref())
                     .await?;
-                if after.body.nlink == 0 {
-                    volume.store.retire_inode(*id, after.etag.clone())?;
-                }
                 Reply::Loaded(Box::new(after))
             }
             other => {
@@ -686,14 +722,11 @@ impl LocalNamespace {
             volume.check_write_fence(*id, record.fence).await?;
         }
         let reply = self.replay(volume, tx, record).await?;
-        // Journal replay preserves revision IDs after semantic edits. Retire
-        // exactly the installed revision, rather than the temporary replay ID.
+        // Semantic journal edits can replace temporary revisions. Record the
+        // count and any retirement against the installed revision.
         for id in &record.affected {
-            if let Ok(loaded) = volume.load(*id).await
-                && loaded.body.nlink == 0
-            {
-                volume.store.retire_inode(*id, loaded.etag)?;
-            }
+            let loaded = volume.load(*id).await?;
+            volume.record_inode_refs(&loaded.body, &loaded.etag)?;
         }
         for object in &record.objects {
             self.journal.restore_object(volume, *object).await?;
@@ -779,6 +812,12 @@ impl LocalNamespace {
                     Err(error) => return Err(error),
                 }
             }
+            let applied = records
+                .into_iter()
+                .filter(|r| r.sequence <= ledger)
+                .collect::<Vec<_>>();
+            // Ledger coverage is durable even if a new local edit forces a
+            // rebuild retry. Never wait for remote CAS under admission.
             let _admission = self.admission.lock().await;
             if self.state.lock().unwrap().version != version {
                 continue;
@@ -791,10 +830,6 @@ impl LocalNamespace {
                     .blocking(move |j| j.fail_namespace(sequence, ids, reason))
                     .await?;
             }
-            let applied = records
-                .into_iter()
-                .filter(|r| r.sequence <= ledger)
-                .collect::<Vec<_>>();
             if !applied.is_empty() {
                 self.acknowledged(&applied).await?;
             }
@@ -856,6 +891,20 @@ impl LocalNamespace {
             PutResult::Conflict => Err(Error::Conflict),
         }
     }
+    pub(super) async fn abandon_uploads(&self, owner: Receipt) -> Result<()> {
+        let packs = self
+            .journal
+            .blocking(move |j| j.unadmitted_receipt_packs(owner))
+            .await?;
+
+        for id in packs {
+            self.journal
+                .blocking(move |j| j.forget_unadmitted(id))
+                .await?;
+        }
+        Ok(())
+    }
+
     pub async fn acknowledged(&self, records: &[Arc<Record>]) -> Result<()> {
         let sequences = records.iter().map(|r| r.sequence).collect();
         self.journal
@@ -893,15 +942,15 @@ struct LocalStore {
 }
 impl LocalStore {
     async fn cached_data(&self, key: &str) -> Result<Option<Vec<u8>>> {
-        let Some((_, id)) = key.rsplit_once("/packs/") else {
+        let Some(id) = self.local.namespace.pack_id(key) else {
             return Ok(None);
         };
-        let Ok(id) = uuid::Uuid::parse_str(id) else {
+        if crate::storage::namespace::pack_epoch(&id) != 0 {
             return Ok(None);
-        };
+        }
         self.local
             .journal
-            .blocking(move |j| j.cached_object(id.into_bytes()))
+            .blocking(move |j| j.cached_object(id))
             .await
     }
 }

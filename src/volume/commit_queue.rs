@@ -604,6 +604,23 @@ impl CommitQueue {
                     }
                 }
                 Err(error) => {
+                    // A closed upload rejects the entire CAS. Return prepared
+                    // publications to their sessions for resealing, while
+                    // unrelated namespace operations get a fresh transaction.
+                    if let Some(expired) =
+                        error.downcast_ref::<crate::storage::namespace::UploadEpochExpired>()
+                        && (split.is_some()
+                            || results.iter().zip(batch.iter()).any(|(r, t)| {
+                                r.is_err() || !matches!(t.operation, Mutation::Publish(_))
+                            }))
+                    {
+                        for (ticket, result) in batch.iter_mut().zip(&results) {
+                            if result.is_ok() && matches!(ticket.operation, Mutation::Publish(_)) {
+                                ticket.failure = Some(Error::Other((*expired).into()));
+                            }
+                        }
+                        continue;
+                    }
                     if local.is_none()
                         && let Some(failure) =
                             error.downcast_ref::<crate::storage::namespace::RevisionUploadFailure>()
@@ -707,10 +724,7 @@ async fn apply(
                 prepared.release.as_ref(),
             )
             .await?;
-            if prepared.loaded.body.nlink == 0 {
-                view.store
-                    .retire_inode(prepared.loaded.body.id, prepared.loaded.etag.clone())?;
-            }
+            view.record_inode_refs(&prepared.loaded.body, &prepared.loaded.etag)?;
             Reply::inode(prepared.loaded.clone())
         }
         Local(record) => {

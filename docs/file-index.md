@@ -1,7 +1,7 @@
 # File extent and last-writer indexes
 
 Inode v16 uses `Indexed(FileRoot)` (enum tag 2), Inline (tag 0) and flat
-slice extents (tag 1). Header v13 requires the [clustered atomic namespace](atomic-namespace.md); directory payloads and metadata chunk v2 keep their encodings.
+slice extents (tag 1). Header v17 requires the [clustered atomic namespace](atomic-namespace.md); directory payloads and metadata chunk v2 keep their encodings.
 Earlier inode v1–v15 and file-index page v1–v4 are rejected.
 
 Small files retain the flat representation. Publication promotes a file when it
@@ -69,7 +69,7 @@ root CAS. File/inode and private-index edits publish together through that one
 CAS; failures retain the old committed tree. Retiring predecessor index keys is
 a logical namespace edit in the same transaction. Their physical revisions/pages
 remain readable to pinned roots and snapshots until [online GC](online-gc.md)
-can retire them. Unpublished orphans still require exclusive offline GC.
+can retire them. The reservation sweep handles unpublished revisions.
 A missing page still referenced by a committed tree is an I/O error.
 Pack-reference changes and committed retirement history use the same root CAS.
 

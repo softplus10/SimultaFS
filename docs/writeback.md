@@ -1,9 +1,9 @@
 # File writeback contract
 
 This document fixes the current write/fsync/append/error/close contract. The selected [concurrency and metadata policies](concurrency-and-metadata.md)
-extend this contract. Namespace transactions remain separate work; orphan/inode
-sweeping is provided by the [offline collector](garbage-collection.md).
-Inode v13 stores ownership, permissions and timestamps.
+extend this contract. See [namespace transactions](atomic-namespace.md) and
+[online reclamation](online-gc.md) for publication and garbage collection.
+Inode v16 stores ownership, permissions and timestamps.
 
 ## write
 
@@ -81,8 +81,8 @@ local tests cannot establish a remote provider's storage durability guarantees.
 
 Data packs may be referenced by multiple inodes. Runtime commits never delete
 them, even when the committing inode no longer references any record in a pack.
-Exclusive offline GC walks all reachable inodes and reclaims only packs with no
-live references. Uploaded but never committed packs also require offline GC.
+Online GC uses reference counts and protected generation intervals to reclaim
+retired packs. A separate reservation sweep collects abandoned uploads.
 Dead records within a live pack remain stored until future compaction.
 
 Pack UUIDs are never reused. A stale writer must rebase on the latest inode
@@ -131,6 +131,12 @@ configured managed-memory budget. No minimum stored chunk size was introduced.
 
 ## Errors and retry
 
+The file commit loop handles a definitive upload epoch rejection before the
+writeback queue records a failure. It retains the dirty spool, stages fresh
+packs for expired ranges and retries publication within the same barrier.
+A batched commit can split into individual retries. Each session keeps its
+open packs. A replacement PUT failure follows the usual error path below.
+
 Background encryption/PUT and inode commit errors remain latched in the mount-local
 writeback queue. An fsync first reports a previously unobserved background failure;
 a subsequent explicit fsync can retry. Another close does not retry that failure.
@@ -144,8 +150,8 @@ append size changes and conservative resize conflicts return EAGAIN.
 An unmergeable stale inode ETag returns `EAGAIN`. Other I/O/encryption failures reach FUSE as
 errors. A failed operation can leave orphan objects, and a transport failure can
 have an ambiguous server-side outcome. No rollback or successful-notification
-claim is inferred from an error. The existing exact-byte PUT readback resolves
-some ambiguous requests; it is not a crash-recovery protocol.
+claim is inferred from an error. A lost immutable PUT reply requires a new
+physical name on retry. A namespace CAS can be resolved by its history receipt.
 
 ## Close and shutdown
 
@@ -284,11 +290,9 @@ upload errors and a missing chunk in the current committed version. Real MinIO
 checks exercise old snapshots and explicit clean-open refresh; the three-mount
 runner verifies retained snapshot reads and adoption of the latest inode on open.
 
-Transport fault tests also cover a lost chunk PUT response resolved by exact
-readback, a connection dropped before chunk publication with a successful retry,
-a lost inode PUT response confirmed by readback, an applied inode PUT whose
-failed readback leaves an explicitly ambiguous error while preserving data packs,
-and a truncated chunk download that never enters the plaintext cache.
+Transport tests cover lost or unapplied pack and revision PUTs, retries under
+fresh names, preservation of committed data and a truncated download that
+never enters the plaintext cache.
 
 Mounted local-sharing checks cover pre-fsync reads/stat/resize through separate
 opens and hard-link aliases, independent FD flags/offsets and dup offsets,

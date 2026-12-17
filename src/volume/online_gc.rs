@@ -1,4 +1,4 @@
-//! Online retirement collection. Preparatory uploads are never sweep candidates.
+//! Compact committed RC deltas and reclaim eligible retirements.
 use super::*;
 use crate::format::namespace::{Reference, Root};
 
@@ -49,9 +49,9 @@ pub(super) fn now() -> Result<u64> {
 }
 
 impl Volume {
-    /// Offline sweep drops historical lifetimes. Re-seed conservative deaths
-    /// for packs kept only by snapshots, so a later online snapshot deletion
-    /// can reclaim them too. Each bounded group publishes table + death by CAS.
+    /// The exclusive census installs snapshot-only deaths in the RC tree.
+    /// Preserve existing zero rows so an interrupted sweep does not invalidate
+    /// their retirement tokens before the checkpoint is replaced.
     pub(super) async fn retain_snapshot_pack_deaths(
         &self,
         packs: &BTreeSet<[u8; 16]>,
@@ -60,21 +60,25 @@ impl Volume {
         for group in packs.chunks(256) {
             self.transaction(|view| async move {
                 for id in group {
-                    let retirement = crypto::random_uuid()?;
                     let previous = view.read_shared_pack(id).await?;
+                    if previous
+                        .as_ref()
+                        .is_some_and(|(row, _)| row.inodes.is_empty())
+                    {
+                        continue;
+                    }
                     let etag = previous.as_ref().map(|(_, e)| e.as_str());
                     view.write_shared_pack(
                         id,
                         &SharedPack {
                             birth: 0,
                             sealed: false,
-                            retirement: Some(retirement),
+                            retirement: Some(crypto::random_uuid()?),
                             inodes: vec![],
                         },
                         etag,
                     )
                     .await?;
-                    view.store.retire_pack(*id, 0, retirement)?;
                 }
                 Ok(())
             })
@@ -127,6 +131,33 @@ impl Volume {
     async fn inode_packs(&self, loaded: &Loaded) -> Result<BTreeMap<[u8; 16], PackStamp>> {
         Ok(self.file_gc_summary(loaded, false).await?.0)
     }
+    pub(super) async fn pack_baseline(&self, id: [u8; 16]) -> Result<PackBaseline> {
+        match self.load(id).await {
+            Ok(owner) => {
+                let packs = self.inode_packs(&owner).await?;
+                Ok((id, Some(owner.etag), packs))
+            }
+            Err(Error::Missing) => Ok((id, None, BTreeMap::new())),
+            Err(e) => Err(e),
+        }
+    }
+    /// Without a sharing row only the original owner can prove a live edge.
+    /// Reading that owner in the publishing transaction fences a racing release.
+    /// Reuse its extent summary across all packs from the same owner.
+    pub(super) async fn pack_owner_live(
+        &self,
+        id: &[u8; 16],
+        stamp: &PackStamp,
+        baseline: &mut Option<PackBaseline>,
+    ) -> Result<bool> {
+        if baseline
+            .as_ref()
+            .is_none_or(|(owner, _, _)| *owner != stamp.owner)
+        {
+            *baseline = Some(self.pack_baseline(stamp.owner).await?);
+        }
+        Ok(baseline.as_ref().unwrap().2.get(id) == Some(stamp))
+    }
     pub(super) async fn create_release_job(
         &self,
         inode: [u8; 16],
@@ -150,13 +181,15 @@ impl Volume {
     async fn process_release_job(
         &self,
         head: &crate::format::namespace::Reference,
+        origin: u64,
         budget: &mut usize,
         scan: &Reference,
     ) -> Result<(bool, BTreeSet<String>)> {
         let namespace = self.store.namespace_store().ok_or(Error::Invalid)?;
         let progress = format!(
-            "{}gc/releases/{}",
+            "{}gc/releases/{}/{}",
             self.prefix,
+            head.epoch,
             uuid::Uuid::from_bytes(head.id).simple()
         );
         let mut baseline: Option<PackBaseline> = None;
@@ -188,16 +221,7 @@ impl Volume {
             }
             let page = gc::ReleaseJob::decode(&namespace.get_gc("releases", &cursor).await?)?;
             if baseline.as_ref().is_none_or(|(id, _, _)| *id != page.inode) {
-                let current = match self.load(page.inode).await {
-                    Ok(l) => Some(l),
-                    Err(Error::Missing) => None,
-                    Err(e) => return Err(e),
-                };
-                let live = match &current {
-                    Some(l) => self.inode_packs(l).await?,
-                    None => BTreeMap::new(),
-                };
-                baseline = Some((page.inode, current.map(|l| l.etag), live));
+                baseline = Some(self.pack_baseline(page.inode).await?);
             }
             let (_, expected_inode, live) = baseline.as_ref().unwrap();
             let old: BTreeMap<_, _> = page
@@ -224,6 +248,7 @@ impl Volume {
                         if !view.store.require_gc_scan(scan) {
                             return Err(Error::Conflict);
                         }
+                        view.store.set_release_origin(origin)?;
                         let name = view.inode_name(&page.inode)?;
                         let actual = match view.store.head_etag(&name).await {
                             Ok(e) => Some(e),
@@ -318,59 +343,54 @@ impl Volume {
         new: &BTreeMap<[u8; 16], PackStamp>,
         release: Option<&crate::format::namespace::Reference>,
     ) -> Result<()> {
+        let mut owner = None;
         for (id, stamp) in new.iter().filter(|(id, _)| !old.contains_key(*id)) {
             if stamp.owner == inode {
                 let key = self.shared_pack_name(id);
-                // A newly published owned UUID cannot be cloned before the inode
-                // CAS exposes it. Every previous last release leaves a tombstone;
-                // an old source also holds a reader pin. Only an absent owned
-                // row can omit its negative read; the inode ETag still conflicts
-                // with other owner publications. Existing rows use normal OCC.
+                // Only the allocator may claim a birth. The transaction must
+                // validate the new upload at its publishing root CAS.
                 if let Some(probe) = self.store.index_reader(std::slice::from_ref(&key))
                     && probe.get(&key, gc::MAX_RECORD + 1024).await?.is_none()
                 {
+                    self.store.rc_pack(*id, 1, true)?;
                     continue;
                 }
             }
             let previous = self.read_shared_pack(id).await?;
             let (mut pack, etag) = match previous {
                 Some((pack, etag)) => (pack, Some(etag)),
-                None if stamp.owner == inode => continue, // unshared live pack: no table entry
+                None if stamp.owner == inode => {
+                    self.store.rc_pack(*id, 1, true)?;
+                    continue;
+                }
                 None => {
-                    // A snapshot restore may revive a pack whose original owner
-                    // no longer exists; do not invent a ghost reference.
-                    let owner_live = match self.load(stamp.owner).await {
-                        Ok(owner) => self.inode_packs(&owner).await?.contains_key(id),
-                        Err(Error::Missing) => false,
-                        Err(e) => return Err(e),
-                    };
+                    if !self.pack_owner_live(id, stamp, &mut owner).await? {
+                        return Err(Error::Conflict);
+                    }
                     (
                         SharedPack {
                             birth: stamp.birth,
                             sealed: false,
                             retirement: None,
-                            inodes: if owner_live {
-                                vec![stamp.owner]
-                            } else {
-                                vec![]
-                            },
+                            inodes: vec![stamp.owner],
                         },
                         None,
                     )
                 }
             };
-            if pack.sealed {
+            if pack.sealed || pack.inodes.is_empty() {
                 return Err(Error::Conflict);
             }
-            pack.retirement = None;
-            if !pack.inodes.contains(&inode) {
-                pack.inodes.push(inode);
-                pack.inodes.sort();
+            if pack.inodes.contains(&inode) {
+                continue;
             }
+            pack.inodes.push(inode);
+            pack.inodes.sort();
             if pack.inodes.len() > gc::MAX_ITEMS {
                 return Err(Error::TooLarge);
             }
             self.write_shared_pack(id, &pack, etag.as_deref()).await?;
+            self.store.rc_pack(*id, 1, false)?;
         }
         if let Some(job) = release {
             self.store.retire_pack_refs(job.clone())?;
@@ -398,6 +418,7 @@ impl Volume {
                 return Err(Error::Invalid);
             }
             pack.inodes.retain(|id| *id != inode);
+            self.store.rc_pack(*id, -1, false)?;
             if pack.inodes.is_empty() {
                 let retirement = crypto::random_uuid()?;
                 pack.retirement = Some(retirement);
@@ -409,8 +430,15 @@ impl Volume {
         }
         Ok(())
     }
-    async fn prune_unlinked_online(&self, event: &gc::Unlinked, scan: &Reference) -> Result<bool> {
-        let loaded = match self.load(event.inode).await {
+    async fn prune_unlinked_online(
+        &self,
+        captured: &Volume,
+        event: &gc::Unlinked,
+        scan: &Reference,
+    ) -> Result<bool> {
+        // A mount's cached pre-unlink inode cannot decide whether to discard
+        // a durable retirement. Read the exact checkpoint and revalidate by CAS.
+        let loaded = match captured.load(event.inode).await {
             Ok(l) => l,
             Err(Error::Missing) => return Ok(false),
             Err(e) => return Err(e),
@@ -418,7 +446,7 @@ impl Volume {
         if loaded.body.nlink != 0 || loaded.etag != event.revision {
             return Ok(false);
         }
-        let (packs, keys) = self.file_gc_summary(&loaded, true).await?;
+        let (packs, keys) = captured.file_gc_summary(&loaded, true).await?;
         let deferred = packs.len() + keys.len() > 128;
         let job = if deferred {
             self.create_release_job(
@@ -440,7 +468,9 @@ impl Volume {
                 }
                 let current = match view.load(event.inode).await {
                     Ok(l) => l,
-                    Err(Error::Missing) => return Ok(false),
+                    // A peer may already have committed this exact prune and
+                    // crashed before installing its checkpoint.
+                    Err(Error::Missing) => return Ok(true),
                     Err(e) => return Err(e),
                 };
                 if current.etag != event.revision || current.body.nlink != 0 {
@@ -481,7 +511,7 @@ impl Volume {
                         let Some((mut pack, etag)) = view.read_shared_pack(id).await? else {
                             continue;
                         };
-                        // A captured death cannot claim a revived or later lifetime.
+                        // Only the exact zero row selected by this plan can be sealed.
                         if !pack.inodes.is_empty() || pack.retirement.as_ref() != Some(*retirement)
                         {
                             continue;
@@ -499,8 +529,8 @@ impl Volume {
         }
         Ok(sealed)
     }
-    /// Collect only committed retirements. Failed/unpublished uploads require an
-    /// exclusive offline orphan sweep; an age threshold cannot make those safe.
+    /// Collect committed retirements. The independent reservation sweep
+    /// handles uploads that never reached a content root.
     pub async fn collect_garbage_online(&self, delete: bool) -> Result<OnlineGcReport> {
         let policy = self.gc_policy();
         self.collect_garbage_online_with_options(OnlineGcOptions {
@@ -529,13 +559,18 @@ impl Volume {
             } else {
                 namespace.gc_root().await?.0
             };
-            if root.gc.pending.is_some() {
+            if namespace.gc_register().await?.0.pending.is_some() {
                 if !options.delete {
                     return Err(Error::Other(
                         "GC has an unfinished deletion manifest; rerun with --delete".into(),
                     ));
                 }
                 report.resumed_deletions += namespace.gc_resume(options.max_objects).await?;
+                continue;
+            }
+            // gc_begin can return an uncaptured R while a queue is pending.
+            // A peer may have acknowledged it before our G read.
+            if options.delete && root.gc.scanning.is_none() {
                 continue;
             }
             let step = self.plan_collection(options, &root, &mut report).await;
@@ -580,244 +615,138 @@ impl Volume {
         let namespace = self.store.namespace_store().ok_or(Error::Invalid)?;
         let view = self.view(namespace.frozen(root.tree.clone().ok_or(Error::Invalid)?));
         let history = namespace.gc_history(root, options.max_objects).await?;
-        let now = now()?;
-        // Expire a generation prefix, never timestamp-selected holes. Clock
-        // skew cannot leave an older death behind a collected later lifetime.
-        let mut expired_before = 0;
-        for (_, record) in history.iter().rev() {
-            if record
-                .retired_at
-                .saturating_add(options.retention.as_secs())
-                > now
-            {
-                break;
-            }
-            expired_before = record.generation.saturating_add(1);
-        }
-        let catalog = view.read_snapshot_catalog().await?;
-        let mut catalog_versions = BTreeSet::from([catalog.etag]);
-        let snapshots = catalog.catalog.snapshots;
-        let mut protected_snapshots: BTreeMap<_, _> =
-            snapshots.iter().cloned().map(|s| (s.id, s)).collect();
+        use gc::Identity;
+        let clock = now()?;
+        // Only consume an expired prefix, even if writer clocks run backwards.
+        let cutoff = history
+            .iter()
+            .rev()
+            .find(|(_, h)| h.retired_at.saturating_add(options.retention.as_secs()) > clock)
+            .map_or(root.generation, |(_, h)| h.generation);
+        let retained = (root.generation - cutoff) as usize;
+        let (suffix, prefix) = history.split_at(retained);
         *report = OnlineGcReport {
             history_records: history.len(),
+            retained_roots: retained,
+            expired_roots: prefix.len(),
             resumed_deletions: report.resumed_deletions,
             deleted_objects: report.deleted_objects,
             unlinked_inodes_pruned: report.unlinked_inodes_pruned,
             ..Default::default()
         };
-        let mut retained = Vec::new();
-        let mut live = BTreeSet::new();
-        let mut visited = BTreeMap::new();
-        if let Some(tree) = &root.tree {
-            namespace
-                .gc_mark_tree(tree, &mut live, &mut visited, options.max_objects, None)
-                .await?;
-        }
-        for snapshot in &snapshots {
-            namespace
-                .gc_mark_tree(
-                    &snapshot.tree,
-                    &mut live,
-                    &mut visited,
-                    options.max_objects,
-                    None,
-                )
-                .await?;
-        }
-        // Historical roots retained by time still protect their catalogs.
-        let mut catalogs = Vec::new();
-        for (_, record) in &history {
-            if record.generation >= expired_before
-                && let Some(tree) = &record.tree
-            {
-                catalogs.push(tree);
+        if prefix.is_empty() {
+            if options.delete {
+                namespace.gc_finish_idle(root).await?;
             }
+            return Ok(GcStep::Done);
         }
-        for tree in catalogs {
-            let old = self.view(namespace.frozen(tree.clone()));
-            let revision = old.store.head_etag(&old.snapshot_catalog_name()).await?;
-            if !catalog_versions.insert(revision) {
+        let mut index = namespace
+            .gc_fold_prefix(root, &history, cutoff, options.max_objects, false)
+            .await?;
+        let catalog = view.read_snapshot_catalog().await?;
+        // Count snapshot IDs, including duplicate source generations. Retired
+        // snapshots still protect their bytes until the drop itself expires.
+        let mut pins: Vec<_> = catalog
+            .catalog
+            .snapshots
+            .iter()
+            .map(|s| s.generation)
+            .chain(
+                suffix
+                    .iter()
+                    .flat_map(|(_, h)| h.retired_snapshots.iter().copied()),
+            )
+            .collect();
+        let mut drops: Vec<_> = prefix
+            .iter()
+            .flat_map(|(_, h)| h.retired_snapshots.iter().copied())
+            .collect();
+        pins.sort_unstable();
+        drops.sort_unstable();
+        let mut keys = BTreeSet::new();
+        let mut packs = BTreeMap::new();
+        let mut remove = Vec::new();
+        for (id, c) in &mut index.counts {
+            if c.refs != 0 {
                 continue;
             }
-            for snapshot in old.read_snapshot_catalog().await?.catalog.snapshots {
-                if let Some(existing) = protected_snapshots.get(&snapshot.id) {
-                    if existing.tree != snapshot.tree
-                        || existing.generation != snapshot.generation
-                        || existing.root != snapshot.root
-                    {
-                        return Err(Error::Invalid);
-                    }
-                    continue;
-                }
-                namespace
-                    .gc_mark_tree(
-                        &snapshot.tree,
-                        &mut live,
-                        &mut visited,
-                        options.max_objects,
-                        None,
-                    )
-                    .await?;
-                if protected_snapshots.len() >= options.max_objects {
-                    return Err(Error::TooLarge);
-                }
-                protected_snapshots.insert(snapshot.id, snapshot);
-            }
-        }
-        let protected_snapshot_trees: BTreeSet<_> = protected_snapshots
-            .values()
-            .map(|snapshot| snapshot.tree.id)
-            .collect();
-        let protected_generations: BTreeSet<_> =
-            protected_snapshots.values().map(|s| s.generation).collect();
-        let mut job_budget = 64;
-        let mut job_keys = BTreeSet::new();
-        let mut retired = BTreeSet::new();
-        let mut old_pages = BTreeMap::new();
-        let mut packs = BTreeMap::new();
-        let mut prune = Vec::new();
-        for (_, record) in &history {
-            let mut keep = record.clone();
-            keep.previous = None;
-            if options.delete {
-                keep.releases.clear();
-                for job in &record.releases {
-                    let (done, keys) = self
-                        .process_release_job(
-                            job,
-                            &mut job_budget,
-                            root.gc.scanning.as_ref().ok_or(Error::Invalid)?,
-                        )
-                        .await?;
-                    job_keys.extend(keys);
-                    if !done {
-                        keep.releases.push(job.clone());
-                    }
-                }
-            }
-            let expired = record.generation < expired_before;
-            if !expired {
-                if let Some(tree) = &record.tree {
-                    namespace
-                        .gc_mark_tree(tree, &mut live, &mut visited, options.max_objects, None)
-                        .await?;
-                    report.retained_roots += 1;
-                }
+            let death = c.death.ok_or(Error::Invalid)?;
+            let count = |sources: &[u64]| {
+                (sources.partition_point(|&g| g < death)
+                    - sources.partition_point(|&g| g < c.birth)) as u64
+            };
+            // A zero row handed to the queue is removed in this same G CAS.
+            // Thus a previously pinned row only sees newly consumed drops.
+            if c.snapshot_rc == 0 {
+                c.snapshot_rc = count(&pins);
             } else {
-                keep.retired_snapshots.clear();
-                for tree in &record.retired_snapshots {
-                    if protected_snapshot_trees.contains(&tree.id) {
-                        keep.retired_snapshots.push(tree.clone());
-                        continue;
-                    }
-                    namespace
-                        .gc_mark_tree(
-                            tree,
-                            &mut retired,
-                            &mut old_pages,
-                            options.max_objects,
-                            Some(&visited),
-                        )
-                        .await?;
-                }
-                if let Some(tree) = &record.tree {
-                    namespace
-                        .gc_mark_tree(
-                            tree,
-                            &mut retired,
-                            &mut old_pages,
-                            options.max_objects,
-                            Some(&visited),
-                        )
-                        .await?;
-                    report.expired_roots += 1;
-                }
-                keep.tree = None;
-                keep.deaths.clear();
-                for death in &record.deaths {
-                    let shared = view
-                        .read_shared_pack(&death.pack)
-                        .await?
-                        .ok_or(Error::Invalid)?
-                        .0;
-                    if shared.retirement != Some(death.retirement) {
-                        continue;
-                    }
-                    let snapshot = death.birth <= record.generation
-                        && protected_generations
-                            .range(death.birth..=record.generation)
-                            .next()
-                            .is_some();
-                    if snapshot {
-                        report.snapshot_protected_packs += 1;
-                        keep.deaths.push(death.clone());
-                    } else {
-                        // The table is checked again by a CAS before sealing.
-                        if shared.inodes.is_empty() {
-                            packs.insert(death.pack, death.retirement);
-                        }
-                        // Revived packs acquire a new death record later.
-                    }
-                }
-                prune.append(&mut keep.unlinked);
+                c.snapshot_rc = c
+                    .snapshot_rc
+                    .checked_sub(count(&drops))
+                    .ok_or(Error::Invalid)?;
             }
-            if keep.tree.is_some()
-                || !keep.deaths.is_empty()
-                || !keep.unlinked.is_empty()
-                || !keep.retired_snapshots.is_empty()
-                || !keep.releases.is_empty()
-            {
-                retained.push(keep);
+            if c.snapshot_rc > 0 {
+                if matches!(id, Identity::Pack(_)) {
+                    report.snapshot_protected_packs += 1;
+                }
+                continue;
             }
+            match id {
+                Identity::Pack(pack) => {
+                    packs.insert(*pack, c.retirement.ok_or(Error::Invalid)?);
+                }
+                Identity::Metadata(key) => {
+                    keys.insert(key.clone());
+                    report.candidate_metadata += 1;
+                }
+                Identity::Inode(_) => {}
+            }
+            remove.push(id.clone());
         }
-        let mut keys: BTreeSet<_> = retired.difference(&live).cloned().collect();
-        report.candidate_metadata = keys.len();
+        for id in remove {
+            index.counts.remove(&id);
+        }
         report.candidate_packs = packs.len();
         if !options.delete {
             return Ok(GcStep::Done);
         }
-        if retained.len() == history.len()
-            && report.expired_roots == 0
-            && packs.is_empty()
-            && prune.is_empty()
-            && keys.is_empty()
-            && job_keys.is_empty()
-            && job_budget == 64
-            && root.gc.archives.len() < 8
-        {
-            namespace.gc_finish_idle(root).await?;
-            return Ok(GcStep::Done);
-        }
-        // Inode pruning and pack sealing are ordinary OCC transactions. A
-        // competing relink/clone wins or loses at the same root CAS.
-        drop(view);
         let scan = root.gc.scanning.as_ref().ok_or(Error::Invalid)?;
-        let mut changed = false;
+        let mut budget = 64;
+        let mut prune = Vec::new();
+        for (r, h) in prefix.iter().rev() {
+            keys.insert(namespace.gc_key("history", r));
+            prune.extend_from_slice(&h.unlinked);
+            for head in &h.releases {
+                let (done, retired) = self
+                    .process_release_job(head, h.generation + 1, &mut budget, scan)
+                    .await?;
+                if !done {
+                    // Cursor commits survive retries. The delta containing the
+                    // job stays reachable until the final page is processed.
+                    namespace.gc_finish_idle(root).await?;
+                    return Ok(GcStep::Retry);
+                }
+                keys.extend(retired);
+            }
+        }
+        let mut follow_up = budget < 64;
         for event in &prune {
-            if self.prune_unlinked_online(event, scan).await? {
+            if self.prune_unlinked_online(&view, event, scan).await? {
                 report.unlinked_inodes_pruned += 1;
-                changed = true;
+                follow_up = true;
             }
         }
         let sealed = self.seal_dead_packs(&packs, scan).await?;
-        let (fresh, _) = namespace.gc_root().await?;
-        if fresh.gc.scanning != root.gc.scanning || fresh.gc.archives != root.gc.archives {
-            return Ok(GcStep::Retry);
+        if sealed.len() != packs.len() {
+            return Err(Error::Conflict);
         }
         keys.extend(sealed.iter().map(|id| self.data_name(id)));
-        keys.extend(job_keys);
-        keys.extend(history.iter().map(|(r, _)| namespace.gc_key("history", r)));
-        if let Some(scan) = &root.gc.scanning {
-            keys.insert(namespace.gc_key("scans", scan));
-        }
+        keys.insert(namespace.gc_key("scans", scan));
         if keys.len() > options.max_objects {
             return Err(Error::TooLarge);
         }
-        if namespace.gc_install(root, &retained, &keys).await? {
-            Ok(GcStep::Installed {
-                follow_up: changed || job_budget < 64,
-            })
+        if namespace.gc_install(root, &index, &keys).await? {
+            Ok(GcStep::Installed { follow_up })
         } else {
             Ok(GcStep::Retry)
         }

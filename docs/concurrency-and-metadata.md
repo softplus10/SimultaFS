@@ -1,7 +1,7 @@
 # File concurrency, snapshots and numeric permissions
 
-This fixes the four selected policies. Namespace transactions, application file locks,
-online orphan/inode reclamation remain separate work. Large
+See [namespace transactions](atomic-namespace.md) and [online GC](online-gc.md)
+for publication, snapshot fencing and orphan reclamation. Large
 directories use the [encrypted B+tree index](directory-index.md).
 Memory mappings and msync follow the [mapping contract](memory-mapping.md).
 
@@ -67,8 +67,8 @@ Different mounts keep independent working states and coordinate committed
 changes through inode CAS. Cached bytes in one client can remain old until a
 refresh. The low-level Volume::file API still constructs an explicit independent
 working session; the FUSE adapter supplies per-mount sharing.
-Data packs remain stored until exclusive offline GC finds no reachable inode
-reference. Replaced private metadata pages may be retired after inode CAS.
+The root CAS records retired private pages and changes to pack references.
+GC honors snapshot intervals and retention before deletion.
 See the [writeback contract](writeback.md#retired-chunks-and-stale-sessions).
 
 A latest-inode cache pins IDs while handles are open. Every five seconds by
@@ -144,7 +144,7 @@ ACLs again before publication. See [inode format](object-format.md) and
 
 ## Compatibility and namespace transactions
 
-Header v13 and inode v16 reject previous volumes. There is no compatibility path or
+Header v17 and inode v16 reject previous volumes. There is no compatibility path or
 automatic migration. Export with an old client and import into a new, separate volume.
 All metadata publication now uses [one namespace-root CAS](atomic-namespace.md).
 Rename, rmdir, create, link/unlink and private index-page changes commit together;

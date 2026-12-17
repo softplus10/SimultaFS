@@ -349,11 +349,7 @@ async fn missing_or_corrupt_catalog_and_missing_snapshot_inode_abort_gc_before_d
         .await
         .unwrap();
     // A missing retained radix page must also fail closed before any deletion.
-    let page_key = format!(
-        "{}namespace/pages/{}",
-        v.prefix,
-        uuid::Uuid::from_bytes(info.tree.id).simple()
-    );
+    let page_key = v.store.namespace_store().unwrap().page_key(&info.tree);
     server.state.objects.lock().unwrap().remove(&page_key);
     assert!(
         v.collect_garbage(GcOptions {

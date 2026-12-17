@@ -3,15 +3,23 @@
 Current pack reference tracking and reclamation are specified in [online GC](online-gc.md).
 That protocol supersedes the older offline-only reclamation discussion below.
 
-File data lives in immutable `packs/<uuid>` objects. The UUID is generated with a
-cryptographic RNG (UUID v4); it is stored in the encrypted inode's extent records.
-Inode and metadata-page object naming continues to use its existing keyed naming.
+Encrypted extents use a fixed 16-byte pack ID. The first four bytes encode
+the upload epoch in big-endian order and the remaining 12 are random. Epoch
+zero identifies a logical [journal binding](encrypted-writeback.md). Direct
+packs use the [encrypted physical name](design/reservation-gc.md) for their
+epoch and ID. References below use UUID as shorthand for this opaque ID.
 There is no per-file data naming secret or allocation/index pair in inode v16.
+
+When an unpublished direct pack expires, the file session uses its local
+spool to seal the still-needed ranges under a fresh pack ID. The physical
+name is authenticated, so the replacement needs new ciphertext. Multiple
+slices of the old pack can be repacked together. Extents from a committed
+inode stay valid after the upload epoch closes.
 
 ## Wire layout and references
 
 ```text
-packs/<uuid>:
+packs/<xx>/<yy>/<encrypted suffix>:
   record 0: nonce | ciphertext | authentication tag
   record 1: nonce | ciphertext | authentication tag
   ...
@@ -123,7 +131,7 @@ access; it is not safe to sweep while mounts are active.
 
 ## Compatibility and validation
 
-Inode envelopes and bodies are v16; file-index pages are v5. Header v13 requires a fresh volume; directory payload encodings are unchanged. Metadata/index pages retain compact data-chunk v2 crypto;
+Inode envelopes and bodies are v16; file-index pages are v5. Header v17 requires a fresh volume; directory payload encodings are unchanged. Metadata/index pages retain compact data-chunk v2 crypto;
 File data uses the record AAD above. Inode v1–v15 volumes and schema-1 data records
 are rejected, with no automatic migration, as permitted by the development format policy.
 
