@@ -34,7 +34,7 @@ impl Default for SnapshotOptions {
     fn default() -> Self {
         Self {
             offline: false,
-            max_objects: 100_000,
+            max_objects: crate::format::gc::DEFAULT_MAX_OBJECTS as usize,
         }
     }
 }
@@ -213,25 +213,25 @@ impl Volume {
     ) -> Result<Inventory> {
         let packs = format!("{}packs/", self.data_prefix);
         let header = format!("{}header", self.prefix);
-        let mut inventory: Inventory = physical
-            .iter()
-            .filter(|(key, _)| key.starts_with(&packs) || **key == header)
-            .map(|(key, object)| (key.clone(), object.clone()))
-            .collect();
+        let mut inventory = Inventory::new(max)?;
+        physical.visit(|object, _| {
+            if object.key.starts_with(&packs) || object.key == header {
+                inventory.push(object)?
+            }
+            Ok(())
+        })?;
         let namespace = self.store.namespace_store().ok_or(Error::Invalid)?;
-        for object in namespace
+        namespace
             .tree_inventory(
                 &info.tree,
                 &self.prefix,
                 max.saturating_sub(inventory.len()),
+                &mut |object| {
+                    inventory.push(object)?;
+                    Ok(())
+                },
             )
-            .await?
-        {
-            if inventory.len() >= max {
-                return Err(Error::TooLarge);
-            }
-            inventory.insert(object.key.clone(), object);
-        }
+            .await?;
         Ok(inventory)
     }
 
@@ -328,7 +328,24 @@ impl Volume {
                     .push(i);
             }
             let records: Vec<_> = offsets.into_values().collect();
-            for group in records.chunks(MAX_PACK_RECORDS) {
+            // A saved pack can be larger than the restore buffer. Preserve record
+            // boundaries and split the copies at the isolated writer's byte limit.
+            let mut remaining = records.as_slice();
+            while !remaining.is_empty() {
+                let mut total = 0;
+                let n = remaining
+                    .iter()
+                    .take(MAX_PACK_RECORDS)
+                    .take_while(|slices| {
+                        total += chunks.extents[slices[0]].chunk_len as usize;
+                        total <= writer.writer.pack_size
+                    })
+                    .count();
+                if n == 0 {
+                    return Err(Error::Invalid);
+                }
+                let (group, rest) = remaining.split_at(n);
+                remaining = rest;
                 let mut snapshots = Vec::with_capacity(group.len());
                 for slices in group {
                     let piece = &chunks.extents[slices[0]];
@@ -493,7 +510,10 @@ impl Volume {
         let inventory = self
             .snapshot_inventory(&snapshot.info, &physical, options.max_objects)
             .await?;
-        let tree = snapshot.volume.reachable(&inventory).await?;
+        let tree = snapshot
+            .volume
+            .reachable_with_records(&inventory, &mut |_, _| Ok(()))
+            .await?;
         let mut ids = BTreeMap::from([(snapshot.info.root, self.allocate_inode(&parent)?)]);
         let mut queue = std::collections::VecDeque::from([snapshot.info.root]);
         while let Some(old_parent) = queue.pop_front() {

@@ -217,7 +217,7 @@ pub(super) async fn large(server: &Server) -> (Arc<Volume>, [u8; 16]) {
                     i * 128,
                     128,
                     object,
-                    (i * 168) as u32,
+                    i * 168,
                     inode::DataContext {
                         id: crypto::random_uuid().unwrap(),
                         key: crypto::random_array().unwrap(),
@@ -241,7 +241,7 @@ pub(super) async fn large(server: &Server) -> (Arc<Volume>, [u8; 16]) {
             filesystem_id: &v.fs_id,
             data_id: &piece.data.id,
             object_key: &name,
-            offset: (index * 168) as u32,
+            offset: (index * 168) as u64,
         };
         bytes.extend_from_slice(
             &objects::seal_record(
@@ -848,4 +848,203 @@ async fn bounded_atomic_import_does_not_publish_a_partial_batch() {
     assert!(v.lookup(v.root, "new").await.unwrap().is_none());
     assert!(v.lookup(v.root, "existing").await.unwrap().is_some());
     assert_eq!(v.fresh_read_view().await.unwrap().store.root_etag(), before);
+}
+
+#[tokio::test]
+#[ignore = "manual index and offline GC timing"]
+async fn benchmark_cold_index_and_inventory() {
+    let server = Server::new();
+    let (v, id) = large(&server).await;
+    for i in 0..5 {
+        let cold = Arc::new(v.cold_view());
+        let mut f = cold
+            .file(cold.load(id).await.unwrap(), &server.cache)
+            .unwrap();
+        let start = std::time::Instant::now();
+        let reads = server.state.payload_gets.load(Ordering::SeqCst);
+        f.write(128 * (1000 + i * 201) + 7, b"patch").await.unwrap();
+        f.commit().await.unwrap();
+        eprintln!(
+            "point update us={} GETs={} retained={} B",
+            start.elapsed().as_micros(),
+            server.state.payload_gets.load(Ordering::SeqCst) - reads,
+            cold.resources.usage().0
+        );
+    }
+    for i in 0..10000 {
+        server.state.objects.lock().unwrap().insert(
+            format!("unit/foreign/{i:08}"),
+            (vec![0], format!("\"{i}\"")),
+        );
+    }
+    for _ in 0..3 {
+        let start = std::time::Instant::now();
+        let report = v
+            .cold_view()
+            .collect_garbage(GcOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(report.ignored_objects, 10000);
+        eprintln!(
+            "GC us={} objects={}",
+            start.elapsed().as_micros(),
+            report.listed_objects
+        );
+    }
+}
+
+#[tokio::test]
+async fn cold_point_writes_fit_below_one_expanded_index_and_preserve_old_readers() {
+    let server = Server::new();
+    let (v, id) = large(&server).await;
+    let cold = Arc::new(v.cold_view());
+    cold.resources
+        .configure(crate::volume::resources::Limits {
+            memory_bytes: 2 << 20,
+            spool_bytes: 4 << 20,
+        })
+        .unwrap();
+    let mut file = cold
+        .file(cold.load(id).await.unwrap(), &server.cache)
+        .unwrap();
+    let queue = cold.enable_commit_queue().unwrap();
+    let worker = tokio::spawn(queue.clone().run());
+    let start = server.state.payload_gets.load(Ordering::SeqCst);
+    let offset = 128 * 2048;
+    file.write(offset + 2, b"first").await.unwrap();
+    file.commit().await.unwrap();
+    assert!(server.state.payload_gets.load(Ordering::SeqCst) - start < 15);
+    assert!(matches!(file.base.body.content, InodeContent::Indexed(_)));
+    let mut pinned = cold.file(file.base.clone(), &server.cache).unwrap();
+    file.write(offset, &[66; 128]).await.unwrap();
+    file.commit().await.unwrap();
+    assert_eq!(pinned.read(offset + 2, 5).await.unwrap(), b"first");
+    let mut reopened = cold
+        .file(cold.load(id).await.unwrap(), &server.cache)
+        .unwrap();
+    assert_eq!(reopened.read(offset, 128).await.unwrap(), [66; 128]);
+    assert_eq!(
+        reopened.read(128 * 4000, 3).await.unwrap(),
+        [(4000 % 251) as u8; 3]
+    );
+    queue.shutdown().await;
+    worker.await.unwrap();
+}
+
+#[tokio::test]
+async fn offline_scans_need_one_page_not_a_working_copy() {
+    let server = Server::new();
+    let (v, id) = large(&server).await;
+    let v = v.cold_view();
+    v.resources
+        .configure(crate::volume::resources::Limits {
+            memory_bytes: 1 << 20,
+            spool_bytes: 1 << 20,
+        })
+        .unwrap();
+    let mut full = v.load(id).await.unwrap();
+    assert!(matches!(
+        v.hydrate_file(&mut full).await,
+        Err(Error::NoMemory)
+    ));
+    let report = v.collect_garbage(GcOptions::default()).await.unwrap();
+    assert_eq!((report.live_inodes, report.unreferenced_objects), (2, 0));
+    assert_eq!(report.logical_file_bytes, 5000 * 128);
+    assert_eq!(v.fsck(Default::default()).await.unwrap().issues_found(), 0);
+}
+
+#[tokio::test]
+async fn paged_sparse_append_truncate_and_metadata_do_not_expand_history() {
+    let server = Server::new();
+    let (v, id) = large(&server).await;
+    let before = v.load(id).await.unwrap();
+    let mut f = v.file(before.clone(), &server.cache).unwrap();
+    let end = before.body.size().unwrap();
+    f.write(end + 512, b"end").await.unwrap();
+    assert_eq!(f.allocated_size(), end + 3);
+    f.commit().await.unwrap();
+    f.write(end + 25, b"xy").await.unwrap();
+    f.write(end + 26, b"z").await.unwrap();
+    assert_eq!(f.stat_allocation().await.unwrap(), end + 5);
+    f.write(127, b"cross").await.unwrap();
+    f.write(254, b"another").await.unwrap();
+    f.commit().await.unwrap();
+    let updated = v
+        .update_metadata(
+            id,
+            &MetadataUpdate {
+                mode: Some(0o600),
+                ..Default::default()
+            },
+            (0, 0),
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated.body.metadata.mode, 0o600);
+    assert!(matches!(updated.body.content, InodeContent::Indexed(_)));
+    f.resize(end + 513).unwrap();
+    f.resize(end + 520).unwrap();
+    assert_eq!(f.stat_allocation().await.unwrap(), end + 3);
+    f.commit().await.unwrap();
+    let mut other = v.file(v.load(id).await.unwrap(), &server.cache).unwrap();
+    assert_eq!(other.metadata.mode, 0o600);
+    assert_eq!(other.allocated_size(), end + 3);
+    assert_eq!(other.read(end + 25, 2).await.unwrap(), b"xz");
+    assert_eq!(other.read(127, 5).await.unwrap(), b"cross");
+    assert_eq!(other.read(254, 7).await.unwrap(), b"another");
+    assert_eq!(
+        other.read(end + 510, 10).await.unwrap(),
+        b"\0\0e\0\0\0\0\0\0\0"
+    );
+    let snapshot = v
+        .create_snapshot("pinned", Default::default())
+        .await
+        .unwrap();
+    let frozen = Arc::new(v.view(v.store.namespace_store().unwrap().frozen(snapshot.tree)));
+    let mut saved = frozen
+        .file(frozen.load(id).await.unwrap(), &server.cache)
+        .unwrap();
+    saved.resize(end).unwrap();
+    assert!(saved.commit().await.is_err());
+    assert_eq!(v.load(id).await.unwrap().body.size().unwrap(), end + 520);
+}
+
+#[tokio::test]
+async fn export_paged_losing_view_with_less_memory_than_full_hydration() {
+    use std::{fs, os::unix::fs::FileExt};
+    let server = Server::new();
+    let (v, id) = large(&server).await;
+    let cold = Arc::new(v.cold_view());
+    cold.resources
+        .configure(Limits {
+            memory_bytes: 2 << 20,
+            spool_bytes: 4 << 20,
+        })
+        .unwrap();
+    let mut losing = cold
+        .file(cold.load(id).await.unwrap(), &server.cache)
+        .unwrap();
+    let end = 150 * 128 + 10;
+    losing.resize(end).unwrap();
+    losing.resize(1 << 34).unwrap();
+    losing.write(128 * 128 - 2, b"local").await.unwrap();
+    assert!(matches!(losing.base.body.content, InodeContent::Indexed(_)));
+    let cache = server.cache.clone();
+    let runtime = tokio::runtime::Handle::current();
+    let image = tokio::task::spawn_blocking(move || losing.export_conflict(&runtime, &cache))
+        .await
+        .unwrap()
+        .unwrap();
+    let output = server.cache.join("recovered");
+    export::recover(&cold.master, &cold.fs_id, &image, &output).unwrap();
+    let file = fs::File::open(&output).unwrap();
+    assert_eq!(file.metadata().unwrap().len(), 1 << 34);
+    let mut actual = vec![0; end as usize + 128];
+    file.read_exact_at(&mut actual, 0).unwrap();
+    let mut expected: Vec<u8> = (0..end).map(|i| (i / 128) as u8).collect();
+    expected[128 * 128 - 2..128 * 128 + 3].copy_from_slice(b"local");
+    expected.resize(actual.len(), 0);
+    assert_eq!(actual, expected);
+    fs::remove_file(output).unwrap();
+    fs::remove_file(image).unwrap();
 }

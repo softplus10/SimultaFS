@@ -4,7 +4,31 @@ use crate::format::{
     inode::{InodeContent, Mutation},
     metadata::Metadata,
 };
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
+
+/// A long sequence of fsyncs by one writer needs just one inclusive run.
+/// Keep gaps between local commits so a remote write never looks local.
+#[derive(Clone, Default)]
+pub(in crate::volume) struct LocalGenerations(BTreeMap<u64, u64>);
+
+impl LocalGenerations {
+    pub(in crate::volume) fn contains(&self, generation: u64) -> bool {
+        self.0
+            .range(..=generation)
+            .next_back()
+            .is_some_and(|(_, end)| generation <= *end)
+    }
+
+    pub(super) fn insert(&mut self, generation: u64) {
+        if let Some(mut last) = self.0.last_entry()
+            && last.get().checked_add(1) == Some(generation)
+        {
+            *last.get_mut() = generation;
+        } else if !self.contains(generation) {
+            self.0.insert(generation, generation);
+        }
+    }
+}
 
 pub(super) struct PendingEdits {
     pub changed: bool,
@@ -16,7 +40,7 @@ pub(super) struct PendingEdits {
     pub resize_ranges: Vec<(u64, u64)>,
     pub append_generation: bool,
     pub resized: bool,
-    pub local_generations: BTreeSet<u64>,
+    pub local_generations: LocalGenerations,
     pub cached_pending: bool,
     pub failed_barrier: bool,
 }
@@ -48,14 +72,17 @@ impl PendingEdits {
             resize_ranges: Vec::new(),
             append_generation: false,
             resized: false,
-            local_generations: BTreeSet::new(),
+            local_generations: LocalGenerations::default(),
             cached_pending: false,
             failed_barrier: false,
         }
     }
 
     pub fn metadata_count(&self) -> usize {
-        self.holes.len() + self.ranges.len() + self.resize_ranges.len()
+        self.holes.len()
+            + self.ranges.len()
+            + self.resize_ranges.len()
+            + self.local_generations.0.len()
     }
 
     pub fn extend_base_holes(&mut self, base: &Loaded, limit: u64) {
@@ -76,7 +103,7 @@ impl PendingEdits {
     ) -> Result<()> {
         if base.body.mutations.iter().any(|m| {
             m.generation > origin
-                && !self.local_generations.contains(&m.generation)
+                && !self.local_generations.contains(m.generation)
                 && m.ranges.iter().any(|&(a, b)| a < end && offset < b)
         }) {
             return Err(Error::Conflict);
@@ -173,8 +200,13 @@ impl PendingEdits {
         }
         // Only generations still represented by the bounded mutation map can
         // affect a later cached write; covered history never reappears.
-        let retained: BTreeSet<_> = base.body.mutations.iter().map(|m| m.generation).collect();
-        self.local_generations.retain(|g| retained.contains(g));
+        let mut retained = LocalGenerations::default();
+        for m in &base.body.mutations {
+            if self.local_generations.contains(m.generation) {
+                retained.insert(m.generation);
+            }
+        }
+        self.local_generations = retained;
     }
 
     pub fn reset_after_commit(&mut self, base: &Loaded) {
@@ -189,4 +221,15 @@ impl PendingEdits {
         self.resized = false;
         self.resize_ranges.clear();
     }
+}
+
+#[test]
+fn local_runs_exclude_interleaved_writers() {
+    let mut local = LocalGenerations::default();
+    for g in (3..100_000).chain(100_001..100_010) {
+        local.insert(g);
+    }
+    assert_eq!(local.0.len(), 2);
+    assert!(local.contains(3) && local.contains(99_999) && local.contains(100_009));
+    assert!(!local.contains(2) && !local.contains(100_000) && !local.contains(100_010));
 }

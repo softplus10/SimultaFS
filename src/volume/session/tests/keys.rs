@@ -23,7 +23,7 @@ async fn gc_policy_edit_preserves_keys_and_rejects_a_stale_header() {
         .unwrap();
     let prior = header.header().clone();
     let update = GcPolicyUpdate {
-        max_objects: Some(250_000),
+        max_objects: Some(5_000_000_000),
         ..Default::default()
     };
     assert!(header.set_gc_policy(None, b"wrong", update).await.is_err());
@@ -49,7 +49,7 @@ async fn gc_policy_edit_preserves_keys_and_rejects_a_stale_header() {
     assert_eq!(
         applied,
         GcPolicy {
-            max_objects: 250_000,
+            max_objects: 5_000_000_000,
             ..policy
         }
     );
@@ -92,7 +92,7 @@ async fn gc_policy_edit_preserves_keys_and_rejects_a_stale_header() {
         GcPolicy {
             interval_seconds: 0,
             retention_seconds: 172_800,
-            max_objects: 250_000,
+            max_objects: 5_000_000_000,
         }
     );
 

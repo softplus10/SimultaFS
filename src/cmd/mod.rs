@@ -416,7 +416,7 @@ mod tests {
             "--gc-retention-seconds",
             "172800",
             "--gc-max-objects",
-            "50000",
+            "5000000000",
         ];
         assert!(
             Cli::try_parse_from(

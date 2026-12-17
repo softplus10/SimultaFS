@@ -8,28 +8,32 @@ use std::{
 };
 type Result<T> = std::result::Result<T, ConnectionError>;
 const MAX_RECORD: usize = 64 * 1024;
-pub(super) struct SweepSpool {
+pub(crate) struct SweepSpool {
     writer: BufWriter<File>,
     count: usize,
 }
-pub(super) struct SweepReader {
+pub(crate) struct SweepReader {
     reader: BufReader<File>,
     remaining: usize,
 }
+pub(crate) fn scratch_file() -> Result<File> {
+    let path = std::env::temp_dir().join(format!(
+        "simultafs-scratch-{}",
+        uuid::Uuid::from_bytes(crate::crypto::random_uuid()?).simple()
+    ));
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)?;
+    // Unlink before storing any names: cleanup is automatic on error/crash.
+    std::fs::remove_file(path)?;
+    Ok(file)
+}
 impl SweepSpool {
     pub fn new() -> Result<Self> {
-        let path = std::env::temp_dir().join(format!(
-            "simultafs-sweep-{}",
-            uuid::Uuid::from_bytes(crate::crypto::random_uuid()?).simple()
-        ));
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path)?;
-        // Unlink before storing any names: cleanup is automatic on error/crash.
-        std::fs::remove_file(path)?;
+        let file = scratch_file()?;
         Ok(Self {
             writer: BufWriter::with_capacity(MAX_RECORD, file),
             count: 0,

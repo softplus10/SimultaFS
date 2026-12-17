@@ -63,7 +63,10 @@ Offline full-root scans use a root ETag guard instead of storing individual read
 can temporarily copy the staged ciphertext. These protocol buffers are outside
 the managed file-working-memory budget; concurrent transactions multiply them.
 Offline inventories are bounded independently. Logical namespace inventory
-collection and sweep mark sets receive the caller object budget (default 100,000).
+collection and sweep mark sets receive the caller object budget (default 1,000,000).
+[Offline collection](garbage-collection.md) stores inventory rows and live
+marks in temporary SQLite databases. Allow local disk space for two full
+inventories, candidate records and per-file validation scratch space.
 Physical inventory prunes the namespace history with delimiter listing. Sweep
 candidates use an anonymous private disk spool, proportional to retired key/ETag
 bytes, with fixed-size I/O buffers and at most four deletion jobs; there is no fixed
@@ -165,6 +168,30 @@ usage measurement or quota enforcement. Local spool limits and provider limits
 remain independent. Mounts perform no background usage scans or publications,
 and create no usage checkpoint or client records. There is no `--usage-mode`
 option or `usage-checkpoint` command.
+
+### Volume totals at 16 EiB
+
+Use `--capacity-gib 17179869184` for a virtual capacity of 16 EiB.
+The mount converts GiB directly to 4 KiB blocks. This gives exactly
+2^52 blocks and avoids an intermediate 2^64 byte count in a 64-bit
+integer. Consumers that convert the result back to bytes also need a
+wide enough integer. Offline GC, scrub and S3 usage accumulate byte
+totals in `u128`. The public Rust report byte fields have widened
+from `u64`. The stored file format and the default display are unchanged.
+
+On 2026-12-17 a Linux FUSE mount backed by loopback MinIO and an XFS
+spool held 16 sparse files of 1 EiB each. Each had one nonzero byte at
+its final offset. Offline GC reported 18,446,744,073,709,551,616 logical
+bytes. Fsck found no issues and scrub authenticated 16 bytes in 16 packs.
+After remount, all sizes, final bytes and sampled holes matched.
+The host spool filesystem must support the individual sparse file sizes.
+
+This exercises logical capacity only. A dense 16 EiB would require at
+least 549,755,813,888 full 32 MiB packs at the default target. The
+existing inventory and record budgets still apply. See [offline GC](garbage-collection.md)
+and [scrub](scrub.md) for operational limits.
+
+### Validation
 
 Validation includes cross-file spool pressure, dirty-data preservation, reservation
 release, metadata request progress while data is blocked, failed PUT readback with

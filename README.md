@@ -25,8 +25,9 @@ Disjoint cross-client writes merge and cross-client append uses first-CAS-wins.
 Local handles share one inode working state/spool per mount; independent opens
 and hard links observe local writes and resize before fsync. File data uses shared
 UUID packs with independent encrypted records. `--chunk-size` sets the record/read
-unit (default 8 MiB); `--pack-size` sets the S3 PUT plaintext target (default 32 MiB).
-See [data packs](docs/data-packs.md) for packing limits and barrier/memory flush policy.
+unit (default 8 MiB). `--pack-size` sets the plaintext target per object (default
+32 MiB, maximum 8 GiB). Before selecting more than 64 MiB, check the spool and
+multipart requirements for [large direct packs](docs/data-packs.md#large-direct-packs).
 Committed retired versions and dead packs support [online GC](docs/online-gc.md)
 with retention and snapshot protection. Mounted volumes
 run online GC every five minutes by default. Run `simultafs gc --online --delete`

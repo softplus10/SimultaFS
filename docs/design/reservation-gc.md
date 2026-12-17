@@ -214,7 +214,7 @@ For `B` actual upload batches, add `B` log PUTs and eventually `B` log DELETEs.
 Each batch adds one ordered PUT before its payloads. For `N` listed logs
 and `C` closed logs a scan costs about `ceil(N / 1000)` LISTs (at least one)
 and `C` log GETs. Both open groups are skipped before GET. The default
-100,000-member budget covers decoded closed members. A completed scan
+1,000,000-member budget covers decoded closed members. A completed scan
 records `cleaned_epoch` in G. Late logs below this watermark remain eligible
 on subsequent passes. A watermark never authorizes a write or a deletion.
 
@@ -225,7 +225,7 @@ and 3,600 log GETs are needed if the backend returns 1,000 keys per page.
 Intermediate scans still list the open groups but issue no log GETs for
 them. Add any backlog, candidate reads, RC tree and history reads and
 deletion requests. Size the member budget for a full closing epoch. For
-example, 28 members per second for an hour exceeds the 100,000-member
+example, 278 members per second for an hour exceeds the 1,000,000-member
 default. These are request estimates.
 
 ### Local MinIO measurements

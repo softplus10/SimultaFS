@@ -48,7 +48,7 @@ ChunkSlice {
     offset: u64,           // logical file start
     len: u32,              // referenced plaintext length
     object: [u8; 16],      // pack UUID
-    record_offset: u32,    // nonce header's byte offset in the pack
+    record_offset: u64,    // nonce header's byte offset in the pack
     chunk_offset: u32,     // source offset within the decrypted record
     chunk_len: u32,        // complete authenticated record plaintext length
     data: DataContext,     // independent record ID + secret key
@@ -68,17 +68,16 @@ plaintext-range decryption.
 ## Packing and fsync
 
 A volume-local pack writer combines disjoint dirty ranges from a session into a
-single submission. Concurrent submissions from other inodes can join the same
-pending pack. `--chunk-size` bounds each independently authenticated/readable
-record (8 MiB by default). `--pack-size` is the plaintext target per S3 PUT
-(32 MiB by default), between chunk size and 64 MiB. Packs also hold at most
-1,024 records. Encoded sizes additionally include nonce/tag overhead;
-the format safety bound is 64 MiB plaintext plus 1,024 maximum-sized record headers.
+single submission. Each new direct pack holds records for one inode.
+Clones can subsequently share records. `--chunk-size` bounds each independently
+authenticated record (8 MiB by default, up to 64 MiB). `--pack-size` sets the
+plaintext target per object, from the chunk size to 8 GiB (default 32 MiB).
+The 1,024-record limit means filling 8 GiB requires records averaging at least
+8 MiB. Encryption adds up to 40 bytes per record.
 Larger writes split into records and packs. Full packs upload immediately.
 Partial packs remain open across write calls; there is no fixed flush timer.
 A commit/fsync barrier closes its pending pack before waiting for uploads, so
-fsync never waits for more writes to fill a pack. Concurrently polled barriers
-can still join the same pack. An upload window that cannot accept another pack
+fsync never waits for more writes to fill a pack. An upload window that cannot accept another pack
 also closes its pending pack before waiting for a slot.
 
 When snapshot memory runs short, the writer first waits for an existing upload
@@ -88,6 +87,33 @@ and waits for that upload. A budget too small for a single snapshot still return
 pack target is an upper bound: barriers, record limits and memory pressure can
 produce smaller packs. Both sizes are local writer policies; neither changes
 the on-disk format.
+
+### Large direct packs
+
+On a 64-bit host, an example set of mount options for a single large writer is
+`--chunk-size 8388608 --pack-size 8589934592 --spool-mib 20480`.
+For targets above 64 MiB, the writer encrypts each record to an anonymous
+temporary file, releasing the snapshot memory. Budget disk for plaintext and
+ciphertext at the same time. One full pack can require more than 16 GiB of
+spool. Provide disk-backed temporary space under `TMPDIR` and additional room
+for concurrent writers. Local journal bindings and atomic import batches keep
+their 64 MiB limit. Restore can split large objects into smaller packs.
+
+Encrypted objects over 16 MiB on this path use 16 MiB multipart uploads with
+a conditional `CompleteMultipartUpload` (`If-None-Match: *`). The endpoint
+must enforce this condition. The writer checks the digest before completion
+and attempts to abort failed uploads. Configure cleanup of incomplete uploads
+for crashes. Only confirmed completion allows publication. A lost response
+can leave an unreferenced reserved object for orphan GC.
+
+Record positions are unsigned 64-bit integers throughout the extent, index,
+range read and authenticated record context. Postcard encodes existing small
+positions identically. Upgrade all readers and maintenance clients before
+enabling larger packs. Test a disposable MinIO bucket with
+`cargo test --release --test volume_minio multipart_pack -- --ignored --test-threads=1`.
+Set `SIMULTAFS_TEST_8GIB_PACK=1` for the full 8 GiB round trip (80 MiB otherwise).
+
+### In-memory packs up to 64 MiB
 
 Memory for snapshots, encryption and pack assembly is reserved before accepting
 snapshots into the writer and remains charged through upload. Larger packs
@@ -102,7 +128,7 @@ records can upload before fsync; overwrite ranges remain locally mutable until t
 
 Publication has two dependent phases:
 
-1. All referenced UUID packs finish their create-only PUTs.
+1. All referenced UUID packs finish their create-only uploads.
 2. Each inode independently publishes its metadata with If-Match CAS.
 
 The pack does not implement a multi-inode transaction or a one-PUT durable log
@@ -160,3 +186,6 @@ under varying remote conditions; they do not establish a consistent performance 
 
 The [paced small-write regression](benchmarks/pack-flushing-loopback-2026-12-02.md)
 records the timer reproduction, 16/32/64 MiB comparison and default selection.
+
+The [large pack and RC checks](benchmarks/large-packs-rc-2026-12-17.md)
+cover an 8 GiB pack on MinIO and the pages read after checkpoint rebuild.

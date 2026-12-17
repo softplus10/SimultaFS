@@ -161,7 +161,7 @@ impl FileSession {
         self.restore_intent_state(intent)
     }
     pub(in crate::volume) async fn restore_intent(&mut self, intent: Intent) -> Result<()> {
-        self.prepare().await?;
+        self.prepare_edit().await?;
         self.restore_intent_state(intent)?;
         self.recovering = true;
         Ok(())

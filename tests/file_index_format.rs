@@ -61,6 +61,10 @@ fn file_index_pages_validate_bounds_order_types_and_canonical_frames() {
     root.height = MAX_HEIGHT + 1;
     assert!(root.validate().is_err());
     root.height = 0;
+    root.height = 3;
+    root.child.end = MAX_ENTRIES;
+    root.child.count = 1 << 27;
+    root.validate().unwrap();
     root.child.count = MAX_ENTRIES + 1;
     assert!(root.validate().is_err());
 }
@@ -129,4 +133,29 @@ fn slice_index_records_validate_source_bounds_and_reject_old_pages() {
             1
         ))
     ));
+}
+
+#[test]
+fn record_positions_above_four_gib_roundtrip_without_truncation() {
+    let mut record = Record {
+        start: 0,
+        end: 4096,
+        value: Value::Extent {
+            object: [7; 16],
+            record_offset: (1 << 32) + 120,
+            chunk_offset: 0,
+            chunk_len: 4096,
+            data: simultafs::format::inode::DataContext {
+                id: [1; 16],
+                key: [2; 32],
+            },
+            lifetime: Default::default(),
+        },
+    };
+    let page = Page::Leaf(vec![record.clone()]);
+    assert_eq!(Page::decode(&page.encode().unwrap()).unwrap(), page);
+    if let Value::Extent { record_offset, .. } = &mut record.value {
+        *record_offset = u64::MAX;
+    }
+    assert!(Page::Leaf(vec![record]).encode().is_err());
 }

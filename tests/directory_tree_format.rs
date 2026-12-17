@@ -77,6 +77,9 @@ fn directory_pages_reject_invalid_names_order_bounds_and_empty_nodes() {
     root.height = MAX_HEIGHT + 1;
     assert!(root.encode().is_err());
     root.height = 0;
+    root.height = 4;
+    root.entries = 16_000_000;
+    assert_eq!(Root::decode(&root.encode().unwrap()).unwrap(), root);
     root.entries = MAX_ENTRIES + 1;
     assert!(root.encode().is_err());
     root.entries = 0;

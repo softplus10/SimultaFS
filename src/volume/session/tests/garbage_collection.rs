@@ -362,7 +362,7 @@ async fn volume_gc_keeps_shared_packs_until_the_last_inode_reference_is_removed(
         let mut piece = pieces(&file.base.body)[0].clone();
         piece.lifetime = lifetime.clone();
         piece.object = id;
-        piece.record_offset = encoded.len() as u32;
+        piece.record_offset = encoded.len() as u64;
         let context = crate::format::data_chunk::RecordContext {
             filesystem_id: &v.fs_id,
             data_id: &piece.data.id,
@@ -410,4 +410,57 @@ async fn volume_gc_keeps_shared_packs_until_the_last_inode_reference_is_removed(
     drop(b);
     v.collect_garbage(sweep()).await.unwrap();
     assert!(!server.state.objects.lock().unwrap().contains_key(&name));
+}
+
+#[tokio::test]
+async fn volume_totals_cross_sixteen_eib_without_allocating_payloads() {
+    let server = Server::new();
+    let v = volume(&server).await;
+    // Publish sparse descriptors directly so the host's spool filesystem
+    // does not need to support EiB-sized files.
+    for i in 0..16 {
+        let loaded = v
+            .create(v.root, &format!("hole-{i}"), inode::FILE)
+            .await
+            .unwrap();
+        let mut body = loaded.body.clone();
+        body.generation += 1;
+        body.content = InodeContent::Chunks(ChunkedContent {
+            size: 1 << 60,
+            extents: vec![],
+        });
+        v.publish_file(&loaded, body).await.unwrap();
+    }
+    let report = v
+        .cold_view()
+        .collect_garbage(GcOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(report.logical_file_bytes, 1u128 << 64);
+    assert_eq!(report.live_inodes, 17);
+    let loaded = v.create(v.root, "extra", inode::FILE).await.unwrap();
+    let mut file = v.file(loaded, &server.cache).unwrap();
+    file.write(0, b"x").await.unwrap();
+    file.commit().await.unwrap();
+    drop(file);
+    orphan(&server);
+    let swept = v.cold_view().collect_garbage(sweep()).await.unwrap();
+    assert_eq!(swept.logical_file_bytes, (1u128 << 64) + 1);
+    assert_eq!(swept.deleted_objects, 1);
+    assert_eq!(
+        v.cold_view()
+            .fsck(Default::default())
+            .await
+            .unwrap()
+            .issues_found(),
+        0
+    );
+    assert_eq!(
+        v.cold_view()
+            .scrub(Default::default())
+            .await
+            .unwrap()
+            .checked_bytes,
+        0
+    );
 }

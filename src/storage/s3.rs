@@ -1,4 +1,6 @@
 //! Pooled S3 client, bounded object reads and conditional object publication.
+pub(crate) use multipart::PART_BYTES;
+mod multipart;
 
 use super::metadata_cache::MetadataCache;
 use std::error::Error;

@@ -34,7 +34,7 @@ ProtectedConfig {                       // encrypted, never stored in plaintext
   gc: GcPolicy,
   extensions: Vec<Extension>,
 }
-GcPolicy { interval_seconds:u64, retention_seconds:u64, max_objects:u32 }
+GcPolicy { interval_seconds:u64, retention_seconds:u64, max_objects:u64 }
 NamingConfig { algorithm: Algorithm, key: [u8;32] }
 Algorithm { id: u16, parameters: Vec<u8> }
 SealedRegion { algorithm: Algorithm, nonce: Vec<u8>, ciphertext: Vec<u8> }
@@ -48,8 +48,10 @@ for assigned IDs and schemas. Unknown descriptors can be parsed but never execut
 The GC interval is 0 through 2³²−1 seconds. Zero selects manual collection.
 Retention is a minimum age in seconds, and the object budget must be positive.
 Fresh volumes default to a 300-second interval, 86,400 seconds of retention and a
-budget of 100,000 objects. Manual and scheduled online collection use this
-same policy.
+budget of 1,000,000 objects. Manual and scheduled online collection use this
+same policy. The object budget uses a positive `u64`. The unsigned Postcard
+encoding preserves all previous values. Upgrade all clients before setting
+a budget above 4,294,967,295.
 
 The global default inode/chunk encryption descriptors were removed in v4:
 each inode owns its common body/chunk encryption profile.

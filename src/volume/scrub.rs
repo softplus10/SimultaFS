@@ -30,10 +30,10 @@ pub struct ScrubReport {
     pub checked_packs: usize,
     pub checked_records: usize,
     /// Plaintext bytes authenticated in pack records, including shared records once.
-    pub checked_bytes: u64,
+    pub checked_bytes: u128,
 }
 
-type Records = BTreeMap<([u8; 16], u32), Record>;
+type Records = BTreeMap<([u8; 16], u64), Record>;
 
 struct Record {
     piece: Piece,
@@ -54,8 +54,7 @@ impl Volume {
             let inventory = view.gc_inventory(options.max_objects).await?;
             let result = view.scrub_inner(options, &inventory).await;
             let checked = match view.gc_inventory(options.max_objects).await {
-                Ok(current) if current != inventory => Err(Error::Conflict),
-                Ok(_) => result,
+                Ok(current) => inventory.verify(&current).and(result),
                 Err(check) => match result {
                     Ok(_) => Err(check),
                     Err(scan) => Err(Error::Other(
@@ -163,7 +162,7 @@ impl Volume {
         let mut last_pack = None;
         while let Some((&(pack, offset), _)) = records.first_key_value() {
             let name = self.data_name(&pack);
-            let etag = inventory[&name].etag.clone();
+            let etag = inventory.get(&name)?.ok_or(Error::Invalid)?.etag;
             let mut batch = Vec::new();
             let mut len = 0;
             let mut plaintext = 0;
@@ -172,7 +171,7 @@ impl Volume {
             while let Some((&(object, start), record)) = records.first_key_value() {
                 let chunk = record.piece.chunk_len;
                 if object != pack
-                    || start as usize != offset as usize + len
+                    || start != offset + len as u64
                     || (!batch.is_empty() && plaintext + chunk as usize > self.writer.pack_size)
                 {
                     break;
@@ -203,7 +202,7 @@ impl Volume {
             report.checked_records += batch.len();
             report.checked_bytes = report
                 .checked_bytes
-                .checked_add(plaintext as u64)
+                .checked_add(plaintext as u128)
                 .ok_or(Error::TooLarge)?;
             let view = self.clone();
             jobs.spawn(async move { view.verify_range(&name, &etag, offset, len, batch).await });
@@ -221,13 +220,13 @@ impl Volume {
         &self,
         name: &str,
         etag: &str,
-        offset: u32,
+        offset: u64,
         len: usize,
         batch: Vec<(Record, usize, resources::Memory)>,
     ) -> Result<()> {
         let range = self
             .store
-            .get_data_range(name, u64::from(offset), len)
+            .get_data_range(name, offset, len)
             .await
             .map_err(Error::from)
             .and_then(|range| range.ok_or(Error::ChunkMissing))

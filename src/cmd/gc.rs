@@ -119,7 +119,10 @@ pub(super) fn run(args: Args) -> Result<(), ConnectionError> {
         );
         return Ok(());
     }
-    let max_objects = usize::try_from(max_objects.unwrap_or(100_000))?;
+    let max_objects = max_objects
+        .map(usize::try_from)
+        .transpose()?
+        .unwrap_or_else(|| simultafs::volume::GcOptions::default().max_objects);
     let report = runtime.block_on(volume.collect_garbage(simultafs::volume::GcOptions {
         delete,
         max_objects,

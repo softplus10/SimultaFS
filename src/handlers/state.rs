@@ -30,7 +30,7 @@ pub struct S3Filesystem {
     pub(super) inode_cache: Arc<InodeCache>,
     pub(super) writeback: Arc<Writeback>,
     control: Option<crate::writeback_control::Control>,
-    pub(super) capacity_bytes: u64,
+    pub(super) capacity_blocks: u64,
     poller: tokio::task::JoinHandle<()>,
     writer: tokio::task::JoinHandle<()>,
     committer: tokio::task::JoinHandle<()>,
@@ -84,7 +84,7 @@ impl S3Filesystem {
             volume,
             runtime,
             control: None,
-            capacity_bytes: 1 << 50, // 1 PiB, display only.
+            capacity_blocks: (1 << 50) / u64::from(super::STATFS_BLOCK_SIZE), // 1 PiB, display only.
             inodes: Mutex::new(InodeTable::new(root_id, DEFAULT_MAX_NODES)),
             handles: Mutex::new(HandleTable::new(DEFAULT_MAX_NODES)),
             cache,
@@ -129,8 +129,8 @@ impl S3Filesystem {
         self.inodes.lock().unwrap().get(ino)
     }
 
-    pub fn set_capacity_bytes(&mut self, bytes: u64) {
-        self.capacity_bytes = bytes;
+    pub fn set_capacity_blocks(&mut self, blocks: u64) {
+        self.capacity_blocks = blocks;
     }
 
     pub fn set_node_limit(&self, limit: usize) -> Result<(), Error> {
@@ -458,7 +458,7 @@ impl S3Filesystem {
             session.size,
             &metadata,
             loaded.body.nlink,
-            session.allocated_size(),
+            self.runtime.block_on(session.stat_allocation())?,
         )
     }
 

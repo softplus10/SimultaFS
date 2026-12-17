@@ -2,7 +2,11 @@
 //! participate in the rewrite. Unvisited siblings retain their old references.
 use super::*;
 use crate::format::gc::{Count, GcRoot, History, Identity, IndexPage, ReleaseJob, Rows};
+use futures_util::{StreamExt, TryStreamExt, stream};
 use sha2::{Digest, Sha256};
+
+pub(super) const SHARD_WRITERS: usize = 4;
+pub(super) const LEAF_ROWS: usize = 128;
 
 #[derive(Default)]
 pub(crate) struct Checkpoint {
@@ -15,7 +19,7 @@ pub(crate) struct Checkpoint {
     pub(super) limit: usize,
 }
 
-fn path(id: &Identity) -> Vec<u8> {
+pub(super) fn path(id: &Identity) -> Vec<u8> {
     let (tag, bytes): (u8, &[u8]) = match id {
         Identity::Pack(p) => (0, p),
         Identity::Inode(i) => (1, i),
@@ -116,6 +120,13 @@ impl NamespaceStore {
             limit,
             ..Default::default()
         };
+        // An offline sweep only needs physical page keys. Within a tree
+        // the hash path and strict slot/leaf order enforce unique identities.
+        // Check cross-tree duplicates on disk if both roots exist.
+        let pages_only = mark_only && paths.is_none();
+        let seen = (pages_only && gc.pinned.is_some() && gc.rc.is_some())
+            .then(Rebuild::new)
+            .transpose()?;
         let mut todo = Vec::new();
         for (part, head) in [(0u8, &gc.rc), (1, &gc.pinned)] {
             if let Some(r) = head {
@@ -187,6 +198,12 @@ impl NamespaceStore {
                         {
                             return Err("invalid RC entry".into());
                         }
+                        if pages_only {
+                            if let Some(db) = &seen {
+                                db.check_unique(id)?;
+                            }
+                            continue;
+                        }
                         if mark_only && paths.is_some_and(|keys| !keys.contains(&hash)) {
                             continue;
                         }
@@ -242,7 +259,7 @@ impl NamespaceStore {
                 )) => c.iter().cloned().collect::<BTreeMap<_, _>>(),
                 _ => BTreeMap::new(),
             };
-            let rows = if children.is_empty() && entries.len() <= 128 {
+            let rows = if children.is_empty() && entries.len() <= LEAF_ROWS {
                 Rows::Counts(entries)
             } else {
                 let mut parts: BTreeMap<u8, Vec<_>> = BTreeMap::new();
@@ -250,6 +267,7 @@ impl NamespaceStore {
                     let slot = *path(&id).get(prefix.len() - 1).ok_or("RC hash collision")?;
                     parts.entry(slot).or_default().push((id, c));
                 }
+                let mut shards = Vec::new();
                 for slot in 0..16 {
                     let mut p = prefix.clone();
                     p.push(slot);
@@ -260,7 +278,21 @@ impl NamespaceStore {
                     if children.contains_key(&slot) && !loaded {
                         return Err("unread RC path".into());
                     }
-                    match self.write_rc_page(index, p, part, replaced).await? {
+                    shards.push((slot, p, part));
+                }
+                // Parallelize only the first hash digit. Each shard has its own
+                // retirement set and only the parent assembles the new root.
+                let width = if prefix.len() == 1 { SHARD_WRITERS } else { 1 };
+                let mut writes = stream::iter(shards)
+                    .map(|(slot, p, part)| async move {
+                        let mut retired = BTreeSet::new();
+                        let child = self.write_rc_page(index, p, part, &mut retired).await?;
+                        Ok::<_, ConnectionError>((slot, child, retired))
+                    })
+                    .buffer_unordered(width);
+                while let Some((slot, child, mut retired)) = writes.try_next().await? {
+                    replaced.append(&mut retired);
+                    match child {
                         Some(child) => {
                             children.insert(slot, child);
                         }

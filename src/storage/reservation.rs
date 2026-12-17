@@ -84,6 +84,17 @@ impl NamespaceStore {
     /// create-only collision belongs to someone else and must never be swept.
     pub(crate) async fn matches_reservation(&self, member: &ReservedObject) -> Result<bool> {
         self.validate_member(member)?;
+        if member.len > crate::format::data_chunk::SMALL_PACK_WIRE_LIMIT {
+            return match self.inner.base.data_digest(&member.key, member.len).await {
+                Ok(None) => Ok(false),
+                Ok(Some(hash)) if hash == member.hash => Ok(true),
+                Ok(_) => Err(Box::new(ReservationMismatch)),
+                Err(e) if e.is::<crate::storage::s3::ReadLimitExceeded>() => {
+                    Err(Box::new(ReservationMismatch))
+                }
+                Err(e) => Err(e),
+            };
+        }
         let len = usize::try_from(member.len)?;
         let result = if member.key[self.inner.prefix.len()..].starts_with("packs/") {
             self.inner.base.get_data(&member.key, len).await
@@ -188,6 +199,30 @@ impl NamespaceStore {
             hash: Sha256::digest(bytes).into(),
         })
         .await
+    }
+
+    pub(super) async fn put_pack_file(
+        &self,
+        key: &str,
+        file: std::fs::File,
+        len: u64,
+        hash: [u8; 32],
+    ) -> Result<PutResult> {
+        if !matches!(self.parse_address(key), Some((Kind::Pack, _, _))) || self.journal_pack(key) {
+            return Err("large pack requires a fresh physical address".into());
+        }
+        let epoch = self
+            .reserve_member(ReservedObject {
+                key: key.to_owned(),
+                len,
+                hash,
+            })
+            .await?;
+        let result = self.inner.base.put_data_file(key, file, len, hash).await?;
+        if matches!(result, PutResult::Applied(_)) {
+            self.record_grant(key.to_owned(), epoch)?;
+        }
+        Ok(result)
     }
 
     pub(super) async fn put_pack(

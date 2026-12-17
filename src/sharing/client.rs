@@ -95,7 +95,7 @@ pub async fn prepare(
                 filesystem_id: &salt,
                 data_id: &salt,
                 object_key: &name,
-                offset,
+                offset: u64::from(offset),
             };
             let record = objects::seal_record(&secret, &context, &suite, &plaintext)?;
             grants.push(Grant {
@@ -194,7 +194,7 @@ pub async fn receive(ticket: &Ticket, output: &Path) -> Result<(), ConnectionErr
                 filesystem_id: &salt,
                 data_id: &salt,
                 object_key: &name,
-                offset: pack.offset,
+                offset: u64::from(pack.offset),
             };
             let plaintext = objects::open_record(&secret, &context, &suite, pack.len, &bytes)?;
             out.write_all(&plaintext)?;

@@ -23,8 +23,8 @@ pub(super) struct Args {
     #[arg(long)]
     retention_seconds: Option<u64>,
     /// Bound history, marks and the deletion plan for each online sweep.
-    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
-    max_objects: Option<u32>,
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+    max_objects: Option<u64>,
 }
 
 pub(super) fn run(args: Args) -> Result<(), ConnectionError> {

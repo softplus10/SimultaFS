@@ -29,7 +29,7 @@ pub(super) struct Args {
     #[arg(long)]
     offline: bool,
     /// Bound the inventory; fail before modifying anything if exceeded.
-    #[arg(long, default_value_t = 100_000, value_parser = clap::value_parser!(u64).range(1..))]
+    #[arg(long, default_value_t = FsckOptions::default().max_objects as u64, value_parser = clap::value_parser!(u64).range(1..))]
     max_objects: u64,
 }
 

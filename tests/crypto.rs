@@ -135,7 +135,7 @@ fn password_header_inode_chunk_and_sharing_roundtrip_with_cow() {
                     5,
                     6,
                     [9; 16],
-                    (5 + enc::nonce_size(&suite).unwrap() + enc::TAG_SIZE) as u32,
+                    (5 + enc::nonce_size(&suite).unwrap() + enc::TAG_SIZE) as u64,
                     data(),
                 ),
             ],
@@ -425,7 +425,7 @@ fn packed_records_authenticate_nonce_position_data_id_name_and_length_for_both_s
         };
         let first = objects::seal_record(&key, &a, &suite, b"same bytes").unwrap();
         let b = RecordContext {
-            offset: first.len() as u32,
+            offset: first.len() as u64,
             ..a
         };
         let second = objects::seal_record(&key, &b, &suite, b"same bytes").unwrap();
@@ -439,6 +439,19 @@ fn packed_records_authenticate_nonce_position_data_id_name_and_length_for_both_s
         );
         assert!(objects::open_record(&key, &a, &suite, 10, &second).is_err());
         assert!(objects::open_record(&key, &b, &suite, 10, &first).is_err());
+        let high = RecordContext {
+            offset: 1u64 << 32,
+            ..a
+        };
+        assert!(objects::open_record(&key, &high, &suite, 10, &first).is_err());
+        let large = objects::seal_record(&key, &high, &suite, b"same bytes").unwrap();
+        assert!(objects::open_record(&key, &a, &suite, 10, &large).is_err());
+        assert_eq!(
+            objects::open_record(&key, &high, &suite, 10, &large)
+                .unwrap()
+                .as_slice(),
+            b"same bytes"
+        );
         let wrong_owner = RecordContext {
             data_id: &other,
             ..a

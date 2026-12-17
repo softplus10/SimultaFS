@@ -71,7 +71,7 @@ impl Volume {
         let _buffer_memory = self
             .resources
             .work_memory(self.writer.chunk_size as u64 + 4096)?;
-        // Commit one pack's worth of copied bytes (at most 64 MiB, plus one
+        // Commit one pack's worth of copied bytes (at most 8 GiB, plus one
         // record when sizes do not divide evenly), rather than every record.
         let commit_threshold = self.writer.pack_size as u64;
         let mut staged_bytes = 0;

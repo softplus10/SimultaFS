@@ -98,13 +98,13 @@ impl fmt::Debug for NamingConfig {
 pub struct GcPolicy {
     pub interval_seconds: u64,
     pub retention_seconds: u64,
-    pub max_objects: u32,
+    pub max_objects: u64,
 }
 impl GcPolicy {
     pub const DEFAULT: Self = Self {
         interval_seconds: 300,
         retention_seconds: 86_400,
-        max_objects: 100_000,
+        max_objects: super::gc::DEFAULT_MAX_OBJECTS,
     };
     pub fn validate(self) -> Result<()> {
         if self.max_objects == 0 {

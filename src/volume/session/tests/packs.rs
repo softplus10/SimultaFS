@@ -215,8 +215,8 @@ async fn invalid_pack_sizes_are_rejected_before_storage_access() {
     for (pack_size, message) in [
         (64 * 1024, "must be at least record size"),
         (
-            crate::format::data_chunk::MAX_CHUNK_PLAINTEXT + 1,
-            "must not exceed 64 MiB",
+            crate::format::data_chunk::MAX_PACK_PLAINTEXT as usize + 1,
+            "must not exceed 8 GiB",
         ),
     ] {
         let result = Volume::format(

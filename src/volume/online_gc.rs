@@ -209,7 +209,9 @@ impl Volume {
                 let mut keys = BTreeSet::new();
                 let mut next = Some(head.clone());
                 while let Some(r) = next {
-                    if !keys.insert(namespace.gc_key("releases", &r)) || keys.len() > 100_000 {
+                    if !keys.insert(namespace.gc_key("releases", &r))
+                        || keys.len() > crate::format::gc::MAX_RELEASE_PAGES
+                    {
                         return Err(Error::Invalid);
                     }
                     next = gc::ReleaseJob::decode(&namespace.get_gc("releases", &r).await?)?.next;
@@ -536,7 +538,7 @@ impl Volume {
         self.collect_garbage_online_with_options(OnlineGcOptions {
             delete,
             retention: Duration::from_secs(policy.retention_seconds),
-            max_objects: policy.max_objects as usize,
+            max_objects: usize::try_from(policy.max_objects).map_err(|_| Error::TooLarge)?,
         })
         .await
     }

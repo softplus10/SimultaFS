@@ -134,3 +134,26 @@ fn usage_cli_rejects_pagination_cycles() {
     assert!(output.stdout.is_empty());
     assert!(String::from_utf8_lossy(&output.stderr).contains("usage pagination repeated a token"));
 }
+
+#[test]
+fn usage_cli_sums_sixteen_eib_across_pages() {
+    // Synthetic signed 64-bit LIST sizes exercise the aggregate byte boundary.
+    let big = i64::MAX as u64;
+    let (output, _) = run_usage(
+        vec![
+            page(&[("unit/a", big), ("unit/b", big)], Some("next")),
+            page(&[("unit/c", 2)], None),
+        ],
+        3,
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .contains("Current listed bytes: 18446744073709551616\n")
+    );
+}

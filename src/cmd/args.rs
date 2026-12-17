@@ -44,7 +44,7 @@ pub(super) struct VolumeArgs {
     /// Plaintext bytes per independently authenticated/readable data record.
     #[arg(long, default_value_t = simultafs::volume::DEFAULT_CHUNK_SIZE)]
     pub(super) chunk_size: usize,
-    /// Plaintext target per S3 data pack, between chunk-size and 64 MiB.
+    /// Plaintext target per S3 data pack, between chunk-size and 8 GiB.
     #[arg(long, default_value_t = simultafs::volume::DEFAULT_PACK_SIZE)]
     pub(super) pack_size: usize,
     #[arg(long, default_value_t = simultafs::volume::WriterPolicy::default().parallelism)]
