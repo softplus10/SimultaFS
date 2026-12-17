@@ -725,7 +725,18 @@ async fn apply(
             )
             .await?;
             view.record_inode_refs(&prepared.loaded.body, &prepared.loaded.etag)?;
-            Reply::inode(prepared.loaded.clone())
+            let mut published = prepared.loaded.clone();
+            // The preupload context cannot resolve unchanged pages. Keep the
+            // exact transaction overlay for reads of this pinned generation.
+            if published.index.is_some()
+                || matches!(
+                    published.body.content,
+                    crate::format::inode::InodeContent::Indexed(_)
+                )
+            {
+                published._reader = Some(view.store.clone());
+            }
+            Reply::inode(published)
         }
         Local(record) => {
             let local = view.local.as_ref().ok_or(Error::Invalid)?;

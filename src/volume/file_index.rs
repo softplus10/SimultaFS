@@ -1,4 +1,5 @@
 //! Encrypted file-index pages and batched COW path edits.
+mod patch;
 use super::{Error, Loaded, Piece, Result, Volume};
 use crate::{
     btree::{Address, Change, Engine, Input, Node, Packing, Prepared, Spec, Store, View},
@@ -125,12 +126,15 @@ impl Store<FileTree> for FileStore<'_> {
 }
 impl Volume {
     pub(super) fn file_page_name(&self, l: &Loaded, c: &Child) -> Result<String> {
+        self.file_page_id(l, &c.id)
+    }
+    fn file_page_id(&self, l: &Loaded, id: &[u8; 16]) -> Result<String> {
         let key = crypto::kdf::derive(&l.key, &self.fs_id, crypto::kdf::Purpose::FileIndexNaming)?;
         let naming = crate::format::header::NamingConfig {
             algorithm: crypto::naming::algorithm()?,
             key: key.0,
         };
-        self.chunk_name(&naming, &c.id, 0)
+        self.chunk_name(&naming, id, 0)
     }
 
     async fn index_page(
@@ -753,6 +757,7 @@ impl Volume {
             self.delete_objects(retired).await;
         }
         Ok(Loaded {
+            _reader: Some(self.store.clone()),
             _memory: wire_memory,
             body,
             etag,

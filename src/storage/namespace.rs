@@ -1522,7 +1522,7 @@ impl Transaction {
             return Ok(value);
         }
         let mut stage = self.stage.lock().unwrap();
-        if stage.full_scan {
+        if stage.full_scan || stage.closed {
             return Ok(value);
         }
         if !stage.reads.contains_key(key) && stage.reads.len() >= MAX_READS {

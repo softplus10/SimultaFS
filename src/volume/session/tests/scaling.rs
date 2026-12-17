@@ -849,3 +849,84 @@ async fn bounded_atomic_import_does_not_publish_a_partial_batch() {
     assert!(v.lookup(v.root, "existing").await.unwrap().is_some());
     assert_eq!(v.fresh_read_view().await.unwrap().store.root_etag(), before);
 }
+
+#[tokio::test]
+#[ignore = "manual index and offline GC timing"]
+async fn benchmark_cold_index_and_inventory() {
+    let server = Server::new();
+    let (v, id) = large(&server).await;
+    for i in 0..5 {
+        let cold = Arc::new(v.cold_view());
+        let mut f = cold
+            .file(cold.load(id).await.unwrap(), &server.cache)
+            .unwrap();
+        let start = std::time::Instant::now();
+        let reads = server.state.payload_gets.load(Ordering::SeqCst);
+        f.write(128 * (1000 + i * 201) + 7, b"patch").await.unwrap();
+        f.commit().await.unwrap();
+        eprintln!(
+            "point update us={} GETs={} retained={} B",
+            start.elapsed().as_micros(),
+            server.state.payload_gets.load(Ordering::SeqCst) - reads,
+            cold.resources.usage().0
+        );
+    }
+    for i in 0..10000 {
+        server.state.objects.lock().unwrap().insert(
+            format!("unit/foreign/{i:08}"),
+            (vec![0], format!("\"{i}\"")),
+        );
+    }
+    for _ in 0..3 {
+        let start = std::time::Instant::now();
+        let report = v
+            .cold_view()
+            .collect_garbage(GcOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(report.ignored_objects, 10000);
+        eprintln!(
+            "GC us={} objects={}",
+            start.elapsed().as_micros(),
+            report.listed_objects
+        );
+    }
+}
+
+#[tokio::test]
+async fn cold_point_writes_fit_below_one_expanded_index_and_preserve_old_readers() {
+    let server = Server::new();
+    let (v, id) = large(&server).await;
+    let cold = Arc::new(v.cold_view());
+    cold.resources
+        .configure(crate::volume::resources::Limits {
+            memory_bytes: 2 << 20,
+            spool_bytes: 4 << 20,
+        })
+        .unwrap();
+    let mut file = cold
+        .file(cold.load(id).await.unwrap(), &server.cache)
+        .unwrap();
+    let queue = cold.enable_commit_queue().unwrap();
+    let worker = tokio::spawn(queue.clone().run());
+    let start = server.state.payload_gets.load(Ordering::SeqCst);
+    let offset = 128 * 2048;
+    file.write(offset + 2, b"first").await.unwrap();
+    file.commit().await.unwrap();
+    assert!(server.state.payload_gets.load(Ordering::SeqCst) - start < 15);
+    assert!(matches!(file.base.body.content, InodeContent::Indexed(_)));
+    let mut pinned = cold.file(file.base.clone(), &server.cache).unwrap();
+    file.write(offset, &[66; 128]).await.unwrap();
+    file.commit().await.unwrap();
+    assert_eq!(pinned.read(offset + 2, 5).await.unwrap(), b"first");
+    let mut reopened = cold
+        .file(cold.load(id).await.unwrap(), &server.cache)
+        .unwrap();
+    assert_eq!(reopened.read(offset, 128).await.unwrap(), [66; 128]);
+    assert_eq!(
+        reopened.read(128 * 4000, 3).await.unwrap(),
+        [(4000 % 251) as u8; 3]
+    );
+    queue.shutdown().await;
+    worker.await.unwrap();
+}
