@@ -1,34 +1,34 @@
 -------------------------- MODULE WalReservation --------------------------
 EXTENDS Naturals
 CONSTANT Fault
-VARIABLES current, attempt, uploaded, durable, ledger, acked, crashed
-vars == <<current,attempt,uploaded,durable,ledger,acked,crashed>>
-Init == /\ current = 1 /\ attempt = 0 /\ uploaded = {}
+VARIABLES current, closed, attempt, uploaded, durable, ledger, acked, crashed
+vars == <<current,closed,attempt,uploaded,durable,ledger,acked,crashed>>
+Init == /\ current = 1 /\ closed = 0 /\ attempt = 0 /\ uploaded = {}
         /\ durable = TRUE /\ ledger = 0 /\ acked = FALSE /\ crashed = FALSE
-Prepare == /\ durable /\ ledger = 0 /\ attempt # current
+Prepare == /\ durable /\ ledger = 0 /\ attempt <= closed
            /\ attempt' = current
-           /\ UNCHANGED <<current,uploaded,durable,ledger,acked,crashed>>
+           /\ UNCHANGED <<current,closed,uploaded,durable,ledger,acked,crashed>>
 Put == /\ attempt > 0 /\ durable /\ ledger = 0
        /\ uploaded' = uploaded \cup {attempt}
        /\ durable' = (Fault # "EarlyDrop")
-       /\ UNCHANGED <<current,attempt,ledger,acked,crashed>>
-Advance == /\ current = 1 /\ current' = 2
+       /\ UNCHANGED <<current,closed,attempt,ledger,acked,crashed>>
+Advance == /\ current < 3 /\ current' = current + 1 /\ closed' = current - 1
            /\ UNCHANGED <<attempt,uploaded,durable,ledger,acked,crashed>>
 Crash == /\ ~crashed /\ crashed' = TRUE /\ attempt' = 0
-         /\ UNCHANGED <<current,uploaded,durable,ledger,acked>>
+         /\ UNCHANGED <<current,closed,uploaded,durable,ledger,acked>>
 Commit == /\ ledger = 0 /\ attempt > 0 /\ attempt \in uploaded
-          /\ (attempt = current \/ Fault = "Stale")
+          /\ (attempt > closed \/ Fault = "Stale")
           /\ ledger' = attempt
-          /\ UNCHANGED <<current,attempt,uploaded,durable,acked,crashed>>
+          /\ UNCHANGED <<current,closed,attempt,uploaded,durable,acked,crashed>>
 Ack == /\ ledger > 0 /\ ~acked /\ acked' = TRUE /\ durable' = FALSE
-       /\ UNCHANGED <<current,attempt,uploaded,ledger,crashed>>
-Sweep == /\ current = 2 /\ 1 \in uploaded
+       /\ UNCHANGED <<current,closed,attempt,uploaded,ledger,crashed>>
+Sweep == /\ closed = 1 /\ 1 \in uploaded
          /\ (ledger # 1 \/ Fault = "IgnoreLedger")
          /\ uploaded' = uploaded \ {1}
-         /\ UNCHANGED <<current,attempt,durable,ledger,acked,crashed>>
+         /\ UNCHANGED <<current,closed,attempt,durable,ledger,acked,crashed>>
 Next == Prepare \/ Put \/ Advance \/ Crash \/ Commit \/ Ack \/ Sweep
 Spec == Init /\ [][Next]_vars
 Replayable == (ledger = 0 => durable) /\ (ledger > 0 => ledger \in uploaded)
-              /\ (ledger # 1 \/ current = 1 \/ 1 \in uploaded)
-Fenced == [][ledger = 0 /\ ledger' > 0 => ledger' = current]_vars
+              /\ (ledger # 1 \/ closed = 0 \/ 1 \in uploaded)
+Fenced == [][ledger = 0 /\ ledger' > 0 => ledger' > closed]_vars
 =============================================================================

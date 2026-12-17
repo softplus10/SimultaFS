@@ -12,17 +12,17 @@ can stop between any two durable transitions. Recovery uses those same steps.
 | Model action | Rust operation and durable effect |
 | --- | --- |
 | Reservation PutLog, AckLog, PutMember | The upload queue persists one encrypted batch before releasing member PUTs. |
-| Reservation PublishCAS, Rebase, CloseCAS | NamespaceStore::commit checks first-use receipts against the exact current epoch on each attempt. The content CAS links the tree and its exact delta. |
+| Reservation PublishCAS, Rebase, CloseCAS | NamespaceStore::commit checks the full range of first-use receipts against (closed_epoch, current_epoch] on each attempt. The content CAS links the tree and its exact delta. |
 | GenerationRC Publish, Capture | Publish net pack changes and final inode link counts. Forbid resurrection, reseal snapshot-only restores, fence the original source generation on rebase. |
-| SnapshotRC BeginR | gc_begin advances current_epoch, raises the floor and captures the tree, catalog and delta head under one R CAS. plan_collection chooses an expired prefix through the retention boundary. |
+| SnapshotRC BeginR | gc_begin rotates only when due, raises the floor and captures the tree, catalog and delta head under one R CAS. plan_collection chooses an expired prefix through the retention boundary. |
 | SnapshotRC InstallG | Fold (applied,cut] in order. A first zero counts every catalog entry and retained drop whose source is in [birth,death). Already pinned zero rows subtract matching drops in this prefix once. gc_install conditionally publishes both RC roots, cut, scan ID and exact physical keys together in G. |
 | SnapshotRC FinishR | Close only the matching scan after G has consumed it. Writers keep appending. The delta reader stops at G.applied without dereferencing an older link. |
 | SnapshotRC Delete, AckG | gc_resume drains the named queue idempotently after R closes. A G CAS acknowledges that queue and advances cleaned only after all deletes succeed. |
 | SplitOrphan Prepare, InstallG, PeerG | Each proposal uses the G revision read before checking the R scan. Even idle completion changes G so a stalled collector cannot win after its scan closes. |
-| SplitOrphan CloseEpochR, MarkG, Sweep | Defer under a scan or pending work. Fence new uploads, mark both RC trees and unconsumed logs. Check current_epoch, active scan, G revision and pending queue before deleting. Ordinary content commits preserve this fence. |
+| SplitOrphan CloseEpochR, MarkG, Sweep | Defer under a scan or pending work. Fence new uploads, mark both RC trees and unconsumed logs. Check closed_epoch, active scan, G revision and pending queue before deleting. Ordinary content commits preserve this fence. |
 | EpochCollision Reserve, Put | The reversible physical address binds type, epoch and object identity. The authenticated batch precedes create-only upload. A collision never grants authority over the existing bytes. |
-| EpochCollision Advance, Commit, Retry | R.current_epoch closes every smaller epoch in one CAS. Resolve an uncertain previous CAS before checking first publications against the new R. Old live references remain valid. |
-| EpochCollision Retire, Select, Delete | Close the cohort before reclaiming its members. Repeated stale DELETEs are confined to that cohort, including when a later writer draws the same UUID. |
+| EpochCollision Advance, Commit, Retry | A due R CAS issues the next epoch and closes through the predecessor of the old current epoch. Scans between ticks preserve both boundaries. Resolve an uncertain previous CAS before checking first publications against the new R. Old live references remain valid. |
+| EpochCollision Retire, Select, Delete | G can retire an open object logically. Leave its reservation intact until the epoch closes and exclude it from physical deletion. Repeated stale DELETEs are confined to that cohort, including when a later writer draws the same UUID. |
 | WalReservation Prepare, Put, Crash | Keep encrypted local bytes through publication. A retry can bind them to a new epoch without changing the logical identity. |
 | WalReservation Commit, Ack, Sweep | Read the remote ledger before replay. The remote CAS covers the new physical binding and ledger together. Only then may the cache discard the local record. |
 | WalRetirement ReadR, CheckG, DeleteCAS | gc_resume captures an R transaction, verifies the exact manifest is still pending in G and requires an unchanged root before dropping a journal binding. gc_forget_seals runs only after G acknowledges the manifest. |
@@ -37,7 +37,7 @@ protected until the prefix covers its removal. SplitOrphan isolates the race
 between a stalled installer, a competing GC and a reservation sweep.
 SnapshotRC checks exclusive membership of live and pinned rows. WalReservation
 checks crash recovery, ledger coverage and retry across an epoch boundary.
-EpochCollision uses two writers, two UUIDs and two epochs. It allows stale PUTs
+EpochCollision uses two writers, two UUIDs and three epochs. Publishable requires that a prepared writer can still commit across an issuance while its epoch remains open. It allows stale PUTs
 and arbitrary repeats of selected deletes, even after a new publication.
 It checks content ownership as well as physical presence. WalRetirement
 checks a delayed delete against peer completion and logical ID reuse. An abandoned late PUT
@@ -49,8 +49,8 @@ can still leak. The other projections use symbolic unique keys to isolate GC.
 | Reservation, two batches and one epoch | 38,113 | 6 |
 | SnapshotRC, four generations and two IDs | 17,717 | 8 |
 | SplitOrphan, one scan and one page | 25 | 3 |
-| WalReservation, one pending member | 48 | 3 |
-| EpochCollision, two writers with reuse | 5,274 | 5 |
+| WalReservation, one pending member | 95 | 3 |
+| EpochCollision, two writers with reuse | 7,187 | 6 |
 | WalRetirement, two workers and a reused ID | 24 | 3 |
 
 These finite checks assume linearizable register CAS, injective physical naming,
