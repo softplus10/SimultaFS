@@ -203,7 +203,7 @@ async fn offline_sweep_reseeds_snapshot_only_pack_lifetimes_for_later_online_gc(
 }
 
 #[tokio::test]
-async fn an_old_death_cannot_collect_a_revived_pack_retained_by_a_new_snapshot() {
+async fn restore_copies_a_zero_count_pack_and_snapshots_protect_each_lifetime_separately() {
     let server = Server::new();
     let v = volume(&server).await;
     let id = v.create(v.root, "file", FILE).await.unwrap().body.id;
@@ -228,7 +228,20 @@ async fn an_old_death_cannot_collect_a_revived_pack_retained_by_a_new_snapshot()
         .unwrap();
     let directory = restored.body.id;
     drop(restored);
-    let revived = v.lookup(directory, "file").await.unwrap().unwrap().id;
+    let copy = v.lookup(directory, "file").await.unwrap().unwrap().id;
+    let copied = packs(&v, copy).await;
+    assert!(!copied.is_empty() && copied.is_disjoint(&original));
+    for id in &original {
+        assert!(
+            v.read_shared_pack(id)
+                .await
+                .unwrap()
+                .unwrap()
+                .0
+                .inodes
+                .is_empty()
+        );
+    }
     let second = v
         .create_snapshot("second", SnapshotOptions::default())
         .await
@@ -236,17 +249,16 @@ async fn an_old_death_cannot_collect_a_revived_pack_retained_by_a_new_snapshot()
     v.delete_snapshot(first.id, SnapshotOptions::default())
         .await
         .unwrap();
-    let mut file = v
-        .file(v.load(revived).await.unwrap(), &server.cache)
-        .unwrap();
+    let mut file = v.file(v.load(copy).await.unwrap(), &server.cache).unwrap();
     file.resize(0).unwrap();
     file.commit().await.unwrap();
     drop(file); // second death
     v.collect_garbage_online(true).await.unwrap();
-    assert!(exists(&server, &v, &original));
+    assert!(!exists(&server, &v, &original));
+    assert!(exists(&server, &v, &copied));
     let saved = v.open_snapshot(second.id).await.unwrap();
     let mut file = saved
-        .file(saved.load(revived).await.unwrap(), &server.cache)
+        .file(saved.load(copy).await.unwrap(), &server.cache)
         .unwrap();
     assert_eq!(file.read(0, 8192).await.unwrap(), vec![19; 8192]);
     drop(file);
@@ -255,10 +267,130 @@ async fn an_old_death_cannot_collect_a_revived_pack_retained_by_a_new_snapshot()
         .await
         .unwrap();
     v.collect_garbage_online(true).await.unwrap();
-    assert!(!exists(&server, &v, &original));
-    for id in original {
-        assert!(v.read_shared_pack(&id).await.unwrap().is_none());
+    assert!(!exists(&server, &v, &copied));
+    for id in original.union(&copied) {
+        assert!(v.read_shared_pack(id).await.unwrap().is_none());
     }
+}
+
+#[tokio::test]
+async fn restore_reseals_clipped_records_once_and_keeps_other_live_packs_shared() {
+    let server = Server::new();
+    let v = volume(&server).await;
+    let id = v.create(v.root, "file", FILE).await.unwrap().body.id;
+    write(&v, &server, id, 9).await;
+    let retired = packs(&v, id).await;
+    let mut file = v.file(v.load(id).await.unwrap(), &server.cache).unwrap();
+    file.write(1024, &[5; 512]).await.unwrap();
+    file.commit().await.unwrap();
+    let snapshot = v
+        .create_snapshot("clipped", SnapshotOptions::default())
+        .await
+        .unwrap();
+    let old = packs(&v, id).await;
+    let live: BTreeSet<_> = old.difference(&retired).copied().collect();
+    assert_eq!(live.len(), 1);
+    file.write(0, &[1; 1024]).await.unwrap();
+    file.write(1536, &[2; 8192 - 1536]).await.unwrap();
+    file.commit().await.unwrap();
+    let puts = server.state.pack_puts.load(Ordering::SeqCst);
+    let restored = v
+        .restore_snapshot(snapshot.id, v.root, "copy", SnapshotOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(server.state.pack_puts.load(Ordering::SeqCst), puts + 1);
+    let copy = v
+        .lookup(restored.body.id, "file")
+        .await
+        .unwrap()
+        .unwrap()
+        .id;
+    let mut loaded = v.load(copy).await.unwrap();
+    v.hydrate_file(&mut loaded).await.unwrap();
+    let extents = pieces(&loaded.body);
+    assert_eq!(extents.len(), 3);
+    assert!(!retired.contains(&extents[0].object));
+    assert!(live.contains(&extents[1].object));
+    assert_eq!(extents[0].object, extents[2].object);
+    assert_eq!(extents[0].record_offset, extents[2].record_offset);
+    assert_eq!(extents[0].data, extents[2].data);
+    v.delete_snapshot(snapshot.id, SnapshotOptions::default())
+        .await
+        .unwrap();
+    v.collect_garbage_online(true).await.unwrap();
+    let mut expected = vec![9; 8192];
+    expected[1024..1536].fill(5);
+    assert_eq!(data(&v, &server, copy).await, expected);
+    assert!(!exists(&server, &v, &retired));
+}
+
+#[tokio::test]
+async fn zero_count_and_missing_non_owner_packs_cannot_be_added_again() {
+    let server = Server::new();
+    let v = volume(&server).await;
+    let id = v.create(v.root, "file", FILE).await.unwrap().body.id;
+    write(&v, &server, id, 9).await;
+    let old = v
+        .file_gc_summary(&v.load(id).await.unwrap(), false)
+        .await
+        .unwrap()
+        .0;
+    assert_eq!(old.len(), 1);
+    write(&v, &server, id, 10).await;
+    let target = v.create(v.root, "new", FILE).await.unwrap().body.id;
+    for sealed in [false, true] {
+        if sealed {
+            v.collect_garbage_online(true).await.unwrap();
+        }
+        let result = v
+            .transaction(|view| {
+                let old = &old;
+                async move {
+                    view.reconcile_pack_maps(target, &Default::default(), old, None)
+                        .await
+                }
+            })
+            .await;
+        assert!(matches!(result, Err(Error::Conflict)));
+    }
+}
+
+#[tokio::test]
+async fn queued_writes_count_hard_links_and_shared_pack_owners_independently() {
+    use crate::format::gc::Identity;
+    let server = Server::new();
+    let v = volume(&server).await;
+    let namespace = v.store.namespace_store().unwrap();
+    let folded = || async {
+        let root = namespace.gc_root().await.unwrap().0;
+        let history = namespace.gc_history(&root, 100).await.unwrap();
+        namespace.gc_fold(&root, &history, 100).await.unwrap()
+    };
+    let queue = v.enable_commit_queue().unwrap();
+    let worker = tokio::spawn(queue.clone().run());
+    let id = v.create(v.root, "original", FILE).await.unwrap().body.id;
+    write(&v, &server, id, 41).await;
+    let pack = *packs(&v, id).await.first().unwrap();
+    v.link(id, v.root, "alias").await.unwrap();
+    let index = folded().await;
+    assert_eq!(index.counts[&Identity::Inode(id)].refs, 2);
+    assert_eq!(index.counts[&Identity::Pack(pack)].refs, 1);
+    v.collect_garbage_online(true).await.unwrap();
+    let clone = v.clone_file(id, v.root, "clone").await.unwrap().body.id;
+    v.unlink(v.root, "original").await.unwrap();
+    v.unlink(v.root, "alias").await.unwrap();
+    let index = folded().await;
+    assert_eq!(index.counts[&Identity::Inode(id)].refs, 0);
+    assert_eq!(index.counts[&Identity::Inode(clone)].refs, 1);
+    // The unlinked inode holds its edge until the conditional prune commits.
+    assert_eq!(index.counts[&Identity::Pack(pack)].refs, 2);
+    v.collect_garbage_online(true).await.unwrap();
+    let index = folded().await;
+    assert!(!index.counts.contains_key(&Identity::Inode(id)));
+    assert_eq!(index.counts[&Identity::Pack(pack)].refs, 1);
+    assert_eq!(data(&v, &server, clone).await, vec![41; 8192]);
+    queue.shutdown().await;
+    worker.await.unwrap();
 }
 
 #[tokio::test]
@@ -576,10 +708,18 @@ async fn collectors_share_a_checkpoint_and_only_one_plan_wins() {
     let guard = ns.begin().await.unwrap();
     assert!(guard.require_gc_scan(captured.gc.scanning.as_ref().unwrap()));
     guard.put("unit/late", vec![1], None).await.unwrap();
+    let index = ns
+        .gc_fold(
+            &captured,
+            &ns.gc_history(&captured, 100).await.unwrap(),
+            100,
+        )
+        .await
+        .unwrap();
     let keys = BTreeSet::from([ns.gc_key("scans", captured.gc.scanning.as_ref().unwrap())]);
     let (a, b) = tokio::join!(
-        ns.gc_install(&captured, &[], &keys),
-        second.gc_install(&peer, &[], &keys)
+        ns.gc_install(&captured, &index, &keys),
+        second.gc_install(&peer, &index, &keys)
     );
     assert_ne!(a.unwrap(), b.unwrap());
     assert!(!ns.commit(&guard).await.unwrap());
@@ -587,7 +727,7 @@ async fn collectors_share_a_checkpoint_and_only_one_plan_wins() {
     let (a, b) = tokio::join!(ns.gc_resume(100), second.gc_resume(100));
     assert_eq!(a.unwrap() + b.unwrap(), 1);
     assert!(ns.gc_root().await.unwrap().0.gc.pending.is_none());
-    assert!(!second.gc_install(&peer, &[], &keys).await.unwrap());
+    assert!(!second.gc_install(&peer, &index, &keys).await.unwrap());
 }
 
 #[tokio::test]
@@ -596,8 +736,16 @@ async fn only_retired_manifest_pages_can_disappear_during_resume() {
     let v = volume(&server).await;
     let ns = v.store.namespace_store().unwrap();
     let captured = ns.gc_begin().await.unwrap();
+    let index = ns
+        .gc_fold(
+            &captured,
+            &ns.gc_history(&captured, 100).await.unwrap(),
+            100,
+        )
+        .await
+        .unwrap();
     let keys = BTreeSet::from([ns.gc_key("scans", captured.gc.scanning.as_ref().unwrap())]);
-    assert!(ns.gc_install(&captured, &[], &keys).await.unwrap());
+    assert!(ns.gc_install(&captured, &index, &keys).await.unwrap());
     let head = ns.gc_root().await.unwrap().0.gc.pending.unwrap();
     let key = ns.gc_key("deletions", &head);
     let page = server.state.objects.lock().unwrap().remove(&key).unwrap();
@@ -626,15 +774,12 @@ async fn only_retired_manifest_pages_can_disappear_during_resume() {
     assert!(ns.gc_root().await.unwrap().0.gc.pending.is_none());
 }
 
-async fn many_packs(
-    v: &Arc<Volume>,
-    server: &Server,
-    name: &str,
-) -> ([u8; 16], BTreeSet<[u8; 16]>) {
+async fn many_packs(v: &Arc<Volume>, name: &str) -> ([u8; 16], BTreeSet<[u8; 16]>) {
     let loaded = v.create(v.root, name, FILE).await.unwrap();
     let mut body = loaded.body.clone();
     let mut extents = vec![];
     let mut ids = BTreeSet::new();
+    let mut uploads = tokio::task::JoinSet::new();
     // Synthetic authenticated metadata stresses cardinality without allocating
     // 256 MiB of plaintext. These fixture packs are never read as file data.
     for offset in 0..4200 {
@@ -654,13 +799,25 @@ async fn many_packs(
             owner: body.id,
             birth: 1,
         };
-        server
-            .state
-            .objects
-            .lock()
-            .unwrap()
-            .insert(v.data_name(&object), (vec![0; 41], "fixture".into()));
+        let volume = v.clone();
+        uploads.spawn(async move {
+            let key = volume.data_name(&object);
+            assert!(matches!(
+                volume
+                    .store
+                    .put_data(&key, vec![0; 41], None)
+                    .await
+                    .unwrap(),
+                PutResult::Applied(_)
+            ));
+        });
+        if uploads.len() >= 32 {
+            uploads.join_next().await.unwrap().unwrap();
+        }
         extents.push(piece);
+    }
+    while let Some(result) = uploads.join_next().await {
+        result.unwrap();
     }
     body.content = InodeContent::Chunks(crate::format::inode::ChunkedContent {
         size: 4200,
@@ -676,7 +833,7 @@ async fn many_packs(
 async fn more_than_4096_pack_releases_are_resumable_for_truncate_and_unlink() {
     let server = Server::new();
     let v = volume(&server).await;
-    let (id, old) = many_packs(&v, &server, "truncate").await;
+    let (id, old) = many_packs(&v, "truncate").await;
     let mut f = v.file(v.load(id).await.unwrap(), &server.cache).unwrap();
     f.resize(0).unwrap();
     f.commit().await.unwrap();
@@ -684,7 +841,7 @@ async fn more_than_4096_pack_releases_are_resumable_for_truncate_and_unlink() {
     v.collect_garbage_online(true).await.unwrap();
     assert!(!exists(&server, &v, &old));
     assert_eq!(v.load(id).await.unwrap().body.size().unwrap(), 0);
-    let (id, old) = many_packs(&v, &server, "unlink").await;
+    let (id, old) = many_packs(&v, "unlink").await;
     v.unlink(v.root, "unlink").await.unwrap();
     v.collect_garbage_online(true).await.unwrap();
     v.collect_garbage_online(true).await.unwrap();
@@ -692,18 +849,20 @@ async fn more_than_4096_pack_releases_are_resumable_for_truncate_and_unlink() {
     assert!(!exists(&server, &v, &old));
 }
 
-async fn set_oldest_death_time(v: &Volume, server: &Server, id: [u8; 16], timestamp: u64) {
+async fn skew_death_time(v: &Volume, server: &Server, id: [u8; 16]) {
     let ns = v.store.namespace_store().unwrap();
     let (mut root, _) = ns.gc_root().await.unwrap();
-    let mut history = ns.gc_history(&root, 1000).await.unwrap();
-    let (_, old) = history
-        .iter_mut()
-        .rev()
-        .find(|(_, h)| h.deaths.iter().any(|d| d.pack == id))
-        .unwrap();
-    old.retired_at = timestamp;
+    let history = ns.gc_history(&root, 1000).await.unwrap();
+    let now = crate::volume::online_gc::now().unwrap();
     let mut head = None;
     for (_, mut h) in history.into_iter().rev() {
+        // The first pack's retirement is inside the retention window while
+        // all earlier and later commits appear to have expired.
+        h.retired_at = if h.deaths.iter().any(|d| d.pack == id) {
+            now
+        } else {
+            now.saturating_sub(25)
+        };
         h.previous = head;
         head = Some(ns.put_gc("history", h.encode().unwrap()).await.unwrap());
     }
@@ -728,7 +887,7 @@ async fn set_oldest_death_time(v: &Volume, server: &Server, id: [u8; 16], timest
     );
 }
 #[tokio::test]
-async fn clock_skew_cannot_expire_a_later_lifetime_before_an_older_death() {
+async fn clock_skew_cannot_expire_a_later_pack_before_an_older_death() {
     let server = Server::new();
     let v = volume(&server).await;
     let id = v.create(v.root, "file", FILE).await.unwrap().body.id;
@@ -736,37 +895,24 @@ async fn clock_skew_cannot_expire_a_later_lifetime_before_an_older_death() {
     let old = packs(&v, id).await;
     let pack = *old.first().unwrap();
     write(&v, &server, id, 87).await;
-    // Model a superseding zero-reference lifetime with a different retirement ID.
-    v.transaction(|view| async move {
-        let (mut row, etag) = view.read_shared_pack(&pack).await?.unwrap();
-        let retirement = crate::crypto::random_uuid()?;
-        row.retirement = Some(retirement);
-        view.write_shared_pack(&pack, &row, Some(&etag)).await?;
-        view.store.retire_pack(pack, row.birth, retirement)?;
-        Ok(())
+    let newer = packs(&v, id).await;
+    write(&v, &server, id, 88).await;
+    skew_death_time(&v, &server, pack).await;
+    v.collect_garbage_online_with_options(OnlineGcOptions {
+        retention: Duration::from_secs(20),
+        ..options()
     })
     .await
     .unwrap();
-    set_oldest_death_time(
-        &v,
-        &server,
-        pack,
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs()
-            + 25,
-    )
-    .await;
-    v.collect_garbage_online(true).await.unwrap();
+    assert!(exists(&server, &v, &old));
     assert!(
-        exists(&server, &v, &old),
+        exists(&server, &v, &newer),
         "later generation must wait for the older history boundary"
     );
-    set_oldest_death_time(&v, &server, pack, 0).await;
     v.collect_garbage_online(true).await.unwrap();
     assert!(!exists(&server, &v, &old));
-    v.collect_garbage_online(true).await.unwrap(); // no missing-sharing-row poison
+    assert!(!exists(&server, &v, &newer));
+    v.collect_garbage_online(true).await.unwrap();
 }
 
 #[tokio::test]

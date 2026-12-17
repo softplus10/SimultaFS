@@ -242,12 +242,10 @@ pub(super) async fn large(server: &Server) -> (Arc<Volume>, [u8; 16]) {
             .unwrap(),
         );
     }
-    server
-        .state
-        .objects
-        .lock()
-        .unwrap()
-        .insert(name, (bytes, "\"large-pack\"".into()));
+    assert!(matches!(
+        v.store.put_data(&name, bytes, None).await.unwrap(),
+        PutResult::Applied(_)
+    ));
     v.publish_file(&loaded, body).await.unwrap();
     (v, id)
 }

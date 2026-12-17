@@ -1,4 +1,4 @@
-> Shared B+Tree test branch. See [the common engine](docs/shared-btree.md), [packing/embedding tuning](docs/benchmarks/btree-policy-tuning-2026-12-10.md), [16 KiB namespace comparison](docs/benchmarks/btree-namespace-16k-2026-12-10.md), [initial comparison](docs/benchmarks/shared-btree-2026-12-10.md) and [clustered inode architecture](docs/design/clustered-inode-table.md). Header v13 requires fresh experimental volumes. This format is not deployed to the existing Drive volume.
+> Reservation GC test branch. See [the design and measured cost](docs/design/reservation-gc.md), [the common engine](docs/shared-btree.md), [packing/embedding tuning](docs/benchmarks/btree-policy-tuning-2026-12-10.md), [16 KiB namespace comparison](docs/benchmarks/btree-namespace-16k-2026-12-10.md), [initial comparison](docs/benchmarks/shared-btree-2026-12-10.md) and [clustered inode architecture](docs/design/clustered-inode-table.md). Header v14 requires fresh experimental volumes. This format is not deployed to the existing Drive volume.
 
 # SimultaFS
 
@@ -28,11 +28,13 @@ UUID packs with independent encrypted records. `--chunk-size` sets the record/re
 unit (default 8 MiB); `--pack-size` sets the S3 PUT plaintext target (default 32 MiB).
 See [data packs](docs/data-packs.md) for packing limits and barrier/memory flush policy.
 Committed retired versions and dead packs support [online GC](docs/online-gc.md)
-with retained roots, snapshot protection and reader fencing. Mounted volumes
+with retention and snapshot protection. Mounted volumes
 run online GC every five minutes by default. Run `simultafs gc --online --delete`
 to collect immediately. Both paths read the encrypted header policy, which can
-be updated with `set-gc-policy --offline`. Unpublished orphans still require
-exclusive offline GC. New clean opens validate the latest inode.
+be updated with `set-gc-policy --offline`. Use `simultafs gc --orphans --delete`
+to collect abandoned uploads from closed batch reservations. Both passes
+also run on the mount schedule. The [protocol and TLA+ models](formal/gc/RUST-MAPPING.md)
+explain publication fencing and delayed PUT limitations. New clean opens validate the latest inode.
 Numeric uid/gid/mode/timestamps are persisted. Full POSIX semantics remain future work. Offline namespace checking
 and repair use [fsck](docs/fsck.md); offline inspection and collection use
 [gc](docs/garbage-collection.md). Use [scrub](docs/scrub.md) to authenticate
@@ -169,7 +171,7 @@ compatibility requires running `s3 check` with that provider's endpoint and cred
 
 ## Object formats and encryption
 
-- [Header v13](docs/header-format.md): password keyslots, protected root inode ID
+- [Header v14](docs/header-format.md): password keyslots, protected root inode ID
   and filesystem-wide inode naming configuration.
 - [Inode v16/UUID data packs](docs/object-format.md): wrapped per-inode key, common
   inode/data encryption profile, inline data or partial-record slice extents.
@@ -287,9 +289,9 @@ Rename, rmdir, hard links, symlinks and object-free sparse ranges are implemente
 Whole-file [COW clones](docs/copy-on-write.md) use `simultafs clone SOURCE DESTINATION`
 within one volume, reusing committed data records with private inode keys/index pages.
 Cross-directory rename, mkdir and link-count changes commit atomically through the
-[namespace root CAS](docs/atomic-namespace.md). Header v13/inode v16 are a breaking
+[namespace root CAS](docs/atomic-namespace.md). Header v14/inode v16 are a breaking
 format change: recreate a fresh volume or export/import with separate old/new clients.
-Online orphan reclamation remains separate work.
+Online orphan collection uses encrypted upload reservations.
 
 ## License
 

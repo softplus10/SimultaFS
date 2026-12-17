@@ -122,6 +122,8 @@ pub(crate) struct Record {
     pub owner: Option<Receipt>,
     objects: Vec<Id>,
     fence: Option<super::flock::WriteFence>,
+    /// Replaying the same physical keys cannot extend their upload grant.
+    upload_epoch: Option<u64>,
 }
 pub(super) struct Prepared {
     transaction: Arc<Transaction>,
@@ -474,6 +476,11 @@ impl LocalNamespace {
                 .copied()
                 .filter(|_| !matches!(kind, Kind::Create { .. } | Kind::AclCreate { .. })),
         );
+        let release = match &kind {
+            Kind::Publish { release, .. } => release.as_ref(),
+            _ => None,
+        };
+        let upload_epoch = self.namespace.journal_epoch(&writes, &objects, release)?;
         let record = Record {
             sequence: 0,
             kind,
@@ -485,6 +492,7 @@ impl LocalNamespace {
             owner,
             objects,
             fence,
+            upload_epoch,
         };
         Ok(Prepared {
             transaction,
@@ -609,9 +617,6 @@ impl LocalNamespace {
                 volume
                     .reconcile_pack_maps(*id, before, packs, release.as_ref())
                     .await?;
-                if after.body.nlink == 0 {
-                    volume.store.retire_inode(*id, after.etag.clone())?;
-                }
                 Reply::Loaded(Box::new(after))
             }
             other => {
@@ -682,18 +687,22 @@ impl LocalNamespace {
         if self.journal.namespace_failed(record.sequence)? {
             return Err(Error::Conflict);
         }
+        if let Some(epoch) = record.upload_epoch {
+            let release = match &record.kind {
+                Kind::Publish { release, .. } => release.as_ref(),
+                _ => None,
+            };
+            tx.fence_replay(epoch, release)?;
+        }
         if let Kind::Publish { id, .. } = &record.kind {
             volume.check_write_fence(*id, record.fence).await?;
         }
         let reply = self.replay(volume, tx, record).await?;
-        // Journal replay preserves revision IDs after semantic edits. Retire
-        // exactly the installed revision, rather than the temporary replay ID.
+        // Semantic journal edits can replace temporary revisions. Record the
+        // count and any retirement against the installed revision.
         for id in &record.affected {
-            if let Ok(loaded) = volume.load(*id).await
-                && loaded.body.nlink == 0
-            {
-                volume.store.retire_inode(*id, loaded.etag)?;
-            }
+            let loaded = volume.load(*id).await?;
+            volume.record_inode_refs(&loaded.body, &loaded.etag)?;
         }
         for object in &record.objects {
             self.journal.restore_object(volume, *object).await?;

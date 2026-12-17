@@ -146,6 +146,8 @@ pub mod flock;
 mod fsck;
 mod gc;
 mod online_gc;
+mod orphan_gc;
+pub use crate::storage::namespace::OrphanGcReport;
 #[cfg(test)]
 use online_gc::OnlineGcOptions;
 pub use online_gc::OnlineGcReport;
@@ -745,6 +747,9 @@ impl Volume {
         body: &InodeBody,
         expected: Option<&str>,
     ) -> Result<String> {
+        if expected.is_some() && loaded.body.nlink == 0 && body.nlink != 0 {
+            return Err(Error::Missing);
+        }
         let name = self.inode_name(&body.id)?;
         let object = objects::seal_inode_with_extensions(
             &self.master,
@@ -757,13 +762,22 @@ impl Volume {
         )?;
         match self.store.put(&name, object.encode()?, expected).await? {
             PutResult::Applied(etag) => {
-                if body.nlink == 0 && self.store.capture_generation().is_some() {
-                    self.store.retire_inode(body.id, etag.clone())?;
+                if self.store.capture_generation().is_some() {
+                    self.record_inode_refs(body, &etag)?;
                 }
                 Ok(etag)
             }
             PutResult::Conflict => Err(Error::Conflict),
         }
+    }
+    // Preuploads and journal replay stage the final revision separately. Record
+    // its absolute count in the same transaction that publishes that revision.
+    fn record_inode_refs(&self, body: &InodeBody, etag: &str) -> Result<()> {
+        self.store.rc_inode(body.id, body.nlink)?;
+        if body.nlink == 0 {
+            self.store.retire_inode(body.id, etag.to_owned())?;
+        }
+        Ok(())
     }
     async fn create_inode(
         &self,

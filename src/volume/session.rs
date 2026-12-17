@@ -838,10 +838,16 @@ impl FileSession {
 
     async fn commit_once(&mut self) -> Result<()> {
         if let Some(body) = self.prepare_commit().await? {
-            let loaded = self
+            let published = self
                 .volume
                 .publish_file_guarded(&self.base, body, Some(&self.base.etag), self.edits.fence)
-                .await?;
+                .await;
+            if published.as_ref().is_err_and(Error::is_stale) {
+                // All uploads were drained before publication. Keep local edits
+                // but force a fresh pack and reservation on explicit retry.
+                self.uploads.reset();
+            }
+            let loaded = published?;
             self.accept_commit(loaded).await?;
         }
         Ok(())

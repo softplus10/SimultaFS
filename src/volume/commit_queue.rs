@@ -707,10 +707,7 @@ async fn apply(
                 prepared.release.as_ref(),
             )
             .await?;
-            if prepared.loaded.body.nlink == 0 {
-                view.store
-                    .retire_inode(prepared.loaded.body.id, prepared.loaded.etag.clone())?;
-            }
+            view.record_inode_refs(&prepared.loaded.body, &prepared.loaded.etag)?;
             Reply::inode(prepared.loaded.clone())
         }
         Local(record) => {

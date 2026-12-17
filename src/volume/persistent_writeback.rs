@@ -164,12 +164,19 @@ impl Cipher {
         Ok(encryption::open(&region, &self.key, &aad)?)
     }
 }
-// Both old record layouts end immediately before the optional write fence.
+// Older records may lack the trailing write fence, or both the fence and
+// the namespace reservation deadline. Each absent option encodes as zero.
 fn decode_journal_payload<T: serde::de::DeserializeOwned>(kind: i64, plain: &[u8]) -> Result<T> {
     match postcard::from_bytes(plain) {
         Err(postcard::Error::DeserializeUnexpectedEnd) if matches!(kind, DATA | NAMESPACE) => {
             let mut legacy = Zeroizing::new(plain.to_vec());
             legacy.push(0);
+            if kind == NAMESPACE {
+                match postcard::from_bytes(&legacy) {
+                    Err(postcard::Error::DeserializeUnexpectedEnd) => legacy.push(0),
+                    result => return result.map_err(|e| Error::Other(e.into())),
+                }
+            }
             postcard::from_bytes(&legacy).map_err(|e| Error::Other(e.into()))
         }
         result => result.map_err(|e| Error::Other(e.into())),

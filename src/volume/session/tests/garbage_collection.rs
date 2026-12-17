@@ -352,7 +352,8 @@ async fn volume_gc_keeps_shared_packs_until_the_last_inode_reference_is_removed(
     let name = v.data_name(&id);
     let lifetime = pieces(&a.base.body)[0].lifetime.clone();
     let mut encoded = Vec::new();
-    for (file, value) in [(&mut a, 1u8), (&mut b, 2u8)] {
+    let mut records = Vec::new();
+    for (file, value) in [(&a, 1u8), (&b, 2u8)] {
         let mut piece = pieces(&file.base.body)[0].clone();
         piece.lifetime = lifetime.clone();
         piece.object = id;
@@ -372,6 +373,13 @@ async fn volume_gc_keeps_shared_packs_until_the_last_inode_reference_is_removed(
             )
             .unwrap(),
         );
+        records.push(piece);
+    }
+    assert!(matches!(
+        v.store.put_data(&name, encoded, None).await.unwrap(),
+        PutResult::Applied(_)
+    ));
+    for (file, piece) in [&mut a, &mut b].into_iter().zip(records) {
         let mut body = file.base.body.clone();
         let inode::InodeContent::Chunks(chunks) = &mut body.content else {
             panic!("chunked fixture")
@@ -381,10 +389,6 @@ async fn volume_gc_keeps_shared_packs_until_the_last_inode_reference_is_removed(
         let loaded = v.publish_file(&file.base, body).await.unwrap();
         *file = v.file(loaded, &server.cache).unwrap();
     }
-    assert!(matches!(
-        v.store.put_data(&name, encoded, None).await.unwrap(),
-        PutResult::Applied(_)
-    ));
     a.resize(0).unwrap();
     a.commit().await.unwrap();
     let bid = b.base.body.id;

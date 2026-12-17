@@ -83,16 +83,23 @@ impl NamespaceStore {
         )?)
     }
     pub(crate) async fn put_gc(&self, kind: &str, plain: Vec<u8>) -> Result<Reference> {
-        let reference = Reference {
-            id: crypto::random_uuid()?,
-            len: plain.len() as u32,
-        };
-        let name = self.gc_key(kind, &reference);
-        let bytes = self.seal_gc(&name, &plain)?;
-        match self.inner.base.put_immutable(&name, bytes).await? {
-            PutResult::Applied(_) => Ok(reference),
-            PutResult::Conflict => Err("immutable GC record collision".into()),
+        for _ in 0..8 {
+            let reference = Reference {
+                id: crypto::random_uuid()?,
+                len: plain.len() as u32,
+            };
+            let name = self.gc_key(kind, &reference);
+            let bytes = self.seal_gc(&name, &plain)?;
+            let epoch = self.reserve_upload(&name, &bytes).await?;
+            if let PutResult::Applied(_) = self.inner.base.put_immutable(&name, bytes).await? {
+                if kind == "releases" {
+                    let next = gc::ReleaseJob::decode(&plain)?.next;
+                    self.record_release(name, next.as_ref(), epoch)?;
+                }
+                return Ok(reference);
+            }
         }
+        Err("immutable GC record collision".into())
     }
     pub(crate) async fn get_gc(
         &self,
@@ -118,9 +125,24 @@ impl NamespaceStore {
         root: &Root,
         transaction: &Transaction,
     ) -> Result<Reference> {
-        let (deaths, unlinked, retired_snapshots, releases) = {
+        let (packs, inodes, deaths, unlinked, retired_snapshots, releases) = {
             let stage = transaction.stage.lock().unwrap();
+            // The framing byte cap alone can allow more small deltas than
+            // the bounded decoder accepts. Never publish an unreadable suffix.
+            if stage.rc_packs.len() > gc::MAX_PACK_DELTAS || stage.rc_inodes.len() > gc::MAX_ITEMS {
+                return Err(Box::new(TransactionLimit("GC delta entry limit")));
+            }
             (
+                stage
+                    .rc_packs
+                    .iter()
+                    .map(|(id, (delta, fresh))| (*id, *delta, *fresh))
+                    .collect(),
+                stage
+                    .rc_inodes
+                    .iter()
+                    .map(|(id, count)| (*id, *count))
+                    .collect(),
                 stage
                     .deaths
                     .iter()
@@ -147,6 +169,8 @@ impl NamespaceStore {
             History {
                 generation: root.generation,
                 retired_at: now()?,
+                packs,
+                inodes,
                 tree: root.tree.clone(),
                 previous: root.gc.history.clone(),
                 deaths,
@@ -320,7 +344,7 @@ impl NamespaceStore {
     pub(crate) async fn gc_install(
         &self,
         root: &Root,
-        records: &[History],
+        index: &Checkpoint,
         keys: &BTreeSet<String>,
     ) -> Result<bool> {
         if root.gc.scanning.is_none() {
@@ -330,12 +354,8 @@ impl NamespaceStore {
         if latest.gc.scanning != root.gc.scanning || latest.gc.archives != root.gc.archives {
             return Ok(false);
         }
-        let mut previous = None;
-        for record in records.iter().rev() {
-            let mut record = record.clone();
-            record.previous = previous;
-            previous = Some(self.put_gc("history", record.encode()?).await?);
-        }
+        let epoch = self.reservation_epoch()?;
+        let (rc, expiration) = self.write_indexes(root.generation, index).await?;
         let mut pending = None;
         let keys: Vec<_> = keys.iter().cloned().collect();
         for batch in keys.chunks(256).rev() {
@@ -359,11 +379,18 @@ impl NamespaceStore {
                 || fresh.gc.archives != root.gc.archives
                 || fresh.gc.pending.is_some()
                 || fresh.gc.floor != root.gc.floor
+                || fresh.gc.applied != root.gc.applied
+                || fresh.gc.rc != root.gc.rc
+                || fresh.gc.expiration != root.gc.expiration
+                || fresh.gc.closed_epoch >= epoch
             {
                 return Ok(false);
             }
             let mut updated = fresh.clone();
-            updated.gc.archives = previous.clone().into_iter().collect();
+            updated.gc.archives.clear();
+            updated.gc.applied = root.generation;
+            updated.gc.rc = Some(rc.clone());
+            updated.gc.expiration = Some(expiration.clone());
             updated.gc.worker = None;
             updated.gc.scanning = None;
             updated.gc.last_collection = clock;
@@ -535,6 +562,8 @@ impl NamespaceStore {
         [
             "namespace/pages/",
             "namespace/history/",
+            "namespace/rc/",
+            "namespace/expiration/",
             "namespace/scans/",
             "namespace/releases/",
             "packs/",
@@ -542,56 +571,57 @@ impl NamespaceStore {
         .iter()
         .any(|prefix| key.strip_prefix(prefix).is_some_and(uuid))
     }
-    /// Exclusive offline maintenance discards retired history.
-    pub(crate) async fn discard_history_offline(&self) -> Result<()> {
+    /// Standalone namespace sweep with no Volume census. Fold the exact suffix
+    /// first. The Volume path replaces this with its authenticated census.
+    pub(super) async fn discard_history_offline(
+        &self,
+        root: Root,
+        etag: String,
+        marked: &BTreeSet<String>,
+    ) -> Result<()> {
+        if root.gc.scanning.is_some() || root.gc.pending.is_some() {
+            return Err("finish pending GC before standalone namespace sweep".into());
+        }
+        let history = self.gc_history(&root, usize::MAX).await?;
+        let mut index = self.gc_fold(&root, &history, usize::MAX).await?;
+        // Only metadata outside the caller's roots is swept here. Keep the
+        // lifetimes of snapshot-only keys and every deferred volume job.
+        index.events.retain(|(_, event)| match event {
+            gc::Event::Retired(gc::Identity::Metadata(key), _) => marked.contains(key),
+            _ => true,
+        });
+        index.counts.retain(|id, _| match id {
+            gc::Identity::Metadata(key) => marked.contains(key),
+            _ => true,
+        });
+        self.reset_checkpoint(root, etag, &index).await
+    }
+
+    pub(crate) async fn reset_checkpoint(
+        &self,
+        mut root: Root,
+        etag: String,
+        index: &Checkpoint,
+    ) -> Result<()> {
+        let old = root.clone();
+        let (rc, expiration) = self.write_indexes(root.generation, index).await?;
+        root.gc = gc::State {
+            applied: root.generation,
+            rc: Some(rc),
+            expiration: Some(expiration),
+            floor: root.generation,
+            closed_epoch: old.gc.closed_epoch,
+            ..Default::default()
+        };
+        let base = Snapshot { root: old, etag };
         for _ in 0..ATTEMPTS {
-            let (mut root, etag) = self.gc_root().await?;
-            let old = root.clone();
-            // Preserve current snapshot-only lifetimes without retaining metadata
-            // trees that the exclusive sweep is about to remove.
-            let mut retained = Vec::new();
-            if let Some(tree) = &root.tree {
-                let frozen = self.frozen(tree.clone());
-                for (_, mut record) in self.gc_history(&root, usize::MAX).await? {
-                    let mut deaths = Vec::new();
-                    for death in record.deaths {
-                        let key = format!(
-                            "{}shared-packs/{}",
-                            self.inner.prefix,
-                            uuid::Uuid::from_bytes(death.pack).simple()
-                        );
-                        if let Some(object) = frozen.get(&key, gc::MAX_RECORD + 1024).await? {
-                            let pack = gc::SharedPack::decode(&self.open_gc(&key, &object.bytes)?)?;
-                            if pack.inodes.is_empty() && pack.retirement == Some(death.retirement) {
-                                deaths.push(death);
-                            }
-                        }
-                    }
-                    record.tree = None;
-                    record.unlinked.clear();
-                    record.retired_snapshots.clear();
-                    record.releases.clear();
-                    record.deaths = deaths;
-                    if !record.deaths.is_empty() {
-                        retained.push(record);
-                    }
-                }
-            }
-            let mut history = None;
-            for mut record in retained.into_iter().rev() {
-                record.previous = history;
-                history = Some(self.put_gc("history", record.encode()?).await?);
-            }
-            root.gc = gc::State {
-                history,
-                floor: root.generation,
-                ..Default::default()
-            };
-            if self
-                .replace_register(&Snapshot { root: old, etag }, &root)
-                .await?
-            {
+            if self.replace_register(&base, &root).await? {
                 return Ok(());
+            }
+            // A transient conditional conflict may leave the register unchanged.
+            // Never transplant this census onto a different root.
+            if self.gc_root().await?.1 != base.etag {
+                break;
             }
         }
         Err("offline GC root reset conflicted".into())

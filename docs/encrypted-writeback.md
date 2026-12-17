@@ -3,7 +3,8 @@
 The optional client disk queue acknowledges eligible local changes after an
 encrypted, FULL-synchronous SQLite WAL commit. Namespace publication runs in the
 background through the existing root CAS. This is separate from the gateway's
-cache. Remote header v9, inode v13 and namespace v4 are unchanged.
+cache. Header v14 requires inode v16 and namespace v11. The encrypted journal
+retains the original reservation deadline for replay of prepared uploads.
 
 ```sh
 simultafs mount /home/me/mnt/volume \

@@ -10,8 +10,8 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 const MAGIC: &[u8; 8] = b"SMTFSHDR";
 const CONFIG_MAGIC: &[u8; 8] = b"SMTFSCFG";
-/// Version 13 requires native xattrs and POSIX ACLs in inode v16.
-pub const VERSION: u16 = 13;
+/// Version 14 requires epoch-fenced publication and GC indexes in namespace v11.
+pub const VERSION: u16 = 14;
 pub const MAX_SIZE: usize = 1024 * 1024;
 pub const MAX_KEYSLOTS: usize = 64;
 pub const MAX_PARAMETERS: usize = 4096;

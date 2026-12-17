@@ -109,6 +109,7 @@ impl Store<Metadata> for NamespaceStore {
             let page = node.page.clone().ok_or("missing draft node")?;
             let owner = self.clone();
             uploads.spawn(async move {
+                owner.reserve_upload(&key, &bytes).await?;
                 match owner.inner.base.put_immutable(&key, bytes).await? {
                     PutResult::Applied(_) => {
                         owner

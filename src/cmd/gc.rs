@@ -10,7 +10,7 @@ use super::{
 };
 
 #[derive(ClapArgs)]
-#[command(group(clap::ArgGroup::new("gc_mode").args(["online", "offline"])))]
+#[command(group(clap::ArgGroup::new("gc_mode").args(["online", "offline", "orphans"])))]
 pub(super) struct Args {
     #[command(flatten)]
     s3: S3Args,
@@ -30,8 +30,11 @@ pub(super) struct Args {
     /// Collect committed retirements while mounts and writers remain online.
     #[arg(long, conflicts_with = "offline")]
     online: bool,
+    /// Inspect expired upload reservations and collect abandoned objects online.
+    #[arg(long)]
+    orphans: bool,
     /// Bound the offline inventory. Online collection uses the encrypted volume policy.
-    #[arg(long, conflicts_with = "online", value_parser = clap::value_parser!(u64).range(1..))]
+    #[arg(long, conflicts_with_all = ["online", "orphans"], value_parser = clap::value_parser!(u64).range(1..))]
     max_objects: Option<u64>,
 }
 
@@ -44,25 +47,52 @@ pub(super) fn run(args: Args) -> Result<(), ConnectionError> {
         delete,
         offline,
         online,
+        orphans,
         max_objects,
     } = args;
-    if delete && !offline && !online {
-        return Err("--delete requires --online or --offline".into());
+    if delete && !offline && !online && !orphans {
+        return Err("--delete requires --online, --orphans or --offline".into());
     }
     let password = password_input::read(password_file.as_deref(), "Volume password: ", false)?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    let volume = runtime.block_on(simultafs::volume::Volume::open(
+        connection(s3)?,
+        prefix,
+        &password,
+        slot.map(|id| *id.as_bytes()),
+        WriterPolicy::default(),
+    ))?;
+    if orphans {
+        let report = runtime.block_on(volume.collect_orphans(delete))?;
+        println!(
+            "Mode: orphan {}",
+            if delete { "collection" } else { "report only" },
+        );
+        println!(
+            "Reservations: {} logs, {} expired",
+            report.logs, report.expired_logs
+        );
+        if report.deferred {
+            println!("Sweep deferred due to concurrent namespace or GC activity.");
+            return Ok(());
+        }
+        println!(
+            "Members: {} tracked by RC, {} marked GC objects, {} still reserved, {} absent",
+            report.adopted, report.marked, report.still_reserved, report.absent
+        );
+        println!(
+            "Candidates: {} objects, {} logs",
+            report.candidate_objects, report.candidate_logs
+        );
+        println!(
+            "Deleted: {} objects, {} logs",
+            report.deleted_objects, report.deleted_logs
+        );
+        return Ok(());
+    }
     if online {
-        let (report, retention_seconds) = tokio::runtime::Runtime::new()?.block_on(async {
-            let volume = simultafs::volume::Volume::open(
-                connection(s3)?,
-                prefix,
-                &password,
-                slot.map(|id| *id.as_bytes()),
-                WriterPolicy::default(),
-            )
-            .await?;
-            let report = volume.collect_garbage_online(delete).await?;
-            Ok::<_, ConnectionError>((report, volume.gc_policy().retention_seconds))
-        })?;
+        let report = runtime.block_on(volume.collect_garbage_online(delete))?;
+        let retention_seconds = volume.gc_policy().retention_seconds;
         println!(
             "Mode: online {} (retention {} seconds)",
             if delete { "collection" } else { "report only" },
@@ -84,23 +114,10 @@ pub(super) fn run(args: Args) -> Result<(), ConnectionError> {
         return Ok(());
     }
     let max_objects = usize::try_from(max_objects.unwrap_or(100_000))?;
-    let report = tokio::runtime::Runtime::new()?.block_on(async {
-        let volume = simultafs::volume::Volume::open(
-            connection(s3)?,
-            prefix,
-            &password,
-            slot.map(|id| *id.as_bytes()),
-            WriterPolicy::default(),
-        )
-        .await?;
-        volume
-            .collect_garbage(simultafs::volume::GcOptions {
-                delete,
-                max_objects,
-            })
-            .await
-            .map_err(ConnectionError::from)
-    })?;
+    let report = runtime.block_on(volume.collect_garbage(simultafs::volume::GcOptions {
+        delete,
+        max_objects,
+    }))?;
     println!(
         "Mode: {}",
         if delete {
@@ -142,4 +159,23 @@ pub(super) fn run(args: Args) -> Result<(), ConnectionError> {
         report.namespace_versions_deleted
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+
+    #[test]
+    fn orphan_gc_is_an_independent_online_mode() {
+        let args = ["simultafs", "gc", "--bucket", "b", "--orphans"];
+        assert!(crate::cmd::Cli::try_parse_from(args).is_ok());
+        assert!(crate::cmd::Cli::try_parse_from(args.into_iter().chain(["--delete"])).is_ok());
+        for flags in [
+            vec!["--online"],
+            vec!["--offline"],
+            vec!["--max-objects", "10"],
+        ] {
+            assert!(crate::cmd::Cli::try_parse_from(args.into_iter().chain(flags)).is_err());
+        }
+    }
 }

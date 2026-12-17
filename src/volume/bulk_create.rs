@@ -22,6 +22,35 @@ impl Volume {
         }
         self.transaction(|view| async move {
             super::namespace::validate_name(&names[0])?;
+            // Stage at most one encrypted record per file (8 MiB total plus
+            // framing). Keep streaming for low budgets, WAL or smaller chunks.
+            let budget = if !payload.is_empty()
+                && payload.len() <= view.writer.chunk_size
+                && view.journal().is_none()
+            {
+                let staging = ((payload.len() + 40) * names.len()) as u64;
+                // Leave room for the next plaintext snapshot and session
+                // metadata. If that cannot fit, use the streaming writer.
+                let working =
+                    super::resources::record_buffer_bytes(payload.len() as u32) + 64 * 1024;
+                match view.resources.memory(staging + working) {
+                    Ok(mut memory) => {
+                        memory.resize(staging)?;
+                        Some(memory)
+                    }
+                    Err(Error::NoMemory) => None,
+                    Err(e) => return Err(e),
+                }
+            } else {
+                None
+            };
+            let view = if budget.is_some() {
+                let mut batch = view.view(view.store.clone());
+                batch.packs = Arc::new(super::packs::PackWriter::import());
+                Arc::new(batch)
+            } else {
+                view
+            };
             let directory = view.load_writable(parent).await?;
             let mut edits = BTreeMap::new();
             for name in names {
@@ -50,6 +79,10 @@ impl Volume {
                     file.commit().await?;
                 }
             }
+            if budget.is_some() {
+                view.packs.finish_import(&view).await?;
+            }
+            drop(budget);
             let (content, retired) = view.prepare_directory_edits(&directory, edits).await?;
             let mut body = directory.body.clone();
             body.content = content;

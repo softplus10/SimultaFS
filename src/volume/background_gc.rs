@@ -60,8 +60,12 @@ impl Volume {
                 let result = view.collect_garbage_online(true).await;
                 match result {
                     Ok(report) => {
-                        counter.fetch_add(1, Ordering::Relaxed);
                         log::debug!("background online GC: {report:?}");
+                        match view.collect_orphans(true).await {
+                            Ok(orphans) => log::debug!("background orphan GC: {orphans:?}"),
+                            Err(e) => log::warn!("background orphan GC deferred: {e}"),
+                        }
+                        counter.fetch_add(1, Ordering::Relaxed);
                     }
                     Err(e) => log::warn!("background online GC deferred: {e}"),
                 }

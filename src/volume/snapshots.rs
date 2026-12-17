@@ -2,13 +2,16 @@
 use super::{
     Error, FileSession, Loaded, Result, Volume,
     gc::{Inventory, Reachable},
+    packs::{self, RecordSnapshot},
+    resources::record_buffer_bytes,
 };
 use crate::{
     crypto::{self, SecretKey, encryption, kdf},
     format::{
+        data_chunk::{MAX_CHUNK_PLAINTEXT, MAX_PACK_RECORDS},
         directory::Entry,
         header::{Extension, Header, MAX_SIZE, ProtectedConfig},
-        inode::{self, InodeContent},
+        inode::{self, InodeBody, InodeContent},
         metadata::Timestamp,
         snapshot::{Catalog, CatalogObject, MAX_SNAPSHOTS, SnapshotInfo, validate_name},
     },
@@ -272,6 +275,76 @@ impl Volume {
         Ok(())
     }
 
+    /// A snapshot can still read an expired pack, but its live RC cannot rise
+    /// from zero. Keep live packs shared and copy only the retired records.
+    async fn restore_file_body(&self, target: &Volume, loaded: &Loaded) -> Result<InodeBody> {
+        let mut body = loaded.body.clone();
+        let InodeContent::Chunks(chunks) = &mut body.content else {
+            return Ok(body);
+        };
+        let mut groups = BTreeMap::new();
+        for (i, piece) in chunks.extents.iter().enumerate() {
+            groups.entry(piece.object).or_insert_with(Vec::new).push(i);
+        }
+        // A saved record may exceed the restoring client's local chunk target.
+        // Reuse the ordinary upload, reservation and encryption path with an
+        // isolated queue so a restore never flushes a foreground writer.
+        let mut writer = target.view(target.store.clone());
+        writer.packs = Arc::default();
+        writer.writer.chunk_size = MAX_CHUNK_PLAINTEXT;
+        writer.writer.pack_size = MAX_CHUNK_PLAINTEXT;
+        let writer = Arc::new(writer);
+        let mut owner = None;
+        for (id, indices) in groups {
+            let stamp = &chunks.extents[indices[0]].lifetime;
+            let live = match target.read_shared_pack(&id).await? {
+                Some((row, _)) => !row.inodes.is_empty(),
+                None => target.pack_owner_live(&id, stamp, &mut owner).await?,
+            };
+            if live {
+                continue;
+            }
+            // Multiple clipped slices can name the same authenticated record.
+            // Reseal it once and retain every slice's logical and chunk offsets.
+            let mut offsets = BTreeMap::new();
+            for i in indices {
+                offsets
+                    .entry(chunks.extents[i].record_offset)
+                    .or_insert_with(Vec::new)
+                    .push(i);
+            }
+            let records: Vec<_> = offsets.into_values().collect();
+            for group in records.chunks(MAX_PACK_RECORDS) {
+                let mut snapshots = Vec::with_capacity(group.len());
+                for slices in group {
+                    let piece = &chunks.extents[slices[0]];
+                    let memory = target
+                        .resources
+                        .work_memory(record_buffer_bytes(piece.chunk_len))?;
+                    snapshots.push(RecordSnapshot {
+                        offset: piece.offset,
+                        bytes: self.read_data_record(piece, &loaded.suite).await?,
+                        memory,
+                        journal_receipt: None,
+                    });
+                }
+                let (copies, receipt) = writer.packs.submit(&writer, loaded, snapshots)?;
+                writer.packs.flush_pending(&writer);
+                packs::completed(receipt).await?;
+                for (slices, copy) in group.iter().zip(copies) {
+                    for &index in slices {
+                        let piece = &mut chunks.extents[index];
+                        piece.object = copy.object;
+                        piece.record_offset = copy.record_offset;
+                        piece.data = copy.data.clone();
+                        piece.lifetime = copy.lifetime.clone();
+                    }
+                }
+            }
+        }
+        Ok(body)
+    }
+
     async fn copy_snapshot_inode(
         &self,
         target: &Volume,
@@ -328,9 +401,8 @@ impl Volume {
             loaded.body.content = target.build_directory(&loaded, directory).await?;
             target.publish(&loaded, &loaded.body, None).await?;
         } else if kind == inode::FILE {
-            target
-                .publish_file_expected(&loaded, loaded.body.clone(), None)
-                .await?;
+            let body = self.restore_file_body(target, &loaded).await?;
+            target.publish_file_expected(&loaded, body, None).await?;
         } else {
             target.publish(&loaded, &loaded.body, None).await?;
         }
@@ -386,7 +458,7 @@ impl Volume {
             .position(|s| s.id == id)
             .ok_or(Error::Missing)?;
         let removed = catalog.snapshots.remove(index);
-        self.store.retire_snapshot_tree(removed.tree)?;
+        self.store.retire_snapshot_tree(removed.generation)?;
         self.publish_snapshot_catalog(&catalog, &extensions, Some(&etag))
             .await
     }

@@ -1,8 +1,8 @@
 # Offline object inspection and collection
 
 For collection while mounts and writers remain active, use the separate
-[`gc --online` protocol](online-gc.md). The inspection/sweep rules below describe
-the existing offline mode, which also releases online history.
+[`gc --online` and `gc --orphans` protocols](online-gc.md). The inspection/sweep rules below describe
+the existing offline mode, which rebuilds the RC and expiration indexes.
 
 `simultafs gc` reports reachable and unreferenced objects in one volume prefix.
 It does not repair namespace operations, replay writes, restore open files, or
@@ -12,13 +12,16 @@ change any live inode/header. It adds no journal, remote counter, or service.
 # Use the same S3 environment as format/mount. Reporting performs no DELETE.
 simultafs gc --prefix test/ --password-file /private/password
 
-# First stop ALL clients of this volume, including mappings and upload workers.
+# Drain pending writeback queues on every client before taking the volume offline.
+# Stop ALL clients of this volume, including mappings and upload workers.
 # Keep them stopped until the command finishes.
 simultafs gc --prefix test/ --password-file /private/password --offline --delete
 ```
 
 `--offline` asserts that the operator has stopped every client; it does not stop
-or discover clients. Deletion requires both flags. Read-only inspection during
+or discover clients. Offline deletion requires both flags. If a sweep fails,
+keep clients stopped and rerun it through checkpoint publication. The sweep
+may have updated pack ownership before replacing the RC and expiration indexes. Read-only inspection during
 activity can fail or produce a report that immediately becomes stale. Successful
 inspection does not authorize an online sweep. In particular, root reachability
 cannot protect unlinked-but-open files, mapped files or unpublished uploads.
@@ -67,7 +70,7 @@ tree as another GC root. Saved inode/index objects and referenced live-prefix pa
 are retained. A missing/corrupt catalog or saved dependency aborts before deletion.
 Unreferenced `snapshots/<32 lowercase hex>/<64 lowercase hex>` metadata is reserved
 and collectible. Deleting a snapshot removes its catalog entry; physical cleanup
-waits for offline GC. Reports distinguish live inodes from saved snapshot inodes.
+can run in the online retirement pass. Reports distinguish live inodes from saved snapshot inodes.
 
 `--max-objects N` bounds inventory size (default 100,000, including ignored keys).
 Exceeding the bound or encountering duplicate/incomplete inventory entries aborts

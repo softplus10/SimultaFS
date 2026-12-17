@@ -42,12 +42,14 @@ pub struct GcReport {
     pub deleted_objects: usize,
     /// Retired physical namespace pages/revisions reclaimed only by offline sweep.
     pub namespace_versions_deleted: usize,
+    inode_links: BTreeMap<[u8; 16], u32>,
     pub(super) current_packs:
         BTreeMap<[u8; 16], (crate::format::gc::PackStamp, BTreeSet<[u8; 16]>)>,
     pub deleted_bytes: u64,
 }
 pub(super) type Inventory = BTreeMap<String, ListedObject>;
 pub(super) struct Reachable {
+    links: BTreeMap<[u8; 16], u32>,
     pub packs: BTreeMap<[u8; 16], (crate::format::gc::PackStamp, BTreeSet<[u8; 16]>)>,
     pub objects: BTreeSet<String>,
     pub inodes: BTreeMap<[u8; 16], u8>,
@@ -156,6 +158,7 @@ impl Volume {
         inspect: &mut impl FnMut(&Loaded, &Piece) -> Result<()>,
     ) -> Result<Reachable> {
         let mut live = BTreeSet::new();
+        let mut links = BTreeMap::new();
         let mut seen = BTreeMap::from([(self.root, inode::DIRECTORY)]);
         let mut todo = vec![(self.root, inode::DIRECTORY)];
         let mut etags = BTreeMap::new();
@@ -174,6 +177,7 @@ impl Volume {
             if inventory[&name].etag != loaded.etag {
                 return Err(Error::Conflict);
             }
+            links.insert(id, loaded.body.nlink);
             etags.insert(name, loaded.etag.clone());
             match kind {
                 inode::DIRECTORY => {
@@ -225,6 +229,7 @@ impl Volume {
             }
         }
         Ok(Reachable {
+            links,
             packs: BTreeMap::new(),
             objects: live,
             inodes: seen,
@@ -281,6 +286,7 @@ impl Volume {
         let mut report = GcReport {
             listed_objects: inventory.len(),
             live_inodes: tree.inodes.len(),
+            inode_links: tree.links,
             current_packs: tree.packs,
             logical_file_bytes: tree.logical_bytes,
             ..Default::default()
@@ -361,6 +367,79 @@ impl Volume {
 }
 
 impl Volume {
+    // Exclusive GC can reconstruct the complete checkpoint even when old
+    // history is corrupt. Keep snapshot-only bytes as zero references with
+    // conservative intervals so online snapshot deletion can retire them.
+    async fn rebuild_gc_indexes(&self, report: &GcReport, limit: usize) -> Result<()> {
+        use crate::format::gc::{Count, Event, Identity};
+        let ns = self.store.namespace_store().ok_or(Error::Invalid)?;
+        let (root, etag) = ns.gc_root().await?;
+        let mut index = crate::storage::namespace::Checkpoint::default();
+        for (&id, &n) in &report.inode_links {
+            index.counts.insert(
+                Identity::Inode(id),
+                Count {
+                    birth: 0,
+                    refs: n.into(),
+                },
+            );
+        }
+        for (&id, (_, owners)) in &report.current_packs {
+            index.counts.insert(
+                Identity::Pack(id),
+                Count {
+                    birth: 0,
+                    refs: owners.len() as u64,
+                },
+            );
+        }
+        let view = self.view(ns.frozen(root.tree.clone().ok_or(Error::Invalid)?));
+        for &id in &report.snapshot_only_packs {
+            let (row, _) = view.read_shared_pack(&id).await?.ok_or(Error::Invalid)?;
+            if !row.inodes.is_empty() || row.retirement.is_none() {
+                return Err(Error::Invalid);
+            }
+            index
+                .counts
+                .insert(Identity::Pack(id), Count { birth: 0, refs: 0 });
+            index.events.push((
+                root.generation,
+                Event::Retired(Identity::Pack(id), row.retirement),
+            ));
+        }
+        let mut live = BTreeSet::new();
+        let mut visited = BTreeMap::new();
+        ns.gc_mark_tree(
+            root.tree.as_ref().ok_or(Error::Invalid)?,
+            &mut live,
+            &mut visited,
+            limit,
+            None,
+        )
+        .await?;
+        for key in live {
+            index
+                .counts
+                .insert(Identity::Metadata(key), Count { birth: 0, refs: 1 });
+        }
+        let mut saved = BTreeSet::new();
+        for snapshot in view.read_snapshot_catalog().await?.catalog.snapshots {
+            ns.gc_mark_tree(&snapshot.tree, &mut saved, &mut visited, limit, None)
+                .await?;
+        }
+        for key in saved {
+            let id = Identity::Metadata(key);
+            if !index.counts.contains_key(&id) {
+                index.counts.insert(id.clone(), Count { birth: 0, refs: 0 });
+                index
+                    .events
+                    .push((root.generation, Event::Retired(id, None)));
+            }
+        }
+        ns.reset_checkpoint(root, etag, &index).await?;
+        Ok(())
+    }
+
     pub async fn collect_garbage(&self, options: GcOptions) -> Result<GcReport> {
         if options.delete {
             let preflight = self
@@ -371,11 +450,6 @@ impl Volume {
                     })
                     .await
                 })
-                .await?;
-            self.store
-                .namespace_store()
-                .ok_or(Error::Invalid)?
-                .discard_history_offline()
                 .await?;
             for group in preflight
                 .current_packs
@@ -411,7 +485,8 @@ impl Volume {
         if options.delete
             && let Some(namespace) = self.store.namespace_store()
         {
-            namespace.discard_history_offline().await?;
+            self.rebuild_gc_indexes(&report, options.max_objects)
+                .await?;
             let namespace = namespace.with_empty_caches();
             let transaction = namespace.begin().await?;
             let view = self.view(transaction.clone());

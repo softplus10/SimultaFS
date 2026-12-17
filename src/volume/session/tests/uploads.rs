@@ -404,3 +404,35 @@ async fn a_full_upload_window_backpressures_writes_without_publishing_the_inode(
         384 * 1024
     );
 }
+
+#[tokio::test]
+async fn pack_collision_keeps_existing_bytes_and_retry_reseals_under_fresh_id() {
+    let server = Server::new();
+    let chunk = 128 * 1024;
+    let (volume, mut file) = server
+        .file_with_policy(WriterPolicy {
+            chunk_size: chunk,
+            pack_size: 4 * chunk,
+            parallelism: 2,
+        })
+        .await;
+    let data = vec![71; chunk];
+    file.write(0, &data).await.unwrap();
+    let first = file.uploads.staged_pieces().next().unwrap().object;
+    let key = volume.data_name(&first);
+    server
+        .state
+        .objects
+        .lock()
+        .unwrap()
+        .insert(key.clone(), (vec![1, 2], "other".into()));
+    assert!(file.commit().await.is_err());
+    assert!(file.is_dirty());
+    file.commit().await.unwrap();
+    assert_eq!(server.state.objects.lock().unwrap()[&key].0, [1, 2]);
+    assert_ne!(pieces(&file.base.body)[0].object, first);
+    let mut reader = volume
+        .file(volume.load(file.base.body.id).await.unwrap(), &server.cache)
+        .unwrap();
+    assert_eq!(reader.read(0, data.len()).await.unwrap(), data);
+}

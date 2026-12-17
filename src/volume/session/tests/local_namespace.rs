@@ -661,3 +661,38 @@ async fn flock_namespace_wal_replay_rejects_the_recaptured_inode() {
     assert_eq!(remote.load(id).await.unwrap().body.size().unwrap(), 0);
     finish(&q, worker).await;
 }
+
+#[tokio::test]
+async fn replay_recovers_a_matching_pack_uploaded_before_the_root_commit() {
+    let server = Server::new();
+    let v = configured(&server).await;
+    let q = v.enable_commit_queue().unwrap();
+    let loaded = v.create(v.root, "prepared", FILE).await.unwrap();
+    let id = loaded.body.id;
+    let mut file = v.file(loaded, &server.cache).unwrap();
+    let data = vec![74; 4096];
+    file.write(0, &data).await.unwrap();
+    file.commit().await.unwrap();
+    assert_eq!(server.state.pack_puts.load(Ordering::SeqCst), 1);
+    let observer = remote(&server).await;
+    assert!(
+        observer
+            .lookup(observer.root, "prepared")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    drop(file);
+    drop(q);
+    drop(v);
+
+    let resumed = attach(&server, remote(&server).await).await;
+    let q = resumed.enable_commit_queue().unwrap();
+    let worker = tokio::spawn(q.clone().run());
+    q.barrier().await.unwrap();
+    let mut reader = observer
+        .file(observer.load(id).await.unwrap(), &server.cache)
+        .unwrap();
+    assert_eq!(reader.read(0, data.len()).await.unwrap(), data);
+    finish(&q, worker).await;
+}

@@ -33,6 +33,8 @@ struct Memory {
     reject_page: AtomicBool,
     value_gate: Mutex<Option<Arc<tokio::sync::Barrier>>>,
     reject_value: AtomicBool,
+    reject_reservation: AtomicBool,
+    collide_history: AtomicBool,
     ambiguous_conflict: AtomicBool,
     forced_root_conflicts: AtomicU64,
     root_reads: AtomicU64,
@@ -61,7 +63,7 @@ impl ObjectStore for Memory {
                     }
                 };
                 if let Some(ns) = fence {
-                    ns.discard_history_offline().await?;
+                    ns.gc_begin().await?;
                 }
             }
             if key.contains("/namespace/pages/") {
@@ -85,6 +87,11 @@ impl ObjectStore for Memory {
     ) -> BoxFuture<'a, Result<PutResult>> {
         Box::pin(async move {
             let root = key.ends_with("namespace/root");
+            if key.contains("/namespace/reservations/")
+                && self.reject_reservation.load(Ordering::SeqCst)
+            {
+                return Err("injected reservation failure".into());
+            }
             if key.contains("/namespace/objects/") {
                 if self.reject_value.swap(false, Ordering::SeqCst) {
                     return Err("injected revision failure".into());
@@ -134,6 +141,17 @@ impl ObjectStore for Memory {
                 return Err("injected root failure".into());
             }
             let mut objects = self.objects.lock().unwrap();
+            if key.contains("/namespace/history/")
+                && self.collide_history.swap(false, Ordering::SeqCst)
+            {
+                objects.insert(
+                    key.to_owned(),
+                    StoredObject {
+                        bytes: vec![17],
+                        etag: "existing".into(),
+                    },
+                );
+            }
             if objects.get(key).map(|v| v.etag.as_str()) != expected {
                 return Ok(PutResult::Conflict);
             }
@@ -300,7 +318,12 @@ async fn failed_root_publish_leaves_no_partial_metadata_and_offline_sweep_reclai
     assert!(n.commit(&t).await.is_err());
     assert!(bytes(&n, "unit/parent").await.is_none());
     assert!(bytes(&n, "unit/child").await.is_none());
-    assert_eq!(n.sweep_versions(&[], None, 100_000).await.unwrap(), 2);
+    let logs = reservation_keys(&m);
+    assert!(!logs.is_empty());
+    assert_eq!(
+        n.sweep_versions(&[], None, 100_000).await.unwrap(),
+        2 + logs.len()
+    );
     let objects = m.objects.lock().unwrap();
     assert_eq!(objects.len(), 1);
     assert!(objects.contains_key("unit/namespace/root"));
@@ -1283,9 +1306,14 @@ async fn embedded_values_survive_value_cache_eviction_without_any_external_objec
     );
     let duplicate = format!("unit/namespace/objects/e00.{}", old.trim_matches('"'));
     m.put(&duplicate, vec![0; 128], None).await.unwrap();
-    assert_eq!(
-        n.sweep_versions(&[old_tree], None, 100000).await.unwrap(),
-        1 + n.metrics().commits as usize
+    let logs = reservation_keys(&m);
+    assert!(
+        n.sweep_versions(&[old_tree], None, 100000).await.unwrap()
+            >= 1 + n.metrics().commits as usize + logs.len()
+    );
+    assert!(
+        logs.iter()
+            .all(|k| !m.objects.lock().unwrap().contains_key(k))
     );
     assert!(!m.objects.lock().unwrap().contains_key(&duplicate));
     n.evict_value_cache();
@@ -1324,10 +1352,12 @@ async fn prepared_embedded_replacements_publish_only_the_final_value() {
     let tx = n.begin().await.unwrap();
     assert!(tx.stage_prepared(&writes).await.unwrap());
     assert!(n.commit(&tx).await.unwrap());
+    let logs = reservation_keys(&m);
+    assert!(!logs.is_empty());
     assert_eq!(
         m.objects.lock().unwrap().len(),
-        3,
-        "only the leaf, root register, and retirement history persist"
+        3 + logs.len(),
+        "only the leaf, root register, delta and reservations persist"
     );
     assert_eq!(
         bytes(&n.with_empty_caches(), "unit/key").await,
@@ -1538,7 +1568,7 @@ async fn online_gc_prepared_segment_survives_new_content_commits() {
     ns.put("unit/a", vec![1], None).await.unwrap();
     let captured = ns.gc_begin().await.unwrap();
     let history = ns.gc_history(&captured, 100).await.unwrap();
-    let records: Vec<_> = history.iter().map(|(_, h)| h.clone()).collect();
+    let records = ns.gc_fold(&captured, &history, 100).await.unwrap();
     ns.put("unit/new", vec![2], None).await.unwrap();
     let active = ns.gc_root().await.unwrap().0.gc.history;
     let keys = history
@@ -1554,7 +1584,7 @@ async fn online_gc_prepared_segment_survives_new_content_commits() {
             .await
             .unwrap()
             .len(),
-        history.len() + 1
+        1
     );
 }
 
@@ -1565,6 +1595,8 @@ async fn online_gc_backoff_refresh_rechecks_the_publication_floor() {
     tx.put("unit/pending", vec![8], None).await.unwrap();
     ns.put("unit/unrelated", vec![1], None).await.unwrap();
     memory.root_reads.store(0, Ordering::SeqCst);
+    // The unrelated commit defeats CAS #1. Force the rebase and the
+    // independent online collector to conflict, so both reload the register.
     memory.forced_root_conflicts.store(2, Ordering::SeqCst);
     *memory.fence_on_root_read.lock().unwrap() = Some((3, ns.with_empty_caches()));
     assert!(!ns.commit(&tx).await.unwrap());
@@ -1588,4 +1620,278 @@ async fn committed_reads_do_not_register_or_write_to_the_root() {
             .keys()
             .all(|key| !key.contains("/pins/"))
     );
+}
+
+fn reservation_keys(m: &Memory) -> Vec<String> {
+    m.objects
+        .lock()
+        .unwrap()
+        .keys()
+        .filter(|k| k.starts_with("unit/namespace/reservations/"))
+        .cloned()
+        .collect()
+}
+
+#[tokio::test]
+async fn rejected_batch_log_prevents_all_member_puts() {
+    let (m, n) = setup().await;
+    m.reject_reservation.store(true, Ordering::SeqCst);
+    let transaction = n.begin().await.unwrap();
+    transaction
+        .put("unit/spill", vec![5; wire::MAX_INLINE + 1], None)
+        .await
+        .unwrap();
+    assert!(n.commit(&transaction).await.is_err());
+    let name = "unit/packs/12345678123412341234123456789abc";
+    assert!(n.put_data(name, vec![1], None).await.is_err());
+    assert!(n.put_gc("history", vec![2]).await.is_err());
+    assert_eq!(
+        m.objects.lock().unwrap().len(),
+        1,
+        "only the initial root exists"
+    );
+}
+
+#[tokio::test]
+async fn reservation_covers_each_immutable_put_and_batches_ready_members() {
+    let (m, n) = setup().await;
+    let tx = n.begin().await.unwrap();
+    for id in 0..4 {
+        tx.put(
+            &format!("unit/spill{id}"),
+            vec![id; wire::MAX_INLINE + 1],
+            None,
+        )
+        .await
+        .unwrap();
+    }
+    assert!(n.commit(&tx).await.unwrap());
+    n.put_data("unit/packs/12345678123412341234123456789abc", vec![8], None)
+        .await
+        .unwrap();
+    let mut covered = std::collections::BTreeSet::new();
+    let mut batched = false;
+    for key in reservation_keys(&m) {
+        let log = n.get_reservation(&key).await.unwrap();
+        batched |= log.members.len() > 1;
+        for member in log.members {
+            assert!(n.matches_reservation(&member).await.unwrap());
+            assert!(covered.insert(member.key));
+        }
+    }
+    assert!(batched);
+    let objects = m.objects.lock().unwrap();
+    assert_eq!(
+        covered,
+        objects
+            .keys()
+            .filter(|k| !k.contains("/namespace/reservations/") && *k != "unit/namespace/root")
+            .cloned()
+            .collect()
+    );
+}
+
+#[tokio::test]
+async fn losing_cas_cannot_rebase_a_pack_across_its_closed_epoch() {
+    let (m, n) = setup().await;
+    let id = [7; 16];
+    let key = format!("unit/packs/{}", uuid::Uuid::from_bytes(id).simple());
+    n.put_data(&key, vec![42], None).await.unwrap();
+    let epoch = n
+        .get_reservation(&reservation_keys(&m)[0])
+        .await
+        .unwrap()
+        .epoch;
+    let tx = n.begin().await.unwrap();
+    tx.put("unit/publish", vec![3], None).await.unwrap();
+    tx.rc_pack(id, 1, true).unwrap();
+    let mut root = n.gc_root().await.unwrap().0;
+    root.gc.closed_epoch = epoch;
+    root.gc.control += 1;
+    *m.root_replacement.lock().unwrap() = Some(
+        wire::seal(
+            &SecretKey::from_bytes([2; 32]),
+            &[1; 16],
+            "unit/namespace/root",
+            &encryption::algorithm(1).unwrap(),
+            &root.encode().unwrap(),
+            true,
+        )
+        .unwrap(),
+    );
+    let err = n.commit(&tx).await.unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<std::io::Error>().unwrap().raw_os_error(),
+        Some(libc::ESTALE)
+    );
+    assert_eq!(n.metrics().cas_conflicts, 1);
+    assert_eq!(bytes(&n, "unit/publish").await, None);
+}
+
+#[tokio::test]
+async fn pack_birth_requires_an_unused_receipt_from_a_successful_create() {
+    let (_, n) = setup().await;
+    let id = [9; 16];
+    for (index, expected) in [false, true, false].into_iter().enumerate() {
+        if index == 1 {
+            let key = format!("unit/packs/{}", uuid::Uuid::from_bytes(id).simple());
+            n.put_data(&key, vec![42], None).await.unwrap();
+        }
+        let tx = n.begin().await.unwrap();
+        tx.rc_pack(id, 1, true).unwrap();
+        tx.put(&format!("unit/publish{index}"), vec![3], None)
+            .await
+            .unwrap();
+        assert_eq!(matches!(n.commit(&tx).await, Ok(true)), expected);
+    }
+}
+
+#[tokio::test]
+async fn gc_record_collision_reallocates_reserves_and_reseals() {
+    let (m, n) = setup().await;
+    m.collide_history.store(true, Ordering::SeqCst);
+    let reference = n.put_gc("history", vec![1, 2, 3]).await.unwrap();
+    let winner = n.gc_key("history", &reference);
+    assert_eq!(
+        &**n.get_gc("history", &reference).await.unwrap(),
+        &[1, 2, 3]
+    );
+    let logs = reservation_keys(&m);
+    assert_eq!(logs.len(), 2);
+    let mut found = false;
+    for log in logs {
+        let reservation = n.get_reservation(&log).await.unwrap();
+        let member = &reservation.members[0];
+        if member.key == winner {
+            assert!(n.matches_reservation(member).await.unwrap());
+        } else {
+            assert!(n.matches_reservation(member).await.is_err());
+            assert_eq!(m.objects.lock().unwrap()[&member.key].bytes, vec![17]);
+            found = true;
+        }
+    }
+    assert!(found);
+}
+
+#[tokio::test]
+async fn rc_compaction_requires_exact_delta_coverage_and_matching_indexes() {
+    let (_, ns) = setup().await;
+    ns.put("unit/a", vec![1], None).await.unwrap();
+    ns.put("unit/b", vec![2], None).await.unwrap();
+    let cut = ns.gc_begin().await.unwrap();
+    let deltas = ns.gc_history(&cut, 100).await.unwrap();
+    assert_eq!(deltas.len(), 2);
+    assert!(ns.gc_fold(&cut, &deltas[1..], 100).await.is_err());
+    assert!(ns.gc_fold(&cut, &deltas[..1], 100).await.is_err());
+    let index = ns.gc_fold(&cut, &deltas, 100).await.unwrap();
+    let keys = deltas
+        .iter()
+        .map(|(r, _)| ns.gc_key("history", r))
+        .collect();
+    assert!(ns.gc_install(&cut, &index, &keys).await.unwrap());
+    ns.gc_resume(100).await.unwrap();
+    let first = ns.gc_root().await.unwrap().0;
+    assert_eq!(first.gc.applied, cut.generation);
+    assert!(ns.gc_fold(&first, &[], 100).await.is_ok());
+    ns.put("unit/c", vec![3], None).await.unwrap();
+    let next = ns.gc_begin().await.unwrap();
+    let deltas = ns.gc_history(&next, 100).await.unwrap();
+    let index = ns.gc_fold(&next, &deltas, 100).await.unwrap();
+    assert!(
+        ns.gc_install(&next, &index, &Default::default())
+            .await
+            .unwrap()
+    );
+    let mut mixed = ns.gc_root().await.unwrap().0;
+    mixed.gc.expiration = first.gc.expiration;
+    assert!(ns.gc_fold(&mixed, &[], 100).await.is_err());
+}
+
+#[tokio::test]
+async fn history_limits_are_checked_before_publication() {
+    let (_, ns) = setup().await;
+    for packs in [true, false] {
+        let tx = ns.begin().await.unwrap();
+        tx.put("unit/sentinel", vec![1], None).await.unwrap();
+        if packs {
+            for n in 1..=crate::format::gc::MAX_PACK_DELTAS + 1 {
+                tx.rc_pack((n as u128).to_be_bytes(), -1, false).unwrap();
+            }
+        } else {
+            for n in 1..=crate::format::gc::MAX_ITEMS + 1 {
+                tx.rc_inode((n as u128).to_be_bytes(), 1).unwrap();
+            }
+        }
+        let error = ns.commit(&tx).await.unwrap_err();
+        assert!(
+            error.to_string().contains("GC delta entry limit"),
+            "{error}"
+        );
+        assert_eq!(bytes(&ns, "unit/sentinel").await, None);
+    }
+}
+
+#[tokio::test]
+async fn standalone_sweep_preserves_snapshot_retirements_and_release_jobs() {
+    use crate::format::gc::{Event, Identity, ReleaseJob};
+    let (_, ns) = setup().await;
+    let job = ns
+        .put_gc(
+            "releases",
+            ReleaseJob {
+                inode: [1; 16],
+                next: None,
+                packs: vec![],
+                keys: vec!["unit/private".into()],
+            }
+            .encode()
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let tx = ns.begin().await.unwrap();
+    tx.put("unit/k", vec![1], None).await.unwrap();
+    tx.retire_pack_refs(job.clone()).unwrap();
+    assert!(ns.commit(&tx).await.unwrap());
+    let saved = ns.gc_root().await.unwrap().0.tree.unwrap();
+    let etag = ns.get("unit/k", 1).await.unwrap().unwrap().etag;
+    ns.put("unit/k", vec![2], Some(&etag)).await.unwrap();
+    ns.sweep_versions(&[saved], None, 1000).await.unwrap();
+    let root = ns.gc_root().await.unwrap().0;
+    let index = ns.gc_fold(&root, &[], 1000).await.unwrap();
+    assert!(index.events.iter().any(|(_, event)| matches!(event,
+        Event::Retired(Identity::Metadata(key), None)
+        if index.counts[&Identity::Metadata(key.clone())].refs == 0
+    )));
+    assert!(
+        index
+            .events
+            .iter()
+            .any(|(_, event)| matches!(event, Event::Release(r) if r == &job))
+    );
+    ns.get_gc("releases", &job).await.unwrap();
+}
+
+#[tokio::test]
+async fn failed_import_does_not_grant_any_partial_pack_birth() {
+    let (m, ns) = setup().await;
+    let id = [3; 16];
+    let first = format!("unit/packs/{}", uuid::Uuid::from_bytes(id).simple());
+    let second = format!("unit/packs/{}", uuid::Uuid::from_bytes([4; 16]).simple());
+    m.put(&second, vec![99], None).await.unwrap();
+    let result = ns
+        .put_import_batch(vec![(first.clone(), vec![1]), (second.clone(), vec![2])], 1)
+        .await;
+    assert!(result.is_err());
+    assert_eq!(m.objects.lock().unwrap()[&first].bytes, vec![1]);
+    assert_eq!(m.objects.lock().unwrap()[&second].bytes, vec![99]);
+    let tx = ns.begin().await.unwrap();
+    tx.put("unit/sentinel", vec![1], None).await.unwrap();
+    tx.rc_pack(id, 1, true).unwrap();
+    let err = ns.commit(&tx).await.unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<std::io::Error>().unwrap().raw_os_error(),
+        Some(libc::ESTALE)
+    );
+    assert_eq!(bytes(&ns, "unit/sentinel").await, None);
 }

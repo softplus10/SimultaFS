@@ -1,9 +1,9 @@
 # File writeback contract
 
 This document fixes the current write/fsync/append/error/close contract. The selected [concurrency and metadata policies](concurrency-and-metadata.md)
-extend this contract. Namespace transactions remain separate work; orphan/inode
-sweeping is provided by the [offline collector](garbage-collection.md).
-Inode v13 stores ownership, permissions and timestamps.
+extend this contract. See [namespace transactions](atomic-namespace.md) and
+[online reclamation](online-gc.md) for publication and garbage collection.
+Inode v16 stores ownership, permissions and timestamps.
 
 ## write
 
@@ -81,8 +81,8 @@ local tests cannot establish a remote provider's storage durability guarantees.
 
 Data packs may be referenced by multiple inodes. Runtime commits never delete
 them, even when the committing inode no longer references any record in a pack.
-Exclusive offline GC walks all reachable inodes and reclaims only packs with no
-live references. Uploaded but never committed packs also require offline GC.
+Online GC uses reference counts and protected generation intervals to reclaim
+retired packs. A separate reservation sweep collects abandoned uploads.
 Dead records within a live pack remain stored until future compaction.
 
 Pack UUIDs are never reused. A stale writer must rebase on the latest inode

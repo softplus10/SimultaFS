@@ -93,3 +93,81 @@ async fn duplicate_names_abort_the_batch_without_publishing_an_inode_or_entry() 
     assert!(v.list(v.root).await.unwrap().is_empty());
     assert_eq!(v.fresh_read_view().await.unwrap().store.root_etag(), before);
 }
+
+#[tokio::test]
+async fn atomic_import_reserves_all_ready_packs_in_one_log() {
+    let server = Server::new();
+    let v = Volume::format(
+        Connection::test_client(&server.endpoint),
+        "unit/".into(),
+        b"import",
+        WriterPolicy::default(),
+    )
+    .await
+    .unwrap();
+    let names: Vec<_> = (0..64).map(|i| format!("file-{i}")).collect();
+    v.create_files_batch(v.root, &names, &vec![17; 4096], &server.cache)
+        .await
+        .unwrap();
+    let ns = v.store.namespace_store().unwrap();
+    let logs: Vec<_> = server
+        .state
+        .objects
+        .lock()
+        .unwrap()
+        .keys()
+        .filter(|k| k.starts_with("unit/namespace/reservations/"))
+        .cloned()
+        .collect();
+    let mut pack_batches = vec![];
+    for log in logs {
+        let batch = ns.get_reservation(&log).await.unwrap();
+        let packs = batch
+            .members
+            .iter()
+            .filter(|m| m.key.starts_with("unit/packs/"))
+            .count();
+        if packs > 0 {
+            pack_batches.push(packs);
+        }
+    }
+    assert_eq!(pack_batches, [64]);
+    v.collect_garbage_online(true).await.unwrap();
+    let cold = Arc::new(v.cold_view());
+    let id = cold.lookup(v.root, &names[63]).await.unwrap().unwrap().id;
+    let mut file = cold
+        .file(cold.load(id).await.unwrap(), &server.cache)
+        .unwrap();
+    assert_eq!(file.read(0, 4096).await.unwrap(), vec![17; 4096]);
+}
+
+#[tokio::test]
+async fn atomic_import_streams_when_staging_would_exhaust_record_memory() {
+    let server = Server::new();
+    let v = Volume::format(
+        Connection::test_client(&server.endpoint),
+        "unit/".into(),
+        b"bounded import",
+        WriterPolicy::default(),
+    )
+    .await
+    .unwrap();
+    // The staging area alone fits the normal memory ceiling by 784 bytes.
+    v.resources
+        .configure(crate::volume::resources::Limits {
+            memory_bytes: 1_400_000,
+            ..Default::default()
+        })
+        .unwrap();
+    let names: Vec<_> = (0..16).map(|i| format!("file-{i}")).collect();
+    let data = vec![7; 65536];
+    v.create_files_batch(v.root, &names, &data, &server.cache)
+        .await
+        .unwrap();
+    let cold = Arc::new(v.cold_view());
+    let id = cold.lookup(v.root, &names[15]).await.unwrap().unwrap().id;
+    let mut file = cold
+        .file(cold.load(id).await.unwrap(), &server.cache)
+        .unwrap();
+    assert_eq!(file.read(0, data.len()).await.unwrap(), data);
+}

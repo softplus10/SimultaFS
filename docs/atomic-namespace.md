@@ -1,6 +1,7 @@
 # Atomic namespace (breaking format)
 
-Header v13 and inode v16 replace directory leases and independent inode publication.
+Header v14 requires inode v16 and namespace v11. All writers use the same
+[batch reservation and GC protocol](design/reservation-gc.md).
 Older volumes and clients are rejected. There is no compatibility mode or in-place
 migration. Export a volume with its old client and import into a separately created
 new volume; keep the original until the copy is verified. Never format over an
@@ -17,16 +18,18 @@ Do not deploy this format over the existing Drive volume.
 2. Read metadata through the root's immutable metadata B+Tree. Record every observed
    revision, including missing keys. Stage inode, directory-page, file-index,
    snapshot-catalog and link-count changes in memory. Data packs upload first.
+   Every immutable batch requires an acknowledged reservation before its PUTs.
 3. Upload immutable encrypted metadata revisions and copy the affected B+Tree
    paths against the pinned root, without a preflight root GET.
    Immutable revisions and COW pages share a bounded upload queue and can upload
    concurrently because their references are allocated before publication. Every
    upload must succeed before the root PUT; an upload failure leaves the old root
    authoritative.
-4. Publish the entire operation with one `If-Match` PUT of the encrypted root.
+4. Publish the tree and generation delta with one `If-Match` PUT of the encrypted root.
    This CAS is the operation's linearization point. Preparatory uploads are never
    namespace commits. No inode or root-directory lease is acquired.
-5. If another root wins, validate the complete read set against that root. Reuse
+5. If another root wins, validate the complete read set, the GC floor and
+   the closed epoch against that root. Reuse
    the staged changes and prepared COW subtrees whose base revisions are unchanged; otherwise retry the
    complete online operation against a fresh snapshot. Offline scans fail on a
    conflict instead of rerunning. Conditional staged revision checks are local
@@ -52,6 +55,13 @@ transaction spanning multiple independent user syscalls or a FUSE readdir cursor
 <prefix>namespace/root                 # the only mutable metadata commit register
 <prefix>namespace/pages/<uuid>         # immutable encrypted B+Tree nodes
 <prefix>namespace/objects/<key>.<uuid> # immutable encrypted logical metadata revisions
+<prefix>namespace/reservations/<uuid>  # independent batch deadlines and member lists
+<prefix>namespace/history/<uuid>       # generation deltas selected by the root
+<prefix>namespace/rc/<uuid>            # ordered reference counts
+<prefix>namespace/expiration/<uuid>    # generation-ordered retirement events
+<prefix>namespace/scans/<uuid>         # captured GC input
+<prefix>namespace/releases/<uuid>      # deferred pack release jobs
+<prefix>namespace/deletions/<uuid>     # durable deletion manifests
 <prefix>packs/<uuid>                   # immutable encrypted data records
 ```
 
@@ -68,15 +78,18 @@ Root and B+Tree pages use the volume AEAD and an HKDF-SHA256 key with filesystem
 salt and purpose `SimultaFS/v1/namespace`. AAD binds the namespace schema,
 filesystem ID, physical object name, algorithm and nonce. Canonical Postcard frames
 are `SMTFSNSE`/`SMTFSNPE` for encrypted envelopes and `SMTFSNSR`/`SMTFSNSP`
-for plaintext payloads, all version 7. Root payload contains a u64 generation,
-optional page reference, recent commit UUIDs and encrypted GC state (active/sealed history, scan checkpoint, deletion manifest, legacy worker slot, control revision and minimum accepted generation). A reference has a UUID and u32
+for plaintext payloads, all version 11. Root payload contains a u64 generation,
+optional page reference, recent commit UUIDs and encrypted GC state. This includes
+delta heads, paired RC and expiration indexes, applied generation, scan checkpoint,
+deletion manifest, control revision, closed upload epoch and GC floor.
+A reference has a UUID and u32
 encoded plaintext length. Leaves contain the canonical ciphertext for nonempty revisions up to 4 KiB;
 UUID and length remain their logical identity, even without an external object.
 Larger values and zero-length generic records use external revisions. Cache misses
 resolve embedded bytes from the exact pinned tree; they never assume a duplicate
 object exists. Preupload records compact values locally and uploads only spills.
 GC marks external objects only for external entries, while retaining all referenced
-pages from live/snapshot roots. Header v13/namespace v10 reject incompatible clients.
+pages from live/snapshot roots. Header v14/namespace v11 reject incompatible clients.
 Pages are sorted leaves of logical-key/revision pairs
 or sorted branches of first/last key bounds, child height and page references.
 Inode routes sort by stable birth-group/ID rather than hashed keys. Child ranges,
@@ -150,13 +163,12 @@ If an outcome cannot be resolved, an error is returned and the operation is not
 blindly replayed. A process crash can still leave its caller uncertain whether its
 last syscall committed; inspect the current namespace before retrying.
 
-Retired physical metadata and pack deaths enter encrypted retained-root history in
-the same root CAS as their metadata changes. [Online GC](online-gc.md) compares
-expired trees with retained/current/snapshot trees, checks pack lifetimes and reader
-registrations, and installs a resumable deletion manifest by CAS before deletion.
-Unpublished preparations require exclusive offline reachability/orphan collection.
-The offline sweep releases history/registrations and re-seeds conservative deaths
-for packs retained only by snapshots, preserving later online collection.
+A successful batch reservation precedes every immutable upload. The winning
+root publishes its exact RC delta. [Online GC](online-gc.md) compacts both
+indexes, checks generation intervals and installs a resumable manifest before
+deleting published objects. A separate orphan pass closes reservation epochs
+by root CAS and collects abandoned immutable uploads. The exclusive offline
+sweep rebuilds the indexes from a census of live and snapshot-only objects.
 
 As in previous formats, rollback protection against replay of valid older metadata
 or roots is not provided. This is an immutable metadata B+Tree, not a content-addressed
@@ -178,8 +190,8 @@ reference observed at transaction begin (T0) in the encrypted catalog. Unrelated
 root commits can rebase the catalog edit without recapturing T0; catalog changes
 still invalidate the read set and restart the operation. One root CAS publishes
 the catalog revision; capture never
-copies inodes or computes whole-volume summaries. Catalog v4 is required by header
-v11. Snapshot readers use immutable, read-only namespace views without transaction
+copies inodes or computes whole-volume summaries. Header v14 requires catalog v4. A rebased edit must still satisfy the
+GC floor with the original capture generation. Snapshot readers use immutable, read-only namespace views without transaction
 read-set growth, and cannot mutate logical metadata or physical packs.
 
 Offline GC marks all currently cataloged trees and data packs. Shared authenticated
@@ -191,15 +203,12 @@ its historical catalog entry.
 
 File fsync publishes inode, new index pages and logical retirement in one root CAS.
 Header/keyslot administration remains a separate mutable header path. Physical
-reclamation uses root-CAS deletion fences and retained histories for committed
-retirements. Offline orphan collection still requires every client, reader,
-uploader and administrator to stop. A fixed age grace period alone cannot fence
-a suspended writer. Content generations and trees, rather than heartbeat-only
-control changes, guard long scans. See [online GC](online-gc.md) for lease timing,
-clock assumptions and crash recovery.
+reclamation uses generation and upload fences. Only the full offline sweep
+requires every client, reader, uploader and administrator to stop. See
+[online GC](online-gc.md) for clock assumptions and crash recovery.
+[Subtree restore](offline-snapshots.md) runs online in bounded batches.
 
-Subtree restore retains its exclusive, single-attempt O(N) copy and staging/read
-limits. Bounded batch publication is a separate design. Whole-volume rollback is
+Whole-volume rollback is
 not implemented: it requires catalog preservation, monotonic generations/receipts
 and an incarnation fence or enforced restart policy for stale writer handles.
 Snapshots do not include dirty client buffers or add a Drive-durability barrier to

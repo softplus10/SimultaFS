@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
 use zeroize::Zeroizing;
 
+type ImportBatch = Vec<(String, Vec<u8>)>;
 type Status = Option<std::result::Result<(), Arc<Error>>>;
 pub(super) type Receipt = watch::Receiver<Status>;
 pub(super) struct RecordSnapshot {
@@ -38,10 +39,32 @@ struct Pack {
 }
 #[derive(Default)]
 pub(super) struct PackWriter {
+    // Only a private atomic import view can defer ciphertext. Its scope owns
+    // the staging budget and flushes before the transaction can be published.
+    import: Option<Mutex<ImportBatch>>,
     pending: Mutex<Option<Pack>>,
     uploading: Mutex<Vec<Receipt>>,
 }
 impl PackWriter {
+    pub(super) fn import() -> Self {
+        Self {
+            import: Some(Mutex::new(vec![])),
+            ..Default::default()
+        }
+    }
+    pub(super) async fn finish_import(&self, volume: &Volume) -> Result<()> {
+        let batch =
+            std::mem::take(&mut *self.import.as_ref().ok_or(Error::Invalid)?.lock().unwrap());
+        if !batch.is_empty() {
+            volume
+                .store
+                .namespace_store()
+                .ok_or(Error::Invalid)?
+                .put_import_batch(batch, volume.writer.parallelism)
+                .await?;
+        }
+        Ok(())
+    }
     fn fits(pack: &Pack, bytes: usize, records: usize, target: usize) -> bool {
         pack.plaintext_bytes + bytes <= target && pack.records.len() + records <= MAX_PACK_RECORDS
     }
@@ -212,6 +235,10 @@ impl PackWriter {
                     Ok::<_, Error>((encoded, memory))
                 })
                 .await??;
+                if let Some(staging) = &volume.packs.import {
+                    staging.lock().unwrap().push((name, bytes));
+                    return Ok(());
+                }
                 if volume.local_namespace().is_some()
                     && let Some(owner) = journal_owner
                 {

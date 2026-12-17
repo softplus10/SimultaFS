@@ -359,7 +359,9 @@ fn serve(mut stream: TcpStream, s: &State) -> std::io::Result<()> {
     };
     let denied_get = method == "GET" && take_key(&s.deny_get_once);
     let truncated_get = method == "GET" && take_key(&s.truncate_get_once);
-    let lost_put = if method == "PUT" {
+    // Faults aimed at a payload or inode must survive its reservation PUT.
+    let reservation = key.contains("/namespace/reservations/");
+    let lost_put = if method == "PUT" && !reservation {
         let mut rule = s.lose_put_once.lock().unwrap();
         if rule.is_some_and(|(target_inode, _)| target_inode == is_inode) {
             rule.take().map(|(_, apply)| apply)
@@ -455,6 +457,7 @@ fn serve(mut stream: TcpStream, s: &State) -> std::io::Result<()> {
             if forced
                 || (!is_inode
                     && !key.contains("/namespace/pins/")
+                    && !reservation
                     && s.deny_chunks.load(Ordering::SeqCst))
                 || (is_inode && s.deny_inode.load(Ordering::SeqCst))
             {

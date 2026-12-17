@@ -153,8 +153,8 @@ S3 request and inode-registry limits.
   Handles in one mount share an inode working state/spool, so local writes,
   truncate and metadata changes are visible across separate opens and hard links
   before fsync. Different mounts retain independent states. A chunk 404 reloads
-  the latest inode, preserving nonconflicting local changes. Data packs remain
-  stored until exclusive offline GC; cached, inline and retained snapshot bytes can remain old.
+  the latest inode, preserving nonconflicting local changes. A reclaimed detached
+  view can report ESTALE. Cached and snapshot bytes can remain old.
   Opens validate clean local states and join dirty states without losing local data.
   Attribute/entry TTL is zero except for one-second READDIRPLUS and directory
   lookup/getattr replies.
@@ -231,11 +231,12 @@ hard links and survive snapshots and remounts. Linux POSIX access ACLs participa
 in kernel permission checks. New children inherit the directory default ACL
 subject to the requested mode. Each ACL holds up to 256 entries. chmod updates
 the access mask. Mounts require POSIX_ACL and DONT_MASK kernel capabilities.
-Header v13 requires a fresh volume and compatible clients on every mount.
+Header v14 requires a fresh volume and compatible clients on every mount.
 Other xattr namespaces and fallocate are unsupported. Cross-directory rename
 uses the namespace-root transaction. Mounts support whole-file flock.
 [Online GC](online-gc.md) reclaims eligible packs and unlinked inodes after
-retention. Abandoned uploads require [offline collection](garbage-collection.md).
+retention. The reservation sweep collects abandoned uploads. Late arrivals
+can require [offline collection](garbage-collection.md).
 Link counts are not a reclamation authority after partial failures.
 Sparse holes create no data objects. Large files use the [extent/version trees](file-index.md);
 logical size is bounded by i64::MAX and each tree by 1,000,000 records.

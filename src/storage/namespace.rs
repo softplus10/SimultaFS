@@ -71,6 +71,14 @@ impl PageCache {
 type Prepared = crate::btree::Prepared<tree::Metadata>;
 #[path = "online_gc.rs"]
 mod online_gc;
+#[path = "rc.rs"]
+mod rc;
+#[path = "reservation.rs"]
+mod reservation;
+pub(crate) use rc::Checkpoint;
+#[path = "orphan_gc.rs"]
+mod orphan_gc;
+pub use orphan_gc::OrphanGcReport;
 #[path = "metadata_tree.rs"]
 mod tree;
 type Changes = BTreeMap<String, Option<Entry>>;
@@ -119,6 +127,7 @@ struct Inner {
     known_root: Mutex<Option<(Snapshot, std::time::Instant)>>,
     read_cache_ms: AtomicU64,
     read_refresh: tokio::sync::Mutex<()>,
+    reservations: reservation::Reservations,
 }
 #[derive(Clone)]
 pub struct NamespaceStore {
@@ -149,9 +158,12 @@ struct Staging {
     delete_budget: usize,
     data_deletes: BTreeMap<String, Option<String>>,
     closed: bool,
+    rc_packs: BTreeMap<[u8; 16], (i64, bool)>,
+    replay_epoch: Option<u64>,
+    rc_inodes: BTreeMap<[u8; 16], u32>,
     deaths: BTreeMap<[u8; 16], (u64, [u8; 16])>,
     unlinked: BTreeMap<[u8; 16], String>,
-    retired_snapshots: Vec<Reference>,
+    retired_snapshots: Vec<u64>,
     releases: Vec<Reference>,
 }
 pub(crate) struct Savepoint(Staging);
@@ -253,6 +265,7 @@ impl NamespaceStore {
                 known_root: Mutex::default(),
                 read_cache_ms: AtomicU64::new(0),
                 read_refresh: tokio::sync::Mutex::default(),
+                reservations: Default::default(),
             }),
         }
     }
@@ -867,6 +880,7 @@ impl NamespaceStore {
         }
         // The first CAS validates the transaction root without a preparatory GET.
         // Only a failed CAS needs a fresh root and read-set validation.
+        let publication = self.publication_guard(transaction)?;
         let mut snapshot = transaction.snapshot.clone();
         let preparation_started = std::time::Instant::now();
         let mut changes = Changes::new();
@@ -890,6 +904,7 @@ impl NamespaceStore {
                     let etag = reference.etag();
                     let logical_key = format!("{}{}", owner.inner.prefix, key);
                     uploads.spawn(async move {
+                        owner.reserve_upload(&name, &bytes).await?;
                         let uploaded = owner
                             .inner
                             .base
@@ -951,6 +966,7 @@ impl NamespaceStore {
                 snapshot = self.snapshot("maintenance").await?;
                 if snapshot.root.recent.contains(&transaction.id) {
                     self.inner.metrics.commits.fetch_add(1, Ordering::Relaxed);
+                    publication.published(self);
                     self.finish_deletes(&data_deletes).await?;
                     return Ok(true);
                 }
@@ -978,6 +994,7 @@ impl NamespaceStore {
                     snapshot = self.snapshot("maintenance").await?;
                     if snapshot.root.recent.contains(&transaction.id) {
                         self.inner.metrics.commits.fetch_add(1, Ordering::Relaxed);
+                        publication.published(self);
                         self.finish_deletes(&data_deletes).await?;
                         return Ok(true);
                     }
@@ -1000,6 +1017,9 @@ impl NamespaceStore {
                 }
                 self.inner.metrics.rebases.fetch_add(1, Ordering::Relaxed);
             }
+            // Check after resolving any previous uncertain outcome. Reusing a
+            // prepared tree after an epoch-closing CAS is unsafe.
+            publication.check(snapshot.root.gc.closed_epoch)?;
             let nodes = match self
                 .apply(
                     snapshot.root.tree.clone(),
@@ -1021,10 +1041,13 @@ impl NamespaceStore {
                 }
                 result => result?,
             };
-            let tree = self.finish_tree(nodes, &mut uploads).await?;
-            while let Some(result) = uploads.join_next().await {
-                result??;
-            }
+            // The delta depends only on the old root and frozen staging.
+            // Poll it alongside the COW flush so both may use one log,
+            // and await both results before starting the root CAS.
+            let (tree, history) = tokio::try_join!(
+                self.finish_tree(nodes, &mut uploads),
+                self.append_history(&snapshot.root, transaction),
+            )?;
             let mut recent = vec![transaction.id];
             recent.extend(
                 snapshot
@@ -1034,7 +1057,6 @@ impl NamespaceStore {
                     .copied()
                     .take(wire::RECENT_COMMITS - 1),
             );
-            let history = self.append_history(&snapshot.root, transaction).await?;
             let mut flock_leases = snapshot.root.flock_leases.clone();
             if let Some((lease, prune_through)) = flock_create {
                 flock_leases.retain(|entry| entry.expires > prune_through);
@@ -1080,6 +1102,7 @@ impl NamespaceStore {
                 Ok(PutResult::Applied(etag)) => {
                     self.remember_root(Snapshot { root, etag }, checked_at);
                     self.inner.metrics.commits.fetch_add(1, Ordering::Relaxed);
+                    publication.published(self);
                     self.finish_deletes(&data_deletes).await?;
                     return Ok(true);
                 }
@@ -1096,6 +1119,7 @@ impl NamespaceStore {
                         .is_ok_and(|s| s.root.recent.contains(&transaction.id))
                     {
                         self.inner.metrics.commits.fetch_add(1, Ordering::Relaxed);
+                        publication.published(self);
                         self.finish_deletes(&data_deletes).await?;
                         return Ok(true);
                     }
@@ -1121,6 +1145,9 @@ impl NamespaceStore {
         expected: Option<&str>,
     ) -> Result<PutResult> {
         if self.direct(key) {
+            if key != format!("{}header", self.inner.prefix) {
+                return self.put_pack(key, bytes, expected).await;
+            }
             return self.inner.base.put(key, bytes, expected).await;
         }
         let transaction = self.begin().await?;
@@ -1147,18 +1174,7 @@ impl NamespaceStore {
         if expected.is_some_and(|etag| etag != snapshot.etag) {
             return Err("namespace changed before offline sweep".into());
         }
-        if snapshot.root.gc.history.is_some()
-            || snapshot.root.gc.pending.is_some()
-            || !snapshot.root.gc.archives.is_empty()
-            || snapshot.root.gc.scanning.is_some()
-        {
-            self.discard_history_offline().await?;
-            snapshot = self.snapshot("maintenance").await?;
-        }
         let mut marked = BTreeSet::from([self.root_key()]);
-        for (reference, _) in self.gc_history(&snapshot.root, usize::MAX).await? {
-            marked.insert(self.gc_key("history", &reference));
-        }
         let mut trees: Vec<_> = snapshot.root.tree.clone().into_iter().collect();
         trees.extend_from_slice(roots);
         let mut visited = BTreeMap::new();
@@ -1207,6 +1223,26 @@ impl NamespaceStore {
                 }
             }
         }
+        // Check every supplied root before writing a replacement checkpoint.
+        if snapshot.root.gc.history.is_some()
+            || snapshot.root.gc.pending.is_some()
+            || !snapshot.root.gc.archives.is_empty()
+            || snapshot.root.gc.scanning.is_some()
+        {
+            self.discard_history_offline(snapshot.root.clone(), snapshot.etag.clone(), &marked)
+                .await?;
+            let fresh = self.snapshot("maintenance").await?;
+            if fresh.root.generation != snapshot.root.generation
+                || fresh.root.tree != snapshot.root.tree
+            {
+                return Err("namespace changed during offline sweep".into());
+            }
+            snapshot = fresh;
+        }
+        let index = self.read_indexes(&snapshot.root, usize::MAX).await?;
+        marked.extend(index.pages);
+        self.mark_releases(index.events, &mut marked, usize::MAX)
+            .await?;
         // Finish the complete inventory on disk before deleting anything.
         // Offset-based continuation tokens are invalidated by removals mid-scan.
         let mut token = None;
@@ -1602,7 +1638,7 @@ impl ObjectStore for NamespaceStore {
         bytes: Vec<u8>,
         expected: Option<&'a str>,
     ) -> BoxFuture<'a, Result<PutResult>> {
-        self.inner.base.put_data(key, bytes, expected)
+        Box::pin(self.put_pack(key, bytes, expected))
     }
     fn head_etag<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<String>> {
         Box::pin(async move {
@@ -1674,6 +1710,27 @@ impl ObjectStore for NamespaceStore {
     }
 }
 impl ObjectStore for Transaction {
+    fn rc_pack(&self, id: [u8; 16], delta: i64, fresh: bool) -> Result<()> {
+        let mut stage = self.stage.lock().unwrap();
+        if stage.closed || id == [0; 16] || !matches!(delta, -1 | 1) || (fresh && delta != 1) {
+            return Err("invalid pack change".into());
+        }
+        let change = stage.rc_packs.entry(id).or_default();
+        if fresh && change.1 {
+            return Err("duplicate pack birth".into());
+        }
+        change.0 = change.0.checked_add(delta).ok_or("pack delta overflow")?;
+        change.1 |= fresh;
+        Ok(())
+    }
+    fn rc_inode(&self, id: [u8; 16], count: u32) -> Result<()> {
+        let mut stage = self.stage.lock().unwrap();
+        if stage.closed || id == [0; 16] {
+            return Err("invalid inode count".into());
+        }
+        stage.rc_inodes.insert(id, count);
+        Ok(())
+    }
     fn flock_lease(&self, session: [u8; 16]) -> Result<Option<u64>> {
         let expires = flock_lease(&self.snapshot.root.flock_leases, session);
         self.stage
@@ -1706,12 +1763,12 @@ impl ObjectStore for Transaction {
             snapshot: self.snapshot.clone(),
         }))
     }
-    fn retire_snapshot_tree(&self, tree: Reference) -> Result<()> {
+    fn retire_snapshot_tree(&self, generation: u64) -> Result<()> {
         let mut stage = self.stage.lock().unwrap();
         if stage.closed || stage.retired_snapshots.len() >= crate::format::gc::MAX_ITEMS {
             return Err("snapshot retirement limit/closed transaction".into());
         }
-        stage.retired_snapshots.push(tree);
+        stage.retired_snapshots.push(generation);
         Ok(())
     }
     fn capture_generation(&self) -> Option<u64> {
@@ -1827,7 +1884,7 @@ impl ObjectStore for Transaction {
         bytes: Vec<u8>,
         expected: Option<&'a str>,
     ) -> BoxFuture<'a, Result<PutResult>> {
-        self.owner.inner.base.put_data(key, bytes, expected)
+        Box::pin(self.owner.put_pack(key, bytes, expected))
     }
     fn head_etag<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<String>> {
         Box::pin(async move {
@@ -2083,6 +2140,7 @@ impl ObjectStore for Preupload {
                 let cached_etag = etag.clone();
                 let mut uploads = self.uploads.lock().await;
                 uploads.spawn(async move {
+                    let epoch = owner.reserve_upload(&name, &upload).await?;
                     let uploaded = owner
                         .inner
                         .base
@@ -2096,6 +2154,7 @@ impl ObjectStore for Preupload {
                         })?;
                     match uploaded {
                         PutResult::Applied(_) => {
+                            owner.record_grant(name.clone(), epoch)?;
                             owner
                                 .inner
                                 .values
@@ -2139,7 +2198,7 @@ impl ObjectStore for Preupload {
         bytes: Vec<u8>,
         expected: Option<&'a str>,
     ) -> BoxFuture<'a, Result<PutResult>> {
-        self.owner.inner.base.put_data(key, bytes, expected)
+        Box::pin(self.owner.put_pack(key, bytes, expected))
     }
     fn head_etag<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<String>> {
         Box::pin(async move {
