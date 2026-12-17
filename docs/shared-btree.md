@@ -1,21 +1,21 @@
 # Shared immutable B+Tree
 
-Directory names, file extents/version ranges and the global metadata map use
+Directory names, file extents/version ranges, reference counts and the global metadata map use
 `src/btree.rs` for page packing, batched path-copy edits, selective neighbor
 merges, empty-node removal and root collapse. Each tree keeps its own records,
 authenticated child summaries, codec, naming key and encryption owner.
 
-Header v17 requires namespace v14 and directory page v2. Earlier headers are
-rejected. These changes target fresh experimental volumes; there is no in-place
-migration. Header v17 requires inode v16. File-index page v5, directory root v2 and snapshot catalog
-v4 retain their encodings. The existing Drive volume is not converted.
+Header v17 requires namespace v14, directory page v2 and inode v16.
+Earlier headers are rejected. File-index page v5, directory root v2 and
+snapshot catalog v4 retain their encodings. Existing v17 volumes with an
+older RC checkpoint require an [offline rebuild](online-gc.md#upgrading-an-existing-radix-checkpoint).
 
 ## Common policy
 
 - The wire format allows at most 128 items and 64 KiB per page. The packer
   measures each item's Postcard size and reserves 32 bytes for framing/vector
   overhead. `Spec::PACKING` selects writer sizes within those shared bounds.
-- Namespace pages target 128 items / 24 KiB; file-index pages retain their
+- RC and namespace pages target 128 items / 24 KiB. File-index pages retain their
   128-item / 16 KiB target. Directory pages target 96 items / 4,032 plaintext
   bytes, reserving 64 bytes below the namespace's
   4 KiB embedded-ciphertext limit for the owning inode's chunk encryption.
@@ -59,6 +59,20 @@ The memo retains its 4,096-entry ceiling and an estimated 16 MiB budget, includi
 an allowance for decoded pages and plaintext. It never becomes a second
 publication cache.
 
+## Streaming bulk construction
+
+`Engine::build_sorted` accepts a fallible iterator in strictly increasing
+key order. It packs one leaf at a time, staging each completed page and
+passing only its summary to the next level. It flushes the final partial
+groups from the bottom up and elides a singleton at the root. The vector
+entry point uses the same builder. Working space in the builder scales
+with height and group size. Adapters separately own upload and cache budgets.
+
+A late ordering, cursor or upload error leaves the old published root intact.
+Adapters must drain successful staging before publication and keep abandoned
+physical uploads covered by reservations. The RC adapter also reports
+retired page addresses from incremental edits to the existing GC protocol.
+
 ## Publication and reclamation
 
 The engine stages pages but cannot publish a filesystem root. Directory/file
@@ -77,7 +91,7 @@ packs online.
 Core tests compare multi-level edits/deletes with a map, preserve a pinned old
 root, exercise byte/count packing, reject failed exact preconditions and invalid
 memo summaries, and inject upload failure. Existing namespace, directory,
-file-index, snapshot, fsck and GC regressions exercise the three adapters.
+file-index, snapshot, fsck and GC regressions exercise the adapters.
 
 `examples/btree_bench.rs` runs the same API workloads against each executable.
 `scripts/bench-btree.py` starts a fresh loopback MinIO for every run, interleaves

@@ -149,7 +149,7 @@ multiply the number of snapshots. A delayed release records the generation
 that removed the edge. The last logical loss across owners determines death.
 
 Live entries and snapshot-only entries occupy separate trees. The fold
-loads touched hash paths from both. A snapshot drop also scans all pinned
+loads touched key ranges from both. A snapshot drop also scans all pinned
 entries. A first zero with surviving pins moves from the live tree to the
 snapshot-only tree. A final drop removes it. Both path copies form one
 proposal, so a reader never observes half a move.
@@ -189,16 +189,27 @@ Other members can proceed. Authentication and transport errors abort the pass.
 - For ordinary objects, consult the checkpoint plus winning delta suffix. Hand
   off **both positive and zero** entries to used-object GC. Only an untracked,
   owned key can be an orphan. A missing delta or unreadable tree aborts deletion.
-- For GC metadata, traverse both published RC trees once per orphan pass
-  and mark the required delta suffix and release jobs. Snapshots retain
-  namespace trees only. RC pages never count themselves. The RC tree
-  routes on successive SHA-256 nibbles of tagged identities. Branches have
-  up to 16 children and leaves hold up to 128 entries. Ordinary compaction
-  reads touched paths and rewrites only changed pages. A drop scans only
-  the snapshot-only partition in addition to the paths needed by the delta.
-  Orphan marking fetches up to eight pages concurrently and retains counts
-  only for candidates and rows needed to replay the suffix. It retains the
-  page names for reachability. Exclusive rebuilds still use a full census.
+- For control records, mark the required delta suffix and release jobs.
+  Snapshots retain namespace trees only. RC pages never count themselves.
+  Before uploading an RC page, the writer reserves its physical key,
+  ciphertext length and digest together with its partition and first key.
+  It obtains the latter two from the completed local page. Only an empty
+  live root can lack a first key.
+- Each authenticated branch lists ordered, disjoint inclusive child bounds,
+  heights, partitions and addresses. A reachable immutable page lies on the
+  search path for its own first key, including after a root collapse.
+  Replacement pages get fresh addresses. Orphan GC always marks both roots,
+  then visits the union of ranges covering logged first keys in their
+  respective partitions and candidate or changed identities in both trees.
+  It compares physical keys at every visited height. Multiple keys share
+  ancestor reads. A v1 RC reservation triggers a full walk. Ordinary v1
+  members do not require this fallback.
+- Before deleting an unmarked RC candidate, verify its length and digest,
+  authenticate its ciphertext under the reserved name, then compare its
+  actual partition and first key to the log. A disagreement aborts deletion.
+  A missing required child or invalid child summary aborts the pass.
+  A dense set of candidates can still visit the entire index. Snapshot
+  drops during used-object GC still scan the snapshot-only tree.
 - A reachable control page or delta transfers to the published retirement
   protocol. Its log can go away. Unpublished pages from a failed compaction
   remain unmarked candidates. Queue pages written in the open epoch keep
