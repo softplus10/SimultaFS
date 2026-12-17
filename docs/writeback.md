@@ -144,8 +144,8 @@ append size changes and conservative resize conflicts return EAGAIN.
 An unmergeable stale inode ETag returns `EAGAIN`. Other I/O/encryption failures reach FUSE as
 errors. A failed operation can leave orphan objects, and a transport failure can
 have an ambiguous server-side outcome. No rollback or successful-notification
-claim is inferred from an error. The existing exact-byte PUT readback resolves
-some ambiguous requests; it is not a crash-recovery protocol.
+claim is inferred from an error. A lost immutable PUT reply requires a new
+physical name on retry. A namespace CAS can be resolved by its history receipt.
 
 ## Close and shutdown
 
@@ -284,11 +284,9 @@ upload errors and a missing chunk in the current committed version. Real MinIO
 checks exercise old snapshots and explicit clean-open refresh; the three-mount
 runner verifies retained snapshot reads and adoption of the latest inode on open.
 
-Transport fault tests also cover a lost chunk PUT response resolved by exact
-readback, a connection dropped before chunk publication with a successful retry,
-a lost inode PUT response confirmed by readback, an applied inode PUT whose
-failed readback leaves an explicitly ambiguous error while preserving data packs,
-and a truncated chunk download that never enters the plaintext cache.
+Transport tests cover lost or unapplied pack and revision PUTs, retries under
+fresh names, preservation of committed data and a truncated download that
+never enters the plaintext cache.
 
 Mounted local-sharing checks cover pre-fsync reads/stat/resize through separate
 opens and hard-link aliases, independent FD flags/offsets and dup offsets,

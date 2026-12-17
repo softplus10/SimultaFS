@@ -4,7 +4,7 @@ Current inode and chunk schemas; previous inode v1–v15 are rejected. Inode v16
 IDs/keys in encrypted extent metadata so clones never retain a future-write key.
 It retains UUID packs, authenticated slice extents,
 encrypted file extent/version trees, sparse holes, link counts, symbolic links,
-numeric POSIX metadata. Header is v16 and publication uses the [atomic namespace](atomic-namespace.md).
+numeric POSIX metadata. Header is v17 and publication uses the [atomic namespace](atomic-namespace.md).
 Code lives in `src/format/{header,inode,data_chunk}.rs`. The
 [S3/FUSE layer](s3-fuse.md) implements inline directory entries, conditional
 object publication and basic POSIX metadata. Multi-object metadata changes commit through one root CAS.
@@ -113,7 +113,7 @@ logical range. Adjacent slices of one record with contiguous source offsets merg
 ## Complete object hierarchy
 
 ```text
-Volume header (v16)
+Volume header (v17)
 ├── filesystem_id, keyslots -> master key
 └── encrypted config -> root_inode, global naming config
     └── immutable inode revision (v16; mapped through namespace root CAS)
@@ -137,7 +137,7 @@ Data pack: independently encrypted records, each nonce | ciphertext | tag
 Directory payload: name -> child inode id/kind (inline or directory index)
 ```
 
-The v16 header requires namespace v12 with canonical embedded revisions and GC state;
+The v17 header requires namespace v13 with canonical embedded revisions and GC state;
 directory payload encodings are unchanged. Inode v1–v15 and file-index pages
 v1–v4 are rejected. Existing volumes require explicit offline conversion,
 recreation, or export/import using separate old and new clients. The filesystem

@@ -13,10 +13,10 @@ Neither job can infer ownership from age or a successful PUT alone.
 
 1. Finalize the batch of new immutable objects and allocate their physical names.
    PUT **one** independent, create-only, authenticated and encrypted log containing
-   an upload deadline (the epoch, in Unix seconds) and a list of keys, sizes
-   and SHA-256 ciphertext digests. A fresh UUID names the log. The first
-   ready writer schedules a flush after one scheduler yield. At most 128
-   members share one log. The default window is one hour. Include
+   the current epoch and a list of keys, sizes and SHA-256 ciphertext
+   digests. The log path contains the encrypted epoch group and a fresh
+   UUID. The first ready writer schedules a flush after one scheduler yield.
+   At most 128 members from one epoch share a log. Include
    packs, external revisions, COW pages, RC deltas and GC tree pages as applicable.
    Embedded revisions have no separate physical key. Both mutable registers and the
    reservation itself need no reservation.
@@ -30,8 +30,10 @@ Neither job can infer ownership from age or a successful PUT alone.
    committed, abandoned and never-uploaded members. A commit receipt for one
    member cannot release the entire log.
 
-Use a monotonically increasing closed-through epoch in the root. After the upload
-deadline, orphan GC closes the epoch by root CAS **before** deciding what was
+R stores one monotonically increasing `current_epoch`, starting at 1.
+Every smaller epoch is closed. Used-object GC increments this value when
+capturing its scan. A standalone orphan pass can advance the epoch after
+one hour. Both use a root CAS **before** deciding what was
 abandoned. A writer that wins first is reflected in the root GC must read.
 If GC wins first, the old ETag fails. Every attempt, including a rebase, checks
 the epoch of each proposed first publication against its CAS base. Discard
@@ -50,7 +52,7 @@ ordering of log, members and root.
 ## Publication and compaction
 
 The namespace register R names the delta head, GC floor, active scan and
-closed epoch. A separate register G names both RC trees and the pending deletion
+current epoch. A separate register G names both RC trees and the pending deletion
 queue. Its generations satisfy `cleaned <= applied <= floor <= current`. Each winning delta identifies its root
 generation and predecessor. Two contenders for the same generation can produce
 different objects. Follow only the chain selected by the root. Account for every
@@ -78,18 +80,35 @@ tree. A stale handle, an upload receipt or a missing RC entry cannot prove birth
 A shared pack gets one birth. The pack writer groups records for one inode.
 Its first publication consumes the upload receipt. Another inode can share
 the pack only on evidence of a live owner. On removal of the last owner, an
-empty OCC row blocks sharing until physical deletion. The encrypted local WAL uses [durable reservations](../encrypted-writeback.md)
-for its replayable packs and external revisions. These keys cannot be
-safely renewed once a timed collector has selected them for deletion.
+empty OCC row blocks sharing until physical deletion. The [encrypted local WAL](../encrypted-writeback.md)
+binds its pending payloads at remote flush.
 
-Allocate fresh IDs without recycling. Create-only PUT detects a key that still
-exists. Once deleted, the key no longer records its past. Non-reuse of random
-identities is an assumption. Orphan GC compares size and ciphertext digest
-before deleting untracked members. A failed create-only PUT must never authorize
-deletion of another owner's bytes. Log and GC record collisions allocate new IDs.
-Page and revision conflicts fail preparation. A failed pack upload invalidates
-its pieces. An explicit retry prepares a new ID and reseals records because
-the physical key is part of the authenticated data.
+## Epoch-qualified addresses
+
+Derive separate name-encryption and nonce keys from the master-protected
+namespace secret with HKDF-SHA256 and the filesystem ID. Encode a kind byte,
+big-endian u64 epoch and 16-byte ID. The first 12 bytes of the keyed HMAC-SHA256
+of that input form the deterministic nonce. AES-256-GCM-SIV authenticates the
+input with AAD `SimultaFS/name/v1`. Encode nonce and ciphertext as lowercase
+hex, splitting off the first two pairs as directories. Decoding verifies
+the canonical spelling and path type. A nonce collision alone cannot alias two
+addresses because the entire authenticated message must decode to one tuple.
+The backend can distinguish the [prefixes](../atomic-namespace.md), group logs
+from one epoch and observe sizes and access patterns.
+
+Normal pack IDs fit existing 16-byte extents by using a u32 epoch and 96
+random bits. Epoch exhaustion stops advancement. Zero is reserved for WAL
+logical bindings. Namespace and GC records carry their epoch separately.
+Direct pack record AAD uses its physical name. WAL data uses a stable logical
+key and every spill attempt can choose a new physical address.
+
+A reservation proves intent only. Two writers can reserve the same address,
+but only a successful create-only PUT can grant first publication. Never
+adopt a conflicting object, even on byte equality. Retry log and control
+collisions with fresh IDs. Other collisions can fail preparation. The
+successful history creation identifies an attempted root CAS in its receipt
+window. After closure no new first publication is legal in that epoch.
+Repeating a stale DELETE cannot touch the same UUID in another epoch.
 
 ## Used-object GC and snapshots
 
@@ -137,9 +156,9 @@ and publication, without promising indefinite reader lifetime.
 
 ## Orphan GC and RC pages
 
-Finish listing first, close expired epochs, then read a consistent root.
-Defer under a scan or pending queue. Before deletion, verify that the
-closed epoch still covers the candidates and the GC revision is unchanged.
+Capture R after epoch closure. Defer under a scan or pending queue. List
+reservations and authenticate the epoch group before reading any log. Before
+deletion verify that the current epoch and GC revision are unchanged.
 Ordinary commits can advance the namespace ETag. The epoch fence prevents
 new first publications of expired keys. Later sharing requires an existing
 positive source that was already protected at capture. An active scan or
@@ -160,11 +179,10 @@ Other members can proceed. Authentication and transport errors abort the pass.
   Orphan marking fetches up to eight pages concurrently and retains counts
   only for candidates and rows needed to replay the suffix. It retains the
   page names for reachability. Exclusive rebuilds still use a full census.
-- Retain the log for a marked GC page or delta until it is superseded and
-  deleted, unless a separate durable retirement record takes responsibility.
-  Dropping the last log while a control page is live would lose its future
-  cleanup candidate. Unpublished pages from a failed compaction are ordinary
-  unmarked candidates.
+- A reachable control page or delta transfers to the published retirement
+  protocol. Its log can go away. Unpublished pages from a failed compaction
+  remain unmarked candidates. Queue pages written in the open epoch keep
+  their logs and are eligible after closure and queue acknowledgment.
 - Delete owned orphans and confirm absence, including members never uploaded.
   After a partial failure keep the log and retry idempotently. Delete the log
   only when **every** member is confirmed absent or durably handed off. Finish
@@ -173,27 +191,18 @@ Other members can proceed. Authentication and transport errors abort the pass.
 ## Request budget
 
 For `B` actual upload batches, add `B` log PUTs and eventually `B` log DELETEs.
-Each batch adds one ordered PUT before its payloads. A full scan of `N` pending
-logs needs `N` GETs and about `ceil(N / 1000)` LISTs with full pages (at least
-one LIST). Decoding work scales with the total number of member keys. This
-excludes delta and tree I/O, object checks, deletion and retries.
+Each batch adds one ordered PUT before its payloads. For `N` listed logs
+and `C` closed logs a scan costs about `ceil(N / 1000)` LISTs (at least one)
+and `C` log GETs. Current groups are skipped before GET. The default
+100,000-member budget covers decoded closed members. A completed scan
+records `cleaned_epoch` in G. Late logs below this watermark remain eligible
+on subsequent passes. A watermark never authorizes a write or a deletion.
 
-At a steady rate of `r` batches per second, upload window `D` seconds and scan
-period `T` seconds, expect roughly `r × (D + T)` pending logs just before GC,
-plus any backlog. Only `r × T` newly expire per pass.
-At one batch per second, a one-hour deadline and ten-minute GC period, a
-steady-state scan sees about 4,200 logs (five full-or-partial LISTs and 4,200
-GETs) if each expires and clears on its first eligible pass. Only 600 are newly
-eligible. A future epoch prefix could avoid reading open batches. Today the
-collector authenticates all listed reservations. Long-lived
-control pages and failed cleanup add to the backlog.
-
-With the default 300-second schedule and the same write rate, that estimate
-is 3,900 GETs and four LISTs per scan. The default 100,000-member budget
-applies to **all** scanned members, including open reservations. Even without
-a backlog, 26 new members per second over 3,900 seconds exceeds this budget.
-Increase the limit for busy volumes. A scan that exceeds the limit fails
-closed and will need sufficient budget on a subsequent run.
+At one batch per second and one successful scan every 300 seconds, about
+300 new logs close per scan. With no backlog and a short scan, that is one
+LIST and 300 log GETs, plus the cost of checking candidates, reading both RC
+trees and the delta suffix, and deleting objects. This is a request estimate,
+not a latency measurement.
 
 ### Local MinIO measurements
 
@@ -220,4 +229,4 @@ other ready uploads differently across runs. Serial commits offer fewer
 opportunities to batch. These local timings exclude remote network latency,
 the work to authenticate expired candidates and index traversal.
 
-Run `scripts/check-gc-tla.sh` for the five bounded models and negative controls.
+Run `scripts/check-gc-tla.sh` for the seven bounded models and negative controls.

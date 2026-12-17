@@ -1,6 +1,6 @@
 # Online garbage collection
 
-Header v16 and namespace v12 require fresh volumes. All clients must use the
+Header v17 and namespace v13 require fresh volumes. All clients must use the
 new protocol. Inode v16, file-index v5 and snapshot catalog v4 are unchanged.
 The GC state and the namespace AEAD version have changed. No in-place upgrade
 or changes to existing Drive volumes are included.
@@ -28,8 +28,8 @@ Only committed remote state participates. A shared last-collection timestamp
 suppresses redundant polls. Use `format --gc-interval-seconds N
 --gc-retention-seconds N --gc-max-objects N` to set the encrypted policy.
 An interval of zero disables automatic collection. Default retention is 24
-hours. The ordinary upload window is one hour. WAL holds survive until
-acknowledgment. Inspect policy with `inspect --verify`. To change policy stop all mounts and collectors,
+hours. Each used-object scan advances the upload epoch. Standalone orphan
+collection can advance it after one hour. WAL publication reserves at flush. Inspect policy with `inspect --verify`. To change policy stop all mounts and collectors,
 run `set-gc-policy --offline` with the selected `--interval-seconds`,
 `--retention-seconds` or `--max-objects`, and remount.
 
@@ -49,12 +49,12 @@ pass. Use offline inspection for a full inventory.
    authenticated log PUT must succeed before any member PUT starts. A
    failed root CAS can leave an entire batch or just some members unused.
 2. Each content root CAS publishes one encrypted RC delta under
-   `namespace/history/`. A record stores the preceding generation and tree,
+   `namespace/data/`. A record stores the preceding generation and tree,
    predecessor, pack gains and losses, final inode link counts, snapshot
    releases and deferred jobs. The delta takes effect at the **next**
    generation. Control-only CAS updates leave the content clock unchanged.
 3. A namespace CAS raises the snapshot floor to the captured generation and
-   records a durable scan. The scan fixes the catalog, tree and delta head.
+   advances the upload epoch and records a durable scan. The scan fixes the catalog, tree and delta head.
    Writers can append during GC. A rebased snapshot must still satisfy the
    floor using its original source generation.
 4. Starting at the GC register's applied generation, process deltas through
@@ -69,13 +69,13 @@ pass. Use offline inspection for a full inventory.
    unpinned dead pack against its exact retirement token. Restore copies
    retired records under new identities and can share verified live packs.
 6. The `namespace/gc-root` CAS publishes both COW RC roots, applied
-   generation, scan ID and queue of exact physical keys together. Close the
+   generation, orphan cleanup progress, scan ID and queue of exact physical keys together. Close the
    matching scan in the namespace register. Any collector can resume this
    step. Drain the queue idempotently and advance the cleaned generation
    by CAS after all deletions succeed.
-7. Orphan GC closes elapsed upload epochs by namespace CAS. It marks the
+7. Orphan GC lists logs and reads only cohorts below `current_epoch`. It marks the
    live and snapshot-only trees and unconsumed suffix. It checks the
-   closed epoch, active scan, GC revision and pending queue. Ordinary content
+   current epoch, active scan, GC revision and pending queue. Ordinary content
    commits can continue. Mismatched members and their logs remain available
    for inspection while other candidates proceed.
 
@@ -88,7 +88,7 @@ Open handles and frozen views do not register distributed pins. Live reads
 can retry against the current version. A detached reader or reclaimed open
 unlinked file can report `ESTALE`. A materialized mapping uses its local spool.
 An ordinary upload whose epoch has closed can also fail as stale.
-See [WAL recovery](encrypted-writeback.md) for durable upload holds.
+See [WAL recovery](encrypted-writeback.md) for rebinding pending writes to a new epoch.
 
 A PUT arriving **after** a sweep has confirmed absence and removed the log
 can leak an object. No late-PUT rescan is attempted. Use [exclusive offline
@@ -100,7 +100,7 @@ a reservation is still open. Stop all clients for the entire offline run. If it 
 offline sweep before resuming clients. Repairs to the sharing table can
 precede the final checkpoint CAS.
 
-The protocol assumes unique immutable keys, consistent conditional root PUTs
+The protocol requires create-only immutable PUTs, consistent conditional root PUTs
 and durable visibility at the endpoint acknowledging each write. Gateway
 writeback may acknowledge the local cache before remote persistence. These
 checks add no remote flush guarantee. Bucket version history and unfinished

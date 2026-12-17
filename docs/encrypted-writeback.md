@@ -3,7 +3,7 @@
 The optional client disk queue acknowledges eligible local changes after an
 encrypted, FULL-synchronous SQLite WAL commit. Namespace publication runs in the
 background through the existing root CAS. This is separate from the gateway's
-cache. Header v16 requires inode v16 and namespace v12. Journal protocol 3
+cache. Header v17 requires inode v16 and namespace v13. Journal protocol 4
 stores the inputs needed to regenerate deferred release pages. Drain the
 previous client before exporting an older volume. Start with a fresh queue.
 
@@ -91,36 +91,34 @@ stores the last processed namespace sequence in the same root CAS. This is a
 reserved logical namespace, not an independent mutable root. Together these
 receipts prevent duplicate replay after a remote commit followed by a lost local
 acknowledgement. Pending encrypted data objects remain until their namespace
-publication is known; restart can reupload missing prepared objects with the same
-UUID and verify bytes on an existing-object response. Completed entries are
-removed: the queue is not a retained read cache or backup.
+publication is known. Completed entries are removed. The queue is neither a
+retained read cache nor a backup.
 
 For rclone writeback, publication means the S3 gateway acknowledged the root. It
 does not establish that Drive has flushed it or upgrade gateway power-loss
 semantics. Remote object durability remains part of the S3 contract.
 
-## Durable upload reservations
+## Reservation at remote flush
 
-A cached WAL pack or external metadata revision gets a dedicated encrypted
-reservation before its first PUT. Its immutable UUID identifies the hold.
-The reserved epoch value `u64::MAX` keeps a pending member protected across
-ordinary epoch closure, including a mount shutdown longer than one hour.
-The client checks the reservation and any existing ciphertext on retry.
-Deferred release jobs get fresh physical names from the saved job contents.
+Local admission stores encrypted bytes and stable logical pack IDs in SQLite.
+It needs no remote reservation. Before replay the worker checks the remote
+sequence ledger. For each uncovered record it stages the encrypted pack under
+a create-only logical namespace key. The binding, inode changes and sequence
+become visible together at the namespace CAS. Small values can be embedded.
+Larger values and external metadata revisions receive fresh physical addresses
+in the publication epoch and join the regular reservation batches.
 
-Once the remote ledger covers the sequence, the client reads each hold
-and conditionally changes its epoch to the current time. This happens before
-the local acknowledgment. This includes superseded packs belonging to
-the same receipt. Rebase can also release discarded private uploads after
-checkpointing their replacement. Another mount can collect unused members and retire the logs. The extra GET and conditional PUT per hold are
-specific to this path. Ordinary writes retain the timed batch protocol.
+If a competing collector closes the epoch first, replay can stage the same
+ciphertext again under a fresh physical address. Record AAD binds the stable
+logical pack key, so retries do not re-encrypt the file. If the worker loses
+the CAS response, the ledger distinguishes a committed record from an abandoned
+attempt. A disconnected client leaves no permanent remote hold. Losing the
+only copy of an unflushed queue still loses the unpublished data.
 
-After a crash before namespace admission, the original dirty intent still
-contains the data patches. On reopening the queue, the client releases
-unadmitted preparations that are absent from pending records. Keep the
-queue until recovery finishes. If a client and its queue are permanently
-lost, outstanding holds can persist until an exclusive offline sweep.
-That sweep requires all recoverable queues to be drained first.
+A sealed dead pack first loses its logical binding by a checked namespace CAS
+under the pending GC manifest. A later metadata delta retires its spill. A
+stalled worker must still see the same pending manifest after reading its CAS
+base and may not rebase that deletion.
 
 ## Recovery and conflicts
 

@@ -1,4 +1,4 @@
-> Reservation GC test branch. See [the design and measured cost](docs/design/reservation-gc.md), [the common engine](docs/shared-btree.md), [packing/embedding tuning](docs/benchmarks/btree-policy-tuning-2026-12-10.md), [16 KiB namespace comparison](docs/benchmarks/btree-namespace-16k-2026-12-10.md), [initial comparison](docs/benchmarks/shared-btree-2026-12-10.md) and [clustered inode architecture](docs/design/clustered-inode-table.md). Header v16 requires fresh experimental volumes. This format is not deployed to the existing Drive volume.
+> Reservation GC test branch. See [the design and measured cost](docs/design/reservation-gc.md), [the common engine](docs/shared-btree.md), [packing/embedding tuning](docs/benchmarks/btree-policy-tuning-2026-12-10.md), [16 KiB namespace comparison](docs/benchmarks/btree-namespace-16k-2026-12-10.md), [initial comparison](docs/benchmarks/shared-btree-2026-12-10.md) and [clustered inode architecture](docs/design/clustered-inode-table.md). Header v17 requires fresh experimental volumes. This format is not deployed to the existing Drive volume.
 
 # SimultaFS
 
@@ -171,7 +171,7 @@ compatibility requires running `s3 check` with that provider's endpoint and cred
 
 ## Object formats and encryption
 
-- [Header v16](docs/header-format.md): password keyslots, protected root inode ID
+- [Header v17](docs/header-format.md): password keyslots, protected root inode ID
   and filesystem-wide inode naming configuration.
 - [Inode v16/UUID data packs](docs/object-format.md): wrapped per-inode key, common
   inode/data encryption profile, inline data or partial-record slice extents.
@@ -198,16 +198,16 @@ not received a security audit.
 
 The current storage schema intentionally breaks compatibility with previous volumes:
 
-- Header `SMTFSHDR` / `SMTFSCFG` v16 ([header-format.md](docs/header-format.md))
+- Header `SMTFSHDR` / `SMTFSCFG` v17 ([header-format.md](docs/header-format.md))
 - Inode `SMTFSINO` / `SMTFSINB` v16 and data-chunk / pack-record v2 ([object-format.md](docs/object-format.md), [data-packs.md](docs/data-packs.md))
 - Directory payload `SMTFSDIR` v1/v2 and directory page `SMTFSDPG` v2 ([directory-index.md](docs/directory-index.md))
-- Namespace root/B+Tree pages v12 ([atomic-namespace.md](docs/atomic-namespace.md))
+- Namespace root/B+Tree pages v13 ([atomic-namespace.md](docs/atomic-namespace.md))
 - File index page `SMTFSFPG` v5 ([file-index.md](docs/file-index.md))
 - Snapshot catalog `SMTFSSCT` / `SMTFSSCO` v4 ([offline-snapshots.md](docs/offline-snapshots.md))
 
 Filenames are fixed as UTF-8 (1–255 bytes) and inode kinds are fixed to regular
 files, directories and symlinks (no FIFO/socket/device `mknod` kinds). Earlier
-experimental versions (header v1–v15, inode v1–v15, namespace v1–v11,
+experimental versions (header v1–v16, inode v1–v15, namespace v1–v12,
 file-index v1–v4, snapshot catalog v1–v3) remain rejected. Future format additions should prefer
 forward-compatible `Extension` records, new algorithm IDs, versioned frames or
 separate reserved object namespaces, and any breaking version bump requires a
@@ -289,7 +289,7 @@ Rename, rmdir, hard links, symlinks and object-free sparse ranges are implemente
 Whole-file [COW clones](docs/copy-on-write.md) use `simultafs clone SOURCE DESTINATION`
 within one volume, reusing committed data records with private inode keys/index pages.
 Cross-directory rename, mkdir and link-count changes commit atomically through the
-[namespace root CAS](docs/atomic-namespace.md). Header v16/inode v16 are a breaking
+[namespace root CAS](docs/atomic-namespace.md). Header v17/inode v16 are a breaking
 format change: recreate a fresh volume or export/import with separate old/new clients.
 Online orphan collection uses encrypted upload reservations.
 
