@@ -1,7 +1,7 @@
 //! Exercise the real CLI, SDK endpoint routing and SigV4 signing against local HTTP.
 //! No cloud credentials or external S3 service are required.
 
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::process::Command;
 use std::thread;
@@ -12,6 +12,10 @@ fn run_check(status: &str) -> (std::process::Output, String) {
 }
 
 fn run_checks(statuses: &[&str]) -> (std::process::Output, String) {
+    run_s3("check", statuses)
+}
+
+fn run_s3(command: &str, statuses: &[&str]) -> (std::process::Output, String) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
@@ -33,23 +37,28 @@ fn run_checks(statuses: &[&str]) -> (std::process::Output, String) {
             stream
                 .set_read_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
-            let mut request = Vec::new();
-            let mut buffer = [0_u8; 1024];
-            while !request.ends_with(b"\r\n\r\n") {
-                let count = stream.read(&mut buffer).unwrap();
-                assert!(count > 0, "request ended before headers");
-                request.extend_from_slice(&buffer[..count]);
+            let mut reader = BufReader::new(&stream);
+            let mut request = String::new();
+            while !request.ends_with("\r\n\r\n") {
+                assert!(reader.read_line(&mut request).unwrap() > 0);
                 assert!(request.len() < 65536);
             }
+            let length = request
+                .lines()
+                .filter_map(|line| line.split_once(':'))
+                .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                .map_or(0, |(_, value)| value.trim().parse::<usize>().unwrap());
+            assert!(length < 65536);
+            reader.read_exact(&mut vec![0; length]).unwrap();
             write!(stream, "HTTP/1.1 {status}\r\nContent-Length: 0\r\nx-amz-bucket-region: us-east-1\r\nConnection: close\r\n\r\n").unwrap();
-            requests.push_str(&String::from_utf8(request).unwrap());
+            requests.push_str(&request);
         }
         requests
     });
     let output = Command::new(env!("CARGO_BIN_EXE_simultafs"))
         .args([
             "s3",
-            "check",
+            command,
             "--bucket",
             "simultafs-test",
             "--region",
@@ -151,4 +160,47 @@ fn aws_credentials_are_not_used_as_a_fallback() {
     let error = String::from_utf8_lossy(&output.stderr);
     assert!(error.contains("set both S3_ACCESS_KEY_ID and S3_SECRET_ACCESS_KEY"));
     assert!(!error.contains("unused-aws-secret"));
+}
+
+#[test]
+fn capabilities_rejects_ignored_create_condition_and_attempts_cleanup() {
+    let (output, requests) = run_s3(
+        "capabilities",
+        &[
+            "200 OK",
+            "200 OK\r\nETag: \"first\"",
+            "200 OK\r\nETag: \"duplicate\"",
+            "403 Forbidden",
+        ],
+    );
+    assert!(!output.status.success());
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(error.contains("If-None-Match"), "{error}");
+    assert!(error.contains("cleanup failed"), "{error}");
+    let path = requests
+        .lines()
+        .find_map(|line| line.strip_prefix("PUT "))
+        .unwrap();
+    // The SDK may append an operation-specific x-id query parameter.
+    let path = path.split(['?', ' ']).next().unwrap();
+    assert!(path.starts_with("/simultafs-test/simultafs-probe-"));
+    assert_eq!(requests.matches(&format!("PUT {path}")).count(), 2);
+    assert!(requests.contains(&format!("DELETE {path}")));
+    assert_eq!(
+        requests
+            .to_ascii_lowercase()
+            .matches("if-none-match: *")
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn capabilities_does_not_delete_after_create_conflict() {
+    let (output, requests) = run_s3("capabilities", &["200 OK", "412 Precondition Failed"]);
+    assert!(!output.status.success());
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(error.contains("probe key already exists"), "{error}");
+    assert!(!error.contains("cleanup failed"), "{error}");
+    assert!(!requests.contains("DELETE "));
 }

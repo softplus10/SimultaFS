@@ -59,6 +59,8 @@ jobs:
           printf 'integration password\n' > "$RUNNER_TEMP/password"
           chmod 600 "$RUNNER_TEMP/password"
           target/debug/simultafs format --password-file "$RUNNER_TEMP/password" --prefix setup/ --create-bucket
+      - name: Verify S3 backend capabilities
+        run: target/debug/simultafs s3 capabilities --prefix scratch/
       # The 100k-object GC reclamation test is manual only; it dominates CI time.
       - run: >-
           cargo test --locked --test volume_minio -- --ignored --test-threads=1

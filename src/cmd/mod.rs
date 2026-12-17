@@ -73,7 +73,7 @@ enum Command {
     SetGcPolicy(set_gc_policy::Args),
     /// Mount an encrypted S3 volume with experimental writable FUSE support.
     Mount(mount::Args),
-    /// Inspect S3 connectivity without modifying the bucket.
+    /// Check S3 access, test backend capabilities, or inspect usage.
     S3 {
         #[command(subcommand)]
         command: s3::Command,
