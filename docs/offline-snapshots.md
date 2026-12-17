@@ -57,7 +57,7 @@ writers and upload workers before a full offline sweep.
 
 ## Format and retention
 
-Header v15 requires snapshot catalog v4. Earlier headers and catalogs are rejected.
+Header v16 requires snapshot catalog v4. Earlier headers and catalogs are rejected.
 There is no in-place migration. Export using the old client and import to a fresh
 volume. Never point old and new clients at the same volume.
 

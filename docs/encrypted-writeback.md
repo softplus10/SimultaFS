@@ -3,8 +3,9 @@
 The optional client disk queue acknowledges eligible local changes after an
 encrypted, FULL-synchronous SQLite WAL commit. Namespace publication runs in the
 background through the existing root CAS. This is separate from the gateway's
-cache. Header v15 requires inode v16 and namespace v12. The encrypted journal
-retains the original reservation deadline for replay of prepared uploads.
+cache. Header v16 requires inode v16 and namespace v12. Journal protocol 3
+stores the inputs needed to regenerate deferred release pages. Drain the
+previous client before exporting an older volume. Start with a fresh queue.
 
 ```sh
 simultafs mount /home/me/mnt/volume \
@@ -98,6 +99,29 @@ For rclone writeback, publication means the S3 gateway acknowledged the root. It
 does not establish that Drive has flushed it or upgrade gateway power-loss
 semantics. Remote object durability remains part of the S3 contract.
 
+## Durable upload reservations
+
+A cached WAL pack or external metadata revision gets a dedicated encrypted
+reservation before its first PUT. Its immutable UUID identifies the hold.
+The reserved epoch value `u64::MAX` keeps a pending member protected across
+ordinary epoch closure, including a mount shutdown longer than one hour.
+The client checks the reservation and any existing ciphertext on retry.
+Deferred release jobs get fresh physical names from the saved job contents.
+
+Once the remote ledger covers the sequence, the client reads each hold
+and conditionally changes its epoch to the current time. This happens before
+the local acknowledgment. This includes superseded packs belonging to
+the same receipt. Rebase can also release discarded private uploads after
+checkpointing their replacement. Another mount can collect unused members and retire the logs. The extra GET and conditional PUT per hold are
+specific to this path. Ordinary writes retain the timed batch protocol.
+
+After a crash before namespace admission, the original dirty intent still
+contains the data patches. On reopening the queue, the client releases
+unadmitted preparations that are absent from pending records. Keep the
+queue until recovery finishes. If a client and its queue are permanently
+lost, outstanding holds can persist until an exclusive offline sweep.
+That sweep requires all recoverable queues to be drained first.
+
 ## Recovery and conflicts
 
 Startup authenticates the queue before remote writes, loads a fresh root and
@@ -116,8 +140,7 @@ A separate mount without this queue can inspect the remote winner.
 
 Private clone/share construction inside an unpublished transaction does not
 create recoverable file-session intents. Administration still follows its normal
-online/offline rules. Online GC is not implemented by this change; see the
-[retained-root design direction](design/online-gc-retention.md).
+online/offline rules. See [online collection](online-gc.md) for epoch and snapshot handling.
 
 ## Validation
 

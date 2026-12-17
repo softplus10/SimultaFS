@@ -1,6 +1,6 @@
 # Online garbage collection
 
-Header v15 and namespace v12 require fresh volumes. All clients must use the
+Header v16 and namespace v12 require fresh volumes. All clients must use the
 new protocol. Inode v16, file-index v5 and snapshot catalog v4 are unchanged.
 The GC state and the namespace AEAD version have changed. No in-place upgrade
 or changes to existing Drive volumes are included.
@@ -15,7 +15,7 @@ simultafs gc --prefix test/ --password-file /private/password --online
 simultafs gc --prefix test/ --password-file /private/password --orphans
 ```
 
-- `--online` compacts expired deltas into the reference count (RC) tree.
+- `--online` compacts expired deltas into two reference count (RC) trees.
   It also processes deferred unlinks and pack releases. This path needs no
   physical LIST.
 - `--orphans` lists only `namespace/reservations/`. It can run separately from
@@ -28,17 +28,18 @@ Only committed remote state participates. A shared last-collection timestamp
 suppresses redundant polls. Use `format --gc-interval-seconds N
 --gc-retention-seconds N --gc-max-objects N` to set the encrypted policy.
 An interval of zero disables automatic collection. Default retention is 24
-hours. The upload window is separately fixed at one hour. Inspect policy
-with `inspect --verify`. To change policy stop all mounts and collectors,
+hours. The ordinary upload window is one hour. WAL holds survive until
+acknowledgment. Inspect policy with `inspect --verify`. To change policy stop all mounts and collectors,
 run `set-gc-policy --offline` with the selected `--interval-seconds`,
 `--retention-seconds` or `--max-objects`, and remount.
 
-The default object budget is 100,000. It bounds loaded RC entries,
-physical deltas, history, manifests and reservation scans. Increase
-it if a scan exceeds its budget. Pending manifests keep their original work.
-The budget counts objects and events. A full RC walk is required for
-snapshot drops and orphan marking. With a long retention window, size the
-budget for the unconsumed history as well as the RC tree. The online report
+The default object budget is 100,000. It bounds RC pages, distinct delta
+keys, history, manifests and reservation scans separately. A leaf holds up
+to 128 rows. A snapshot drop scans the snapshot-only tree plus the paths
+affected by new deltas. Orphan GC walks both trees with up to eight page reads
+in flight. It keeps candidate and delta rows, plus reachable page keys.
+Memory use also depends on leaf occupancy and key lengths. With a long
+retention window, size the budget for the unconsumed history as well as the RC tree. The online report
 counts snapshot-protected packs encountered in the loaded pages for that
 pass. Use offline inspection for a full inventory.
 
@@ -67,15 +68,16 @@ pass. Use offline inspection for a full inventory.
    For already pinned entries, subtract only drops in this batch. Seal each
    unpinned dead pack against its exact retirement token. Restore copies
    retired records under new identities and can share verified live packs.
-6. The `namespace/gc-root` CAS publishes the new COW RC tree, applied
+6. The `namespace/gc-root` CAS publishes both COW RC roots, applied
    generation, scan ID and queue of exact physical keys together. Close the
    matching scan in the namespace register. Any collector can resume this
    step. Drain the queue idempotently and advance the cleaned generation
    by CAS after all deletions succeed.
 7. Orphan GC closes elapsed upload epochs by namespace CAS. It marks the
-   current RC tree and unconsumed suffix and rechecks the namespace ETag.
-   It verifies ciphertext against reservations and confirms absence before
-   removing the last discovery record.
+   live and snapshot-only trees and unconsumed suffix. It checks the
+   closed epoch, active scan, GC revision and pending queue. Ordinary content
+   commits can continue. Mismatched members and their logs remain available
+   for inspection while other candidates proceed.
 
 See [design and request budget](design/reservation-gc.md) and the
 [TLA+ to Rust mapping](../formal/gc/RUST-MAPPING.md).
@@ -85,13 +87,14 @@ See [design and request budget](design/reservation-gc.md) and the
 Open handles and frozen views do not register distributed pins. Live reads
 can retry against the current version. A detached reader or reclaimed open
 unlinked file can report `ESTALE`. A materialized mapping uses its local spool.
-An upload or replay whose epoch has closed can also fail as stale.
+An ordinary upload whose epoch has closed can also fail as stale.
+See [WAL recovery](encrypted-writeback.md) for durable upload holds.
 
 A PUT arriving **after** a sweep has confirmed absence and removed the log
 can leak an object. No late-PUT rescan is attempted. Use [exclusive offline
 GC](garbage-collection.md) for that case, unlogged objects and detached
 inodes from an interrupted multi-batch restore. Offline GC reconstructs the
-RC tree from the live census and snapshot-only lifetimes. Drain all writeback
+two RC trees from the live census and snapshot-only lifetimes. Drain all writeback
 queues first. An offline sweep may remove unpublished dependencies even when
 a reservation is still open. Stop all clients for the entire offline run. If it fails or is interrupted, complete a fresh
 offline sweep before resuming clients. Repairs to the sharing table can

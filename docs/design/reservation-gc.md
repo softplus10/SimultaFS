@@ -50,7 +50,7 @@ ordering of log, members and root.
 ## Publication and compaction
 
 The namespace register R names the delta head, GC floor, active scan and
-closed epoch. A separate register G names the RC tree and pending deletion
+closed epoch. A separate register G names both RC trees and the pending deletion
 queue. Its generations satisfy `cleaned <= applied <= floor <= current`. Each winning delta identifies its root
 generation and predecessor. Two contenders for the same generation can produce
 different objects. Follow only the chain selected by the root. Account for every
@@ -78,8 +78,9 @@ tree. A stale handle, an upload receipt or a missing RC entry cannot prove birth
 A shared pack gets one birth. The pack writer groups records for one inode.
 Its first publication consumes the upload receipt. Another inode can share
 the pack only on evidence of a live owner. On removal of the last owner, an
-empty OCC row blocks sharing until physical deletion. An encrypted local WAL
-retains the original epoch when replaying previously prepared uploads.
+empty OCC row blocks sharing until physical deletion. The encrypted local WAL uses [durable reservations](../encrypted-writeback.md)
+for its replayable packs and external revisions. These keys cannot be
+safely renewed once a timed collector has selected them for deletion.
 
 Allocate fresh IDs without recycling. Create-only PUT detects a key that still
 exists. Once deleted, the key no longer records its past. Non-reuse of random
@@ -112,7 +113,13 @@ subsequent expired prefix subtracts one. Live edge multiplicity does not
 multiply the number of snapshots. A delayed release records the generation
 that removed the edge. The last logical loss across owners determines death.
 
-G publishes the new RC reference, applied generation, scan ID and pending
+Live entries and snapshot-only entries occupy separate trees. The fold
+loads touched hash paths from both. A snapshot drop also scans all pinned
+entries. A first zero with surviving pins moves from the live tree to the
+snapshot-only tree. A final drop removes it. Both path copies form one
+proposal, so a reader never observes half a move.
+
+G publishes both RC references, applied generation, scan ID and pending
 queue with one CAS. The proposal depends on the G revision read before
 rechecking the R scan. Even an idle scan changes that revision before closing
 R. This prevents a stalled installer from publishing after orphan GC resumes.
@@ -131,21 +138,28 @@ and publication, without promising indefinite reader lifetime.
 ## Orphan GC and RC pages
 
 Finish listing first, close expired epochs, then read a consistent root.
-Defer if a scan or deletion manifest is active. Verify the root ETag again
-before issuing deletes. Any new reference to an expired identity requires a
-surviving positive source. Process each closed batch member independently.
+Defer under a scan or pending queue. Before deletion, verify that the
+closed epoch still covers the candidates and the GC revision is unchanged.
+Ordinary commits can advance the namespace ETag. The epoch fence prevents
+new first publications of expired keys. Later sharing requires an existing
+positive source that was already protected at capture. An active scan or
+a changed GC revision invalidates the plan.
+A size or digest mismatch keeps that key and its log for investigation.
+Other members can proceed. Authentication and transport errors abort the pass.
 
 - For ordinary objects, consult the checkpoint plus winning delta suffix. Hand
   off **both positive and zero** entries to used-object GC. Only an untracked,
   owned key can be an orphan. A missing delta or unreadable tree aborts deletion.
-- For GC metadata, traverse the published RC tree once per orphan pass
+- For GC metadata, traverse both published RC trees once per orphan pass
   and mark the required delta suffix and release jobs. Snapshots retain
   namespace trees only. RC pages never count themselves. The RC tree
   routes on successive SHA-256 nibbles of tagged identities. Branches have
   up to 16 children and leaves hold up to 128 entries. Ordinary compaction
-  reads touched paths and rewrites only changed pages. A batch consuming
-  snapshot drops currently reads the whole RC tree to find pinned rows.
-  Orphan marking and exclusive rebuilds also require a full walk.
+  reads touched paths and rewrites only changed pages. A drop scans only
+  the snapshot-only partition in addition to the paths needed by the delta.
+  Orphan marking fetches up to eight pages concurrently and retains counts
+  only for candidates and rows needed to replay the suffix. It retains the
+  page names for reachability. Exclusive rebuilds still use a full census.
 - Retain the log for a marked GC page or delta until it is superseded and
   deleted, unless a separate durable retirement record takes responsibility.
   Dropping the last log while a control page is live would lose its future
@@ -206,4 +220,4 @@ other ready uploads differently across runs. Serial commits offer fewer
 opportunities to batch. These local timings exclude remote network latency,
 the work to authenticate expired candidates and index traversal.
 
-Run `scripts/check-gc-tla.sh` for the four bounded models and negative controls.
+Run `scripts/check-gc-tla.sh` for the five bounded models and negative controls.

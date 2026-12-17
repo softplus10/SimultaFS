@@ -105,7 +105,7 @@ reclaim records still referenced by a clone. Dead records inside live packs
 remain until a future compactor is implemented.
 
 Inode envelopes/bodies are v16 and file-index pages are v5. Record AAD retains
-schema 2. Header v15 requires inode v16; directory payloads and metadata chunk v2 keep their encodings.
+schema 2. Header v16 requires inode v16; directory payloads and metadata chunk v2 keep their encodings.
 Inode v1–v15 volumes are rejected; no in-place migration is provided.
 
 Loopback tests cover both cipher suites, zero data I/O during clone, overlapping
