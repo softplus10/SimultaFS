@@ -11,6 +11,8 @@ pub enum Purpose {
     SnapshotCatalog,
     FileIndexNaming,
     Namespace,
+    ObjectName,
+    ObjectNonce,
     ShareManifest,
     LocalWriteback,
 }
@@ -23,6 +25,8 @@ impl Purpose {
             Self::DataChunk => b"SimultaFS/v1/data-chunk",
             Self::DataRecord => b"SimultaFS/v1/data-record",
             Self::SnapshotCatalog => b"SimultaFS/v1/snapshot-catalog",
+            Self::ObjectName => b"SimultaFS/v1/object-name",
+            Self::ObjectNonce => b"SimultaFS/v1/object-nonce",
             Self::Namespace => b"SimultaFS/v1/namespace",
             Self::ShareManifest => b"SimultaFS/v1/share-manifest",
             Self::FileIndexNaming => b"SimultaFS/v1/file-index-name",

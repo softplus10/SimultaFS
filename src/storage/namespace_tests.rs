@@ -66,7 +66,7 @@ impl ObjectStore for Memory {
                     ns.gc_begin().await?;
                 }
             }
-            if key.contains("/namespace/pages/") {
+            if test_key(key).contains("/namespace/pages/") {
                 let delay = self.page_read_delay_ms.load(Ordering::SeqCst);
                 if delay > 0 {
                     tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
@@ -92,7 +92,7 @@ impl ObjectStore for Memory {
             {
                 return Err("injected reservation failure".into());
             }
-            if key.contains("/namespace/objects/") {
+            if test_key(key).contains("/namespace/objects/") {
                 if self.reject_value.swap(false, Ordering::SeqCst) {
                     return Err("injected revision failure".into());
                 }
@@ -101,7 +101,7 @@ impl ObjectStore for Memory {
                     gate.wait().await;
                 }
             }
-            if key.contains("/namespace/pages/") {
+            if test_key(key).contains("/namespace/pages/") {
                 if self.reject_page.swap(false, Ordering::SeqCst) {
                     return Err("injected page failure".into());
                 }
@@ -141,7 +141,7 @@ impl ObjectStore for Memory {
                 return Err("injected root failure".into());
             }
             let mut objects = self.objects.lock().unwrap();
-            if key.contains("/namespace/history/")
+            if test_key(key).contains("/namespace/history/")
                 && self.collide_history.swap(false, Ordering::SeqCst)
             {
                 objects.insert(
@@ -440,7 +440,7 @@ async fn a_stale_first_cas_rebases_disjoint_work_and_reuses_preparations() {
             .lock()
             .unwrap()
             .keys()
-            .filter(|k| k.contains("/namespace/pages/"))
+            .filter(|k| test_key(k).contains("/namespace/pages/"))
             .count()
     };
     let before = pages();
@@ -467,7 +467,7 @@ async fn a_stale_first_cas_rebases_disjoint_work_and_reuses_preparations() {
             .lock()
             .unwrap()
             .keys()
-            .filter(|k| k.contains("/namespace/objects/"))
+            .filter(|k| test_key(k).contains("/namespace/objects/"))
             .count()
     };
     let before_revisions = revisions();
@@ -560,7 +560,7 @@ async fn an_unresolved_put_still_fails_closed_after_its_receipt_window_expires()
     let root = crate::format::namespace::Root {
         generation: 257,
         tree: None,
-        recent: (1u128..=256).map(u128::to_le_bytes).collect(),
+        recent: (1u128..=256).map(|v| (1, v.to_le_bytes())).collect(),
         gc: n.gc_root().await.unwrap().0.gc,
         flock_leases: Vec::new(),
     };
@@ -653,6 +653,8 @@ async fn sweep_rejects_a_shared_page_before_listing_or_deleting_candidates() {
         key,
         inline: Vec::new(),
         value: wire::Reference {
+            attempt: None,
+            epoch: 1,
             id: [9; 16],
             len: 1,
         },
@@ -661,13 +663,12 @@ async fn sweep_rejects_a_shared_page_before_listing_or_deleting_candidates() {
     for (id, page) in [([3; 16], leaf)] {
         let plain = page.encode().unwrap();
         let reference = wire::Reference {
+            attempt: None,
+            epoch: 1,
             id,
             len: plain.len() as u32,
         };
-        let name = format!(
-            "unit/namespace/pages/{}",
-            uuid::Uuid::from_bytes(id).simple()
-        );
+        let name = n.page_key(&reference);
         let sealed = wire::seal(
             &SecretKey::from_bytes([2; 32]),
             &[1; 16],
@@ -696,13 +697,12 @@ async fn sweep_rejects_a_shared_page_before_listing_or_deleting_candidates() {
     ]);
     let plain = branch.encode().unwrap();
     let reference = wire::Reference {
+        attempt: None,
+        epoch: 1,
         id: [4; 16],
         len: plain.len() as u32,
     };
-    let name = format!(
-        "unit/namespace/pages/{}",
-        uuid::Uuid::from_bytes(reference.id).simple()
-    );
+    let name = n.page_key(&reference);
     let sealed = wire::seal(
         &SecretKey::from_bytes([2; 32]),
         &[1; 16],
@@ -1079,7 +1079,7 @@ async fn embedded_limit_survives_cold_reads_replacement_and_snapshot_sweep() {
             .lock()
             .unwrap()
             .keys()
-            .filter(|key| key.contains("/namespace/objects/"))
+            .filter(|key| test_key(key).contains("/namespace/objects/"))
             .count()
     };
     assert_eq!(external(), 2, "only the spill and empty value are external");
@@ -1198,10 +1198,7 @@ async fn btree_root_collapse_and_shared_snapshot_child_survive_sweep() {
     }
     assert!(n.commit(&delete).await.unwrap());
     let current = n.begin().await.unwrap().capture_tree().unwrap();
-    let name = format!(
-        "unit/namespace/pages/{}",
-        uuid::Uuid::from_bytes(current.id).simple()
-    );
+    let name = n.page_key(&current);
     let ciphertext = memory.get(&name, 65536 + 256).await.unwrap().unwrap();
     let plain = crate::format::namespace::open(
         &SecretKey::from_bytes([2; 32]),
@@ -1279,7 +1276,7 @@ async fn embedded_values_survive_value_cache_eviction_without_any_external_objec
             .lock()
             .unwrap()
             .keys()
-            .filter(|k| k.contains("/namespace/objects/"))
+            .filter(|k| test_key(k).contains("/namespace/objects/"))
             .count(),
         1
     );
@@ -1379,6 +1376,8 @@ async fn sparse_tree(groups: &[(usize, usize)]) -> (Arc<Memory>, NamespaceStore,
             entries.push(wire::Entry {
                 key: key.clone(),
                 value: wire::Reference {
+                    attempt: None,
+                    epoch: 1,
                     id,
                     len: size as u32,
                 },
@@ -1391,13 +1390,12 @@ async fn sparse_tree(groups: &[(usize, usize)]) -> (Arc<Memory>, NamespaceStore,
         let plain = page.encode().unwrap();
         let (first, last, height) = page.bounds();
         let r = wire::Reference {
+            attempt: None,
+            epoch: 1,
             id: [g as u8 + 10; 16],
             len: plain.len() as u32,
         };
-        let name = format!(
-            "unit/namespace/pages/{}",
-            uuid::Uuid::from_bytes(r.id).simple()
-        );
+        let name = n.page_key(&r);
         let ciphertext = wire::seal(
             &SecretKey::from_bytes([2; 32]),
             &[1; 16],
@@ -1418,13 +1416,12 @@ async fn sparse_tree(groups: &[(usize, usize)]) -> (Arc<Memory>, NamespaceStore,
     let page = wire::Page::Branch(children);
     let plain = page.encode().unwrap();
     let r = wire::Reference {
+        attempt: None,
+        epoch: 1,
         id: [200; 16],
         len: plain.len() as u32,
     };
-    let name = format!(
-        "unit/namespace/pages/{}",
-        uuid::Uuid::from_bytes(r.id).simple()
-    );
+    let name = n.page_key(&r);
     m.put(
         &name,
         wire::seal(
@@ -1479,7 +1476,7 @@ async fn deleting_one_key_does_not_compact_unrelated_sparse_siblings() {
             .lock()
             .unwrap()
             .keys()
-            .filter(|k| k.contains("/namespace/pages/"))
+            .filter(|k| test_key(k).contains("/namespace/pages/"))
             .count()
     };
     let before = pages();
@@ -1501,7 +1498,7 @@ async fn merged_drafts_and_collapsed_root_are_never_uploaded() {
             .lock()
             .unwrap()
             .keys()
-            .filter(|k| k.contains("/namespace/pages/"))
+            .filter(|k| test_key(k).contains("/namespace/pages/"))
             .count()
     };
     let before = pages();
@@ -1542,7 +1539,7 @@ async fn rebase_reuses_a_prepared_leaf_when_a_winner_collapses_the_root() {
         .lock()
         .unwrap()
         .keys()
-        .filter(|k| k.contains("/namespace/pages/"))
+        .filter(|k| test_key(k).contains("/namespace/pages/"))
         .count();
     assert!(n.commit(&writer).await.unwrap());
     let after = m
@@ -1550,7 +1547,7 @@ async fn rebase_reuses_a_prepared_leaf_when_a_winner_collapses_the_root() {
         .lock()
         .unwrap()
         .keys()
-        .filter(|k| k.contains("/namespace/pages/"))
+        .filter(|k| test_key(k).contains("/namespace/pages/"))
         .count();
     assert_eq!(
         after - before,
@@ -1643,7 +1640,7 @@ async fn rejected_batch_log_prevents_all_member_puts() {
         .await
         .unwrap();
     assert!(n.commit(&transaction).await.is_err());
-    let name = "unit/packs/12345678123412341234123456789abc";
+    let name = &n.pack_name(n.new_pack_id(false).unwrap());
     assert!(n.put_data(name, vec![1], None).await.is_err());
     assert!(n.put_gc("history", vec![2]).await.is_err());
     assert_eq!(
@@ -1667,7 +1664,7 @@ async fn reservation_covers_each_immutable_put_and_batches_ready_members() {
         .unwrap();
     }
     assert!(n.commit(&tx).await.unwrap());
-    n.put_data("unit/packs/12345678123412341234123456789abc", vec![8], None)
+    n.put_data(&n.pack_name(n.new_pack_id(false).unwrap()), vec![8], None)
         .await
         .unwrap();
     let mut covered = std::collections::BTreeSet::new();
@@ -1697,8 +1694,8 @@ async fn reservation_covers_each_immutable_put_and_batches_ready_members() {
 #[tokio::test]
 async fn losing_cas_cannot_rebase_a_pack_across_its_closed_epoch() {
     let (m, n) = setup().await;
-    let id = [7; 16];
-    let key = format!("unit/packs/{}", uuid::Uuid::from_bytes(id).simple());
+    let id = n.new_pack_id(false).unwrap();
+    let key = n.pack_name(id);
     n.put_data(&key, vec![42], None).await.unwrap();
     let epoch = n
         .get_reservation(&reservation_keys(&m)[0])
@@ -1709,7 +1706,7 @@ async fn losing_cas_cannot_rebase_a_pack_across_its_closed_epoch() {
     tx.put("unit/publish", vec![3], None).await.unwrap();
     tx.rc_pack(id, 1, true).unwrap();
     let mut root = n.gc_root().await.unwrap().0;
-    root.gc.closed_epoch = epoch;
+    root.gc.current_epoch = epoch + 1;
     root.gc.control += 1;
     *m.root_replacement.lock().unwrap() = Some(
         wire::seal(
@@ -1734,10 +1731,10 @@ async fn losing_cas_cannot_rebase_a_pack_across_its_closed_epoch() {
 #[tokio::test]
 async fn pack_birth_requires_an_unused_receipt_from_a_successful_create() {
     let (_, n) = setup().await;
-    let id = [9; 16];
+    let id = n.new_pack_id(false).unwrap();
     for (index, expected) in [false, true, false].into_iter().enumerate() {
         if index == 1 {
-            let key = format!("unit/packs/{}", uuid::Uuid::from_bytes(id).simple());
+            let key = n.pack_name(id);
             n.put_data(&key, vec![42], None).await.unwrap();
         }
         let tx = n.begin().await.unwrap();
@@ -1876,9 +1873,9 @@ async fn standalone_sweep_preserves_snapshot_retirements_and_release_jobs() {
 #[tokio::test]
 async fn failed_import_does_not_grant_any_partial_pack_birth() {
     let (m, ns) = setup().await;
-    let id = [3; 16];
-    let first = format!("unit/packs/{}", uuid::Uuid::from_bytes(id).simple());
-    let second = format!("unit/packs/{}", uuid::Uuid::from_bytes([4; 16]).simple());
+    let id = ns.new_pack_id(false).unwrap();
+    let first = ns.pack_name(id);
+    let second = ns.pack_name(ns.new_pack_id(false).unwrap());
     m.put(&second, vec![99], None).await.unwrap();
     let result = ns
         .put_import_batch(vec![(first.clone(), vec![1]), (second.clone(), vec![2])], 1)
@@ -2020,11 +2017,13 @@ async fn snapshot_drop_walk_skips_unrelated_live_paths_even_above_the_row_budget
 }
 
 #[tokio::test]
-async fn wal_spill_remains_reserved_after_failed_root_cas_and_is_released_after_ack() {
+async fn wal_spill_rebinds_after_failed_root_cas_and_rotation() {
     let (m, ns) = setup().await;
     let key = "unit/large";
     let bytes = vec![9; wire::MAX_INLINE + 1];
     let reference = wire::Reference {
+        attempt: None,
+        epoch: 1,
         id: [42; 16],
         len: bytes.len() as u32,
     };
@@ -2038,17 +2037,18 @@ async fn wal_spill_remains_reserved_after_failed_root_cas_and_is_released_after_
     assert!(tx.stage_journaled(&writes).await.unwrap());
     m.reject_root.store(true, Ordering::SeqCst);
     assert!(ns.commit(&tx).await.is_err());
-    let log = ns.gc_key("reservations", &reference);
-    assert_eq!(ns.get_reservation(&log).await.unwrap().epoch, u64::MAX);
+    let old = reservation_keys(&m);
+    let scan = ns.gc_begin().await.unwrap();
+    ns.gc_finish_idle(&scan).await.unwrap();
     let retry = ns.with_empty_caches();
     let tx = retry.begin().await.unwrap();
     assert!(tx.stage_journaled(&writes).await.unwrap());
     assert!(retry.commit(&tx).await.unwrap());
-    retry.release_journaled(&writes, &[]).await.unwrap();
-    retry.release_journaled(&writes, &[]).await.unwrap();
-    assert_ne!(ns.get_reservation(&log).await.unwrap().epoch, u64::MAX);
     ns.collect_orphans(true, 100).await.unwrap();
-    assert!(!m.objects.lock().unwrap().contains_key(&log));
+    assert!(
+        old.iter()
+            .all(|k| !m.objects.lock().unwrap().contains_key(k))
+    );
     assert_eq!(
         retry
             .with_empty_caches()
@@ -2059,4 +2059,86 @@ async fn wal_spill_remains_reserved_after_failed_root_cas_and_is_released_after_
             .bytes,
         bytes
     );
+}
+
+#[tokio::test]
+async fn colliding_pack_writers_cannot_adopt_or_overwrite_the_winner() {
+    let (memory, first) = setup().await;
+    let second = first.with_empty_caches();
+    let id = first.new_pack_id(false).unwrap();
+    let name = first.pack_name(id);
+    assert!(matches!(
+        first.put_data(&name, vec![11], None).await.unwrap(),
+        PutResult::Applied(_)
+    ));
+    for bytes in [vec![22], vec![11]] {
+        assert!(matches!(
+            second.put_data(&name, bytes, None).await.unwrap(),
+            PutResult::Conflict
+        ));
+        let tx = second.begin().await.unwrap();
+        tx.put("unit/loser", vec![5], None).await.unwrap();
+        tx.rc_pack(id, 1, true).unwrap();
+        assert!(second.commit(&tx).await.is_err());
+    }
+    let tx = first.begin().await.unwrap();
+    tx.rc_pack(id, 1, true).unwrap();
+    tx.put("unit/winner", vec![1], None).await.unwrap();
+    assert!(first.commit(&tx).await.unwrap());
+    let scan = first.gc_begin().await.unwrap();
+    first.gc_finish_idle(&scan).await.unwrap();
+    first.collect_orphans(true, 100).await.unwrap();
+    assert_eq!(memory.objects.lock().unwrap()[&name].bytes, vec![11]);
+    assert_eq!(bytes(&first, "unit/loser").await, None);
+}
+
+#[tokio::test]
+async fn old_epoch_delete_never_targets_reused_uuid_and_keys_are_canonical() {
+    let (memory, ns) = setup().await;
+    let id = crate::crypto::random_uuid().unwrap();
+    let old = ns.address(Kind::Value, 1, id);
+    let current = ns.address(Kind::Value, 2, id);
+    assert_ne!(old, current);
+    assert_ne!(current, ns.address(Kind::Page, 2, id));
+    assert!(!current.contains(&uuid::Uuid::from_bytes(id).simple().to_string()));
+    assert_eq!(ns.parse_address(&current), Some((Kind::Value, 2, id)));
+    assert_eq!(ns.parse_address(&current.to_uppercase()), None);
+    let mut broken = current.clone();
+    let last = broken.pop().unwrap();
+    broken.push(if last == 'a' { 'b' } else { 'a' });
+    assert_eq!(ns.parse_address(&broken), None);
+    let mut first = ns.new_pack_id(false).unwrap();
+    let old_pack = ns.pack_name(first);
+    ns.put_data(&old_pack, vec![1], None).await.unwrap();
+    let scan = ns.gc_begin().await.unwrap();
+    ns.gc_finish_idle(&scan).await.unwrap();
+    first[..4].copy_from_slice(&2u32.to_be_bytes());
+    let new_pack = ns.pack_name(first);
+    ns.put_data(&new_pack, vec![2], None).await.unwrap();
+    let tx = ns.begin().await.unwrap();
+    tx.put("unit/live", vec![1], None).await.unwrap();
+    tx.rc_pack(first, 1, true).unwrap();
+    assert!(ns.commit(&tx).await.unwrap());
+    ns.collect_orphans(true, 100).await.unwrap();
+    assert!(!memory.objects.lock().unwrap().contains_key(&old_pack));
+    memory.delete(&old_pack).await.unwrap();
+    assert_eq!(memory.objects.lock().unwrap()[&new_pack].bytes, vec![2]);
+    assert_eq!(ns.gc_register().await.unwrap().0.cleaned_epoch, 1);
+}
+
+#[tokio::test]
+async fn epoch_switch_after_preparation_retries_metadata_without_publishing_stale_tree() {
+    let (_, ns) = setup().await;
+    let writer = ns.begin().await.unwrap();
+    writer.put("unit/late", vec![8; 8192], None).await.unwrap();
+    let other = ns.with_empty_caches();
+    let scan = other.gc_begin().await.unwrap();
+    other.gc_finish_idle(&scan).await.unwrap();
+    assert!(!ns.commit(&writer).await.unwrap());
+    assert_eq!(bytes(&other, "unit/late").await, None);
+    let retry = ns.begin().await.unwrap();
+    retry.put("unit/late", vec![9; 8192], None).await.unwrap();
+    assert!(ns.commit(&retry).await.unwrap());
+    other.collect_orphans(true, 100).await.unwrap();
+    assert_eq!(bytes(&other, "unit/late").await, Some(vec![9; 8192]));
 }

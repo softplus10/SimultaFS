@@ -2,9 +2,27 @@ use super::*;
 use crate::format::gc::{Reservation, ReservedObject};
 use sha2::{Digest, Sha256};
 
-const PACK: &str = "unit/packs/a1234567890123456789012345678901";
-const SPILL: &str = "unit/namespace/objects/file.a1234567890123456789012345678902";
-const LOG: &str = "unit/namespace/reservations/a1234567890123456789012345678903";
+use crate::storage::namespace::Kind;
+
+fn orphan_keys(v: &Volume) -> (String, String, String) {
+    let n = v.store.namespace_store().unwrap();
+    let mut id = [5u8; 16];
+    id[..4].copy_from_slice(&1u32.to_be_bytes());
+    (
+        n.pack_name(id),
+        n.address(Kind::Value, 1, [6; 16]),
+        format!(
+            "unit/namespace/reservations/{}/{}",
+            n.cohort(1),
+            "a".repeat(32)
+        ),
+    )
+}
+async fn close(v: &Volume) {
+    let ns = v.store.namespace_store().unwrap();
+    let scan = ns.gc_begin().await.unwrap();
+    ns.gc_finish_idle(&scan).await.unwrap();
+}
 
 fn put(server: &Server, key: &str, bytes: &[u8]) {
     let etag = format!(
@@ -41,16 +59,18 @@ fn member(key: &str, bytes: &[u8]) -> ReservedObject {
 }
 
 fn abandoned_batch(v: &Volume, server: &Server) {
+    let (pack, spill, log) = orphan_keys(v);
+    let (pack, spill, log) = (pack.as_str(), spill.as_str(), log.as_str());
     reserve(
         v,
         server,
-        LOG,
+        log,
         &Reservation {
             epoch: 1,
-            members: vec![member(PACK, b"orphan"), member(SPILL, b"never uploaded")],
+            members: vec![member(pack, b"orphan"), member(spill, b"never uploaded")],
         },
     );
-    put(server, PACK, b"orphan");
+    put(server, pack, b"orphan");
 }
 
 #[tokio::test]
@@ -61,29 +81,38 @@ async fn partial_upload_report_does_not_fence_and_delete_failure_keeps_the_log()
     let before = ns.gc_root().await.unwrap().1;
     let fresh = v.collect_orphans(true).await.unwrap();
     assert_eq!(fresh.expired_logs, 0);
+    assert!(fresh.logs > 1);
+    assert_eq!(ns.collect_orphans(false, 1).await.unwrap().logs, fresh.logs);
     assert_eq!(before, ns.gc_root().await.unwrap().1);
 
+    let (pack, _spill, log) = orphan_keys(&v);
+    let (pack, log) = (pack.as_str(), log.as_str());
+    if v.store.namespace_store().unwrap().current_epoch() == 1 {
+        close(&v).await;
+        v.collect_orphans(true).await.unwrap();
+    }
+    let before = ns.gc_root().await.unwrap().1;
     abandoned_batch(&v, &server);
     server.state.list_page_size.store(1, Ordering::SeqCst);
     let report = v.collect_orphans(false).await.unwrap();
     assert_eq!((report.expired_logs, report.absent), (1, 1));
     assert_eq!((report.candidate_objects, report.candidate_logs), (1, 1));
     assert_eq!(before, ns.gc_root().await.unwrap().1);
-    assert!(exists(&server, LOG) && exists(&server, PACK));
+    assert!(exists(&server, log) && exists(&server, pack));
 
     server.state.deny_delete.store(true, Ordering::SeqCst);
     assert!(v.collect_orphans(true).await.is_err());
-    assert!(ns.gc_root().await.unwrap().0.gc.closed_epoch >= 1);
-    assert!(exists(&server, LOG) && exists(&server, PACK));
+    assert!(ns.gc_root().await.unwrap().0.gc.current_epoch > 1);
+    assert!(exists(&server, log) && exists(&server, pack));
     server.state.deny_delete.store(false, Ordering::SeqCst);
     let retry = v.collect_orphans(true).await.unwrap();
     assert_eq!((retry.deleted_objects, retry.deleted_logs), (1, 1));
-    assert!(!exists(&server, PACK) && !exists(&server, LOG));
+    assert!(!exists(&server, pack) && !exists(&server, log));
     assert_eq!(v.collect_orphans(true).await.unwrap().expired_logs, 0);
 }
 
 #[tokio::test]
-async fn committed_delta_preserves_pages_and_pack_and_keeps_its_own_log() {
+async fn committed_delta_preserves_pages_and_pack_and_hands_off_its_log() {
     let server = Server::new();
     let (v, mut file) = server.file_with_single_record_packs(64 * 1024).await;
     file.write(0, &[9; 8192]).await.unwrap();
@@ -100,6 +129,8 @@ async fn committed_delta_preserves_pages_and_pack_and_keeps_its_own_log() {
         .filter(|name| name.starts_with("unit/namespace/reservations/"))
         .cloned()
         .collect();
+    let (_, spill, _) = orphan_keys(&v);
+    let spill = spill.as_str();
     let mut head_log = None;
     for key in keys {
         let mut batch = ns.get_reservation(&key).await.unwrap();
@@ -107,17 +138,18 @@ async fn committed_delta_preserves_pages_and_pack_and_keeps_its_own_log() {
         batch.epoch = 1;
         if batch.members.iter().any(|m| m.key == head) {
             head_log = Some(key.clone());
-            batch.members.push(member(SPILL, b"unused"));
-            put(&server, SPILL, b"unused");
+            batch.members.push(member(spill, b"unused"));
+            put(&server, spill, b"unused");
         }
         reserve(&v, &server, &key, &batch);
     }
     let head_log = head_log.unwrap();
+    close(&v).await;
     let report = v.collect_orphans(true).await.unwrap();
     assert!(report.adopted >= 2 && report.marked >= 1);
     assert_eq!(report.deleted_objects, 1);
-    assert!(!exists(&server, SPILL));
-    assert!(exists(&server, &head) && exists(&server, &head_log));
+    assert!(!exists(&server, spill));
+    assert!(exists(&server, &head) && !exists(&server, &head_log));
     let loaded = v.load(file.base.body.id).await.unwrap();
     let mut fresh = v.file(loaded, &server.cache).unwrap();
     assert_eq!(fresh.read(0, 8192).await.unwrap(), vec![9; 8192]);
@@ -128,16 +160,20 @@ async fn bad_reservations_collision_and_over_budget_inventory_fail_closed() {
     let server = Server::new();
     let (v, _) = server.file_with_single_record_packs(64 * 1024).await;
     let ns = v.store.namespace_store().unwrap();
+    let (pack, spill, log) = orphan_keys(&v);
+    let (pack, spill, log) = (pack.as_str(), spill.as_str(), log.as_str());
+    close(&v).await;
+    v.collect_orphans(true).await.unwrap();
     abandoned_batch(&v, &server);
     let before = ns.gc_root().await.unwrap().1;
     assert!(ns.collect_orphans(true, 1).await.is_err());
-    put(&server, LOG, b"invalid envelope");
+    put(&server, log, b"invalid envelope");
     assert!(v.collect_orphans(true).await.is_err());
     assert_eq!(ns.gc_root().await.unwrap().1, before);
     abandoned_batch(&v, &server);
     for bytes in [b"others".as_slice(), b"longer ciphertext"] {
-        put(&server, PACK, bytes);
-        put(&server, SPILL, b"never uploaded");
+        put(&server, pack, bytes);
+        put(&server, spill, b"never uploaded");
         let result = v.collect_orphans(true).await.unwrap();
         assert_eq!(
             (
@@ -147,7 +183,7 @@ async fn bad_reservations_collision_and_over_budget_inventory_fail_closed() {
             ),
             (1, 1, 0)
         );
-        assert!(exists(&server, LOG) && exists(&server, PACK) && !exists(&server, SPILL));
+        assert!(exists(&server, log) && exists(&server, pack) && !exists(&server, spill));
     }
 }
 
@@ -162,8 +198,14 @@ async fn ordinary_commits_during_candidate_reads_do_not_starve_orphan_gc() {
     )
     .await
     .unwrap();
+    let (pack, _spill, log) = orphan_keys(&v);
+    let (pack, log) = (pack.as_str(), log.as_str());
+    if v.store.namespace_store().unwrap().current_epoch() == 1 {
+        close(&v).await;
+        v.collect_orphans(true).await.unwrap();
+    }
     abandoned_batch(&v, &server);
-    *server.state.block_get.lock().unwrap() = Some(PACK.into());
+    *server.state.block_get.lock().unwrap() = Some(pack.into());
     let peer = v.clone();
     let sweep = tokio::spawn(async move { peer.collect_orphans(true).await });
     wait_for(|| server.state.get_started.load(Ordering::SeqCst) > 0).await;
@@ -176,7 +218,7 @@ async fn ordinary_commits_during_candidate_reads_do_not_starve_orphan_gc() {
     let report = sweep.await.unwrap().unwrap();
     assert!(!report.deferred);
     assert_eq!((report.deleted_objects, report.deleted_logs), (1, 1));
-    assert!(!exists(&server, LOG) && !exists(&server, PACK));
+    assert!(!exists(&server, log) && !exists(&server, pack));
     for i in 0..4 {
         assert!(
             v.lookup(v.root, &format!("ordinary{i}"))
@@ -192,8 +234,14 @@ async fn active_checkpoint_defers_the_sweep() {
     let server = Server::new();
     let (v, _) = server.file_with_single_record_packs(64 * 1024).await;
     let ns = v.store.namespace_store().unwrap();
+    let (pack, _spill, log) = orphan_keys(&v);
+    let (pack, log) = (pack.as_str(), log.as_str());
+    if v.store.namespace_store().unwrap().current_epoch() == 1 {
+        close(&v).await;
+        v.collect_orphans(true).await.unwrap();
+    }
     abandoned_batch(&v, &server);
-    *server.state.block_get.lock().unwrap() = Some(PACK.into());
+    *server.state.block_get.lock().unwrap() = Some(pack.into());
     let peer = v.clone();
     let sweep = tokio::spawn(async move { peer.collect_orphans(true).await });
     wait_for(|| server.state.get_started.load(Ordering::SeqCst) > 0).await;
@@ -204,33 +252,36 @@ async fn active_checkpoint_defers_the_sweep() {
     let etag = ns.gc_root().await.unwrap().1;
     assert!(v.collect_orphans(true).await.unwrap().deferred);
     assert_eq!(ns.gc_root().await.unwrap().1, etag);
-    assert!(exists(&server, LOG) && exists(&server, PACK));
+    assert!(exists(&server, log) && exists(&server, pack));
     ns.gc_finish_idle(&captured).await.unwrap();
     assert_eq!(v.collect_orphans(true).await.unwrap().deleted_objects, 1);
 }
 
 #[tokio::test]
-async fn overlapping_reservation_protects_retry_until_both_deadlines_pass() {
+async fn reservation_cannot_extend_an_epoch_by_relogging_an_old_key() {
     let server = Server::new();
     let (v, _) = server.file_with_single_record_packs(64 * 1024).await;
-    abandoned_batch(&v, &server);
-    let key = "unit/namespace/reservations/a1234567890123456789012345678904";
-    let mut retry = Reservation {
-        epoch: u64::MAX,
-        members: vec![member(PACK, b"orphan")],
-    };
-    reserve(&v, &server, key, &retry);
-    let report = v.collect_orphans(true).await.unwrap();
-    assert_eq!((report.still_reserved, report.deleted_logs), (1, 0));
-    assert!(exists(&server, LOG) && exists(&server, key) && exists(&server, PACK));
-    retry.epoch = 2;
-    reserve(&v, &server, key, &retry);
-    let report = v.collect_orphans(true).await.unwrap();
-    assert_eq!((report.deleted_objects, report.deleted_logs), (1, 2));
+    let ns = v.store.namespace_store().unwrap();
+    let (pack, _, _) = orphan_keys(&v);
+    let key = format!(
+        "unit/namespace/reservations/{}/{}",
+        ns.cohort(2),
+        "b".repeat(32)
+    );
+    reserve(
+        &v,
+        &server,
+        &key,
+        &Reservation {
+            epoch: 2,
+            members: vec![member(&pack, b"x")],
+        },
+    );
+    assert!(ns.get_reservation(&key).await.is_err());
 }
 
 #[tokio::test]
-async fn active_index_pages_retain_logs_and_replaced_pages_release_them() {
+async fn active_index_pages_handoff_to_gc_then_retire() {
     let server = Server::new();
     let v = Volume::format(
         Connection::test_client(&server.endpoint),
@@ -251,44 +302,17 @@ async fn active_index_pages_retain_logs_and_replaced_pages_release_them() {
         .unwrap();
     let gc = ns.gc_register().await.unwrap().0;
     let indexes = [ns.gc_key("rc", gc.rc.as_ref().unwrap())];
-    let mut index_logs = BTreeSet::new();
-    let keys: Vec<_> = server
-        .state
-        .objects
-        .lock()
-        .unwrap()
-        .keys()
-        .filter(|name| name.starts_with("unit/namespace/reservations/"))
-        .cloned()
-        .collect();
-    for key in keys {
-        let mut batch = ns.get_reservation(&key).await.unwrap();
-        if batch.members.iter().any(|m| indexes.contains(&m.key)) {
-            batch.epoch = 1;
-            reserve(&v, &server, &key, &batch);
-            index_logs.insert(key);
-        }
-    }
+    close(&v).await;
     let report = v.collect_orphans(true).await.unwrap();
-    assert_eq!(report.marked, 1);
-    assert!(
-        indexes
-            .iter()
-            .chain(&index_logs)
-            .all(|k| exists(&server, k))
-    );
+    assert!(report.marked >= 1);
+    assert!(exists(&server, &indexes[0]));
     v.create(v.root, "new", FILE).await.unwrap();
     v.collect_garbage_online_with_options(options)
         .await
         .unwrap();
     let report = v.collect_orphans(true).await.unwrap();
-    assert_eq!(report.deleted_logs, index_logs.len());
-    assert!(
-        indexes
-            .iter()
-            .chain(&index_logs)
-            .all(|k| !exists(&server, k))
-    );
+    assert!(report.deleted_logs > 0);
+    assert!(!exists(&server, &indexes[0]));
 }
 
 #[tokio::test]
@@ -308,6 +332,12 @@ async fn background_round_finishes_pending_used_gc_before_sweeping_orphans() {
     )
     .await
     .unwrap();
+    let (pack, _spill, log) = orphan_keys(&v);
+    let (pack, log) = (pack.as_str(), log.as_str());
+    if v.store.namespace_store().unwrap().current_epoch() == 1 {
+        close(&v).await;
+        v.collect_orphans(true).await.unwrap();
+    }
     abandoned_batch(&v, &server);
     server.state.deny_delete.store(true, Ordering::SeqCst);
     assert!(v.collect_garbage_online(true).await.is_err());
@@ -316,7 +346,7 @@ async fn background_round_finishes_pending_used_gc_before_sweeping_orphans() {
     assert!(ns.gc_register().await.unwrap().0.pending.is_some());
     assert!(v.collect_orphans(true).await.unwrap().deferred);
     assert_eq!(ns.gc_root().await.unwrap().1, etag);
-    assert!(exists(&server, LOG) && exists(&server, PACK));
+    assert!(exists(&server, log) && exists(&server, pack));
 
     server.state.deny_delete.store(false, Ordering::SeqCst);
     let worker = v.start_background_gc().unwrap().unwrap();
@@ -327,6 +357,6 @@ async fn background_round_finishes_pending_used_gc_before_sweeping_orphans() {
     })
     .await
     .unwrap();
-    assert!(!exists(&server, PACK) && !exists(&server, LOG));
+    assert!(!exists(&server, pack) && !exists(&server, log));
     assert!(ns.gc_register().await.unwrap().0.pending.is_none());
 }

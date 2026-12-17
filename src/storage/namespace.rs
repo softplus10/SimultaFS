@@ -1,5 +1,22 @@
 //! Immutable ciphertext revisions and a single encrypted namespace CAS register.
 //! Only the root register publishes metadata; object/page uploads are preparatory.
+#[cfg(test)]
+static TEST_KEYS: std::sync::LazyLock<Mutex<BTreeMap<String, String>>> =
+    std::sync::LazyLock::new(Default::default);
+#[cfg(test)]
+fn note_test_key(key: &str, label: String) {
+    TEST_KEYS.lock().unwrap().insert(key.to_owned(), label);
+}
+/// Resolve opaque addresses only for mock transport fault injection and metrics.
+#[cfg(test)]
+pub(crate) fn test_key(key: &str) -> String {
+    TEST_KEYS
+        .lock()
+        .unwrap()
+        .get(key)
+        .cloned()
+        .unwrap_or_else(|| key.to_owned())
+}
 use super::{
     BoxFuture, ObjectStore,
     metadata_cache::MetadataCache,
@@ -37,7 +54,7 @@ const MAX_WRITES: usize = 1024;
 const MAX_INVENTORY: usize = 100_000;
 const MAX_STAGED: usize = 32 * 1024 * 1024;
 type Result<T> = std::result::Result<T, ConnectionError>;
-type PageCacheKey = ([u8; 16], u32, Vec<u8>);
+type PageCacheKey = (u64, [u8; 16], u32, Vec<u8>);
 #[derive(Default)]
 struct PageCache {
     entries: VecDeque<(PageCacheKey, Arc<Page>)>,
@@ -54,20 +71,23 @@ impl PageCache {
     fn insert(&mut self, key: PageCacheKey, page: Arc<Page>) {
         if let Some(index) = self.entries.iter().position(|(k, _)| k == &key) {
             let old = self.entries.remove(index).unwrap();
-            self.bytes -= old.0.1 as usize;
+            self.bytes -= old.0.2 as usize;
         }
         // Keep the previous worst-case encoded-byte budget, but allow small
         // metadata pages to survive large scans instead of evicting at 128 items.
-        while self.entries.len() >= 4096 || self.bytes + key.1 as usize > 8 * 1024 * 1024 {
+        while self.entries.len() >= 4096 || self.bytes + key.2 as usize > 8 * 1024 * 1024 {
             let Some(old) = self.entries.pop_front() else {
                 break;
             };
-            self.bytes -= old.0.1 as usize;
+            self.bytes -= old.0.2 as usize;
         }
-        self.bytes += key.1 as usize;
+        self.bytes += key.2 as usize;
         self.entries.push_back((key, page));
     }
 }
+#[path = "object_name.rs"]
+mod object_name;
+pub(crate) use object_name::{Kind, pack_epoch};
 type Prepared = crate::btree::Prepared<tree::Metadata>;
 #[path = "online_gc.rs"]
 mod online_gc;
@@ -118,6 +138,7 @@ struct Inner {
     base: Arc<dyn ObjectStore>,
     prefix: String,
     fs: [u8; 16],
+    names: object_name::ObjectNameKey,
     key: SecretKey,
     suite: Algorithm,
     metrics: Counters,
@@ -257,6 +278,7 @@ impl NamespaceStore {
                 base,
                 prefix,
                 fs,
+                names: object_name::ObjectNameKey::new(&key, &fs),
                 key,
                 suite,
                 metrics: Counters::default(),
@@ -344,20 +366,35 @@ impl NamespaceStore {
     fn root_key(&self) -> String {
         format!("{}namespace/root", self.inner.prefix)
     }
-    fn page_key(&self, r: &Reference) -> String {
-        format!(
-            "{}namespace/pages/{}",
-            self.inner.prefix,
-            uuid::Uuid::from_bytes(r.id).simple()
-        )
+    pub(crate) fn page_key(&self, r: &Reference) -> String {
+        self.address(Kind::Page, r.epoch, r.id)
     }
     fn value_key(&self, key: &str, r: &Reference) -> String {
-        format!(
-            "{}namespace/objects/{}.{}",
-            self.inner.prefix,
-            crate::crypto::naming::route_hmac(key).unwrap_or(key),
-            uuid::Uuid::from_bytes(r.id).simple()
-        )
+        let name = self.address(
+            if key.starts_with("packs/") {
+                Kind::Journal
+            } else {
+                Kind::Value
+            },
+            r.epoch,
+            r.attempt.unwrap_or(r.id),
+        );
+        #[cfg(test)]
+        note_test_key(
+            &name,
+            format!(
+                "/namespace/objects/{}.",
+                crate::crypto::naming::route_hmac(key).unwrap_or(key)
+            ),
+        );
+        name
+    }
+    fn journal_pack(&self, key: &str) -> bool {
+        key.strip_prefix(&self.inner.prefix)
+            .and_then(|s| s.strip_prefix("packs/"))
+            .is_some_and(|s| {
+                s.len() == 32 && s.starts_with("00000000") && self.pack_id(key).is_some()
+            })
     }
     fn relative<'a>(&self, key: &'a str) -> Result<&'a str> {
         let relative = key
@@ -370,14 +407,17 @@ impl NamespaceStore {
     }
     fn direct(&self, key: &str) -> bool {
         key == format!("{}header", self.inner.prefix)
-            || key.starts_with(&format!("{}packs/", self.inner.prefix))
+            || (key.starts_with(&format!("{}packs/", self.inner.prefix)) && !self.journal_pack(key))
     }
     pub async fn initialize(&self) -> Result<()> {
         let root = Root {
             generation: 0,
             tree: None,
             recent: vec![],
-            gc: Default::default(),
+            gc: crate::format::gc::State {
+                epoch_started: online_gc::now()?,
+                ..Default::default()
+            },
             flock_leases: Vec::new(),
         };
         let bytes = wire::seal(
@@ -513,12 +553,19 @@ impl NamespaceStore {
             snapshot: self.snapshot("read_view").await?,
         }))
     }
+    fn cache_key(&self, key: &str, r: &Reference) -> String {
+        if r.len > 0 && r.len as usize <= wire::MAX_INLINE {
+            format!("inline/{}/{}/{}", r.epoch, r.etag(), key)
+        } else {
+            self.value_key(key, r)
+        }
+    }
     fn cache_inline(&self, page: &Page) {
         if let Page::Leaf(entries) = page {
             let mut cache = self.inner.values.lock().unwrap();
             for entry in entries {
                 if !entry.inline.is_empty() {
-                    let key = self.value_key(&entry.key, &entry.value);
+                    let key = self.cache_key(&entry.key, &entry.value);
                     if cache.get(&key, entry.inline.len()).is_none() {
                         cache.insert(&key, &entry.inline, &entry.value.etag());
                     }
@@ -527,7 +574,7 @@ impl NamespaceStore {
         }
     }
     async fn page(&self, r: &Reference, path: &[u8]) -> Result<Arc<Page>> {
-        let cache_key = (r.id, r.len, Vec::new());
+        let cache_key = (r.epoch, r.id, r.len, Vec::new());
         let cached = self.inner.pages.lock().unwrap().get(&cache_key);
         if let Some(page) = cached {
             page.validate_context(path)?;
@@ -583,7 +630,7 @@ impl NamespaceStore {
         }
         // The authenticated root selects an immutable revision. Unlike
         // namespace/root, this ciphertext needs no conditional GET on reuse.
-        let name = self.value_key(key, r);
+        let name = self.cache_key(key, r);
         if let Some(object) = self.inner.values.lock().unwrap().get(&name, limit) {
             if object.bytes.len() != r.len as usize {
                 return Err("namespace object length mismatch".into());
@@ -642,7 +689,7 @@ impl NamespaceStore {
         let mut visited = BTreeSet::new();
         let mut scanned = 0usize;
         while let Some((reference, path)) = todo.pop() {
-            if !visited.insert(reference.id) || visited.len() > scan_limit {
+            if !visited.insert((reference.epoch, reference.id)) || visited.len() > scan_limit {
                 return Err("namespace inventory page limit or repeated page".into());
             }
             match self.page(&reference, &path).await?.as_ref() {
@@ -906,18 +953,17 @@ impl NamespaceStore {
                         }),
                     );
                 }
-                Some((reference, journaled, Some(bytes), inline)) => {
+                Some((mut reference, journaled, Some(bytes), inline)) => {
+                    if journaled {
+                        reference.epoch = snapshot.root.gc.current_epoch;
+                        reference.attempt = Some(crypto::random_uuid()?);
+                    }
                     let name = self.value_key(&key, &reference);
                     let owner = self.clone();
                     let etag = reference.etag();
                     let logical_key = format!("{}{}", owner.inner.prefix, key);
-                    let id = reference.id;
                     uploads.spawn(async move {
-                        if journaled {
-                            owner.reserve_wal(id, &name, &bytes).await?;
-                        } else {
-                            owner.reserve_upload(&name, &bytes).await?;
-                        }
+                        owner.reserve_upload(&name, &bytes).await?;
                         let uploaded = owner
                             .inner
                             .base
@@ -939,18 +985,11 @@ impl NamespaceStore {
                                     .insert(&name, &bytes, &etag);
                                 Ok::<(), ConnectionError>(())
                             }
-                            PutResult::Conflict => {
-                                let existing =
-                                    owner.inner.base.get_immutable(&name, bytes.len()).await?;
-                                if existing.is_some_and(|o| o.bytes == bytes) {
-                                    Ok(())
-                                } else {
-                                    Err(Box::new(RevisionUploadFailure {
-                                        key: logical_key,
-                                        source: "immutable namespace value collision".into(),
-                                    }) as ConnectionError)
-                                }
-                            }
+                            PutResult::Conflict => Err(Box::new(RevisionUploadFailure {
+                                key: logical_key,
+                                source: "immutable namespace value collision".into(),
+                            })
+                                as ConnectionError),
                         }
                     });
                     changes.insert(
@@ -973,11 +1012,14 @@ impl NamespaceStore {
         // Revisions and COW pages have preallocated immutable references, so
         // their uploads can overlap. Drain their shared queue before root CAS.
         let mut prepared = Prepared::new();
+        // A successful create-only history PUT gives each attempt a unique
+        // receipt even if two writers draw the same transaction UUID.
+        let mut attempted_receipt = (0, [0; 16]);
         let mut attempted_generation = snapshot.root.generation;
         for attempt in 0..ATTEMPTS {
             if attempt > 0 {
                 snapshot = self.snapshot("maintenance").await?;
-                if snapshot.root.recent.contains(&transaction.id) {
+                if snapshot.root.recent.contains(&attempted_receipt) {
                     self.inner.metrics.commits.fetch_add(1, Ordering::Relaxed);
                     publication.published(self);
                     self.finish_deletes(&data_deletes).await?;
@@ -1005,7 +1047,7 @@ impl NamespaceStore {
                 if attempt > 1 {
                     transaction.backoff(preparation_started.elapsed()).await;
                     snapshot = self.snapshot("maintenance").await?;
-                    if snapshot.root.recent.contains(&transaction.id) {
+                    if snapshot.root.recent.contains(&attempted_receipt) {
                         self.inner.metrics.commits.fetch_add(1, Ordering::Relaxed);
                         publication.published(self);
                         self.finish_deletes(&data_deletes).await?;
@@ -1032,7 +1074,12 @@ impl NamespaceStore {
             }
             // Check after resolving any previous uncertain outcome. Reusing a
             // prepared tree after an epoch-closing CAS is unsafe.
-            publication.check(snapshot.root.gc.closed_epoch)?;
+            if publication.epoch != snapshot.root.gc.current_epoch {
+                if publication.grants.is_empty() {
+                    return Ok(false);
+                }
+                return Err(stale_view().into());
+            }
             let nodes = match self
                 .apply(
                     snapshot.root.tree.clone(),
@@ -1061,7 +1108,8 @@ impl NamespaceStore {
                 self.finish_tree(nodes, &mut uploads),
                 self.append_history(&snapshot.root, transaction),
             )?;
-            let mut recent = vec![transaction.id];
+            attempted_receipt = (history.epoch, history.id);
+            let mut recent = vec![attempted_receipt];
             recent.extend(
                 snapshot
                     .root
@@ -1129,7 +1177,7 @@ impl NamespaceStore {
                     if self
                         .snapshot("maintenance")
                         .await
-                        .is_ok_and(|s| s.root.recent.contains(&transaction.id))
+                        .is_ok_and(|s| s.root.recent.contains(&attempted_receipt))
                     {
                         self.inner.metrics.commits.fetch_add(1, Ordering::Relaxed);
                         publication.published(self);
@@ -1196,10 +1244,10 @@ impl NamespaceStore {
             let mut local = BTreeSet::new();
             let mut todo = vec![(tree, vec![])];
             while let Some((r, path)) = todo.pop() {
-                if !local.insert(r.id) {
+                if !local.insert((r.epoch, r.id)) {
                     return Err("namespace sweep repeated page".into());
                 }
-                if let Some(len) = visited.get(&r.id) {
+                if let Some(len) = visited.get(&(r.epoch, r.id)) {
                     if *len != r.len {
                         return Err("namespace sweep shared page reference mismatch".into());
                     }
@@ -1212,7 +1260,7 @@ impl NamespaceStore {
                     return Err("namespace sweep page limit exceeded".into());
                 }
                 let page = self.page(&r, &path).await?;
-                visited.insert(r.id, r.len);
+                visited.insert((r.epoch, r.id), r.len);
                 marked.insert(self.page_key(&r));
                 match page.as_ref() {
                     Page::Leaf(entries) => {
@@ -1240,6 +1288,7 @@ impl NamespaceStore {
         if snapshot.root.gc.scanning.is_some() || gc.pending.is_some() {
             return Err("finish pending GC before standalone namespace sweep".into());
         }
+        let mut rotated = false;
         if snapshot.root.gc.history.is_some() {
             let history = self.gc_history(&snapshot.root, usize::MAX).await?;
             if history.iter().any(|(_, h)| {
@@ -1261,6 +1310,15 @@ impl NamespaceStore {
                 });
                 self.reset_checkpoint(snapshot.root.clone(), snapshot.etag.clone(), &index)
                     .await?;
+                rotated = true;
+            }
+        }
+        if !rotated {
+            // Never inventory an open epoch for later physical deletion.
+            let mut fenced = snapshot.root.clone();
+            fenced.gc.advance_epoch(online_gc::now()?)?;
+            if !self.replace_register(&snapshot, &fenced).await? {
+                return Err("namespace changed before offline epoch closure".into());
             }
         }
         let (gc, _) = self.gc_register().await?;
@@ -1540,6 +1598,8 @@ impl Transaction {
             Some(reference) if reference.len as usize == bytes.len() => reference.clone(),
             Some(_) => return Err("prepared namespace revision length mismatch".into()),
             None => Reference {
+                attempt: None,
+                epoch: self.snapshot.root.gc.current_epoch,
                 id: crypto::random_uuid()?,
                 len: bytes.len() as u32,
             },
@@ -1617,6 +1677,28 @@ impl Transaction {
         Ok(())
     }
 }
+async fn journal_range(
+    store: &dyn ObjectStore,
+    key: &str,
+    offset: u64,
+    len: usize,
+) -> Result<Option<StoredObject>> {
+    let Some(mut object) = store
+        .get(key, crate::format::data_chunk::MAX_PACK_BYTES as usize)
+        .await?
+    else {
+        return Ok(None);
+    };
+    let start = usize::try_from(offset)?;
+    let end = start.checked_add(len).ok_or("record range overflow")?;
+    object.bytes = object
+        .bytes
+        .get(start..end)
+        .ok_or("record outside WAL pack")?
+        .to_vec();
+    Ok(Some(object))
+}
+
 impl ObjectStore for NamespaceStore {
     fn namespace_store(&self) -> Option<NamespaceStore> {
         Some(self.clone())
@@ -1643,6 +1725,9 @@ impl ObjectStore for NamespaceStore {
         key: &'a str,
         limit: usize,
     ) -> BoxFuture<'a, Result<Option<StoredObject>>> {
+        if self.journal_pack(key) {
+            return self.get(key, limit);
+        }
         self.inner.base.get_data(key, limit)
     }
     fn get_data_range<'a>(
@@ -1651,6 +1736,9 @@ impl ObjectStore for NamespaceStore {
         offset: u64,
         len: usize,
     ) -> BoxFuture<'a, Result<Option<StoredObject>>> {
+        if self.journal_pack(key) {
+            return Box::pin(journal_range(self, key, offset, len));
+        }
         self.inner.base.get_data_range(key, offset, len)
     }
     fn put<'a>(
@@ -1894,6 +1982,9 @@ impl ObjectStore for Transaction {
         key: &'a str,
         limit: usize,
     ) -> BoxFuture<'a, Result<Option<StoredObject>>> {
+        if self.owner.journal_pack(key) {
+            return self.get(key, limit);
+        }
         self.owner.inner.base.get_data(key, limit)
     }
     fn get_data_range<'a>(
@@ -1902,6 +1993,9 @@ impl ObjectStore for Transaction {
         offset: u64,
         len: usize,
     ) -> BoxFuture<'a, Result<Option<StoredObject>>> {
+        if self.owner.journal_pack(key) {
+            return Box::pin(journal_range(self, key, offset, len));
+        }
         self.owner.inner.base.get_data_range(key, offset, len)
     }
     fn put<'a>(
@@ -2137,6 +2231,9 @@ impl ObjectStore for Preupload {
         key: &'a str,
         limit: usize,
     ) -> BoxFuture<'a, Result<Option<StoredObject>>> {
+        if self.owner.journal_pack(key) {
+            return self.get(key, limit);
+        }
         self.owner.inner.base.get_data(key, limit)
     }
     fn get_data_range<'a>(
@@ -2145,6 +2242,9 @@ impl ObjectStore for Preupload {
         offset: u64,
         len: usize,
     ) -> BoxFuture<'a, Result<Option<StoredObject>>> {
+        if self.owner.journal_pack(key) {
+            return Box::pin(journal_range(self, key, offset, len));
+        }
         self.owner.inner.base.get_data_range(key, offset, len)
     }
     fn put<'a>(
@@ -2167,6 +2267,8 @@ impl ObjectStore for Preupload {
                 );
             }
             let reference = Reference {
+                attempt: None,
+                epoch: self.owner.current_epoch(),
                 id: crypto::random_uuid()?,
                 len: bytes.len() as u32,
             };
@@ -2328,6 +2430,9 @@ impl ObjectStore for Frozen {
         key: &'a str,
         limit: usize,
     ) -> BoxFuture<'a, Result<Option<StoredObject>>> {
+        if self.owner.journal_pack(key) {
+            return self.get(key, limit);
+        }
         self.owner.inner.base.get_data(key, limit)
     }
     fn get_data_range<'a>(
@@ -2336,6 +2441,9 @@ impl ObjectStore for Frozen {
         offset: u64,
         len: usize,
     ) -> BoxFuture<'a, Result<Option<StoredObject>>> {
+        if self.owner.journal_pack(key) {
+            return Box::pin(journal_range(self, key, offset, len));
+        }
         self.owner.inner.base.get_data_range(key, offset, len)
     }
     fn head_etag<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<String>> {

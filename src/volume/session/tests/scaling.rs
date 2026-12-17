@@ -142,17 +142,23 @@ async fn conditional_upload_retry_keeps_bytes_and_does_not_rebase_stale_etag() {
     let server = Server::new();
     let connection = Connection::test_client_attempts(&server.endpoint, 3);
     // The server stores the chunk and drops the successful response. The SDK
-    // retries the same create-only PUT; readback must resolve its ensuing 412.
+    // retries the same create-only PUT. Its ensuing 412 cannot grant ownership.
     *server.state.lose_put_once.lock().unwrap() = Some((false, true));
     let bytes = vec![37; 128 * 1024];
-    let etag = match connection
-        .put_data("unit/retry", bytes.clone(), None)
+    assert!(matches!(
+        connection
+            .put_data("unit/retry", bytes.clone(), None)
+            .await
+            .unwrap(),
+        PutResult::Conflict
+    ));
+    let existing = connection
+        .get_data("unit/retry", bytes.len())
         .await
         .unwrap()
-    {
-        PutResult::Applied(etag) => etag,
-        PutResult::Conflict => panic!("lost success was not resolved"),
-    };
+        .unwrap();
+    assert_eq!(existing.bytes, bytes);
+    let etag = existing.etag;
     assert_eq!(server.state.completed.load(Ordering::SeqCst), 1);
     assert_eq!(server.state.started.load(Ordering::SeqCst), 2);
     assert!(matches!(
@@ -195,7 +201,12 @@ pub(super) async fn large(server: &Server) -> (Arc<Volume>, [u8; 16]) {
     .unwrap();
     let loaded = v.create(v.root, "large", inode::FILE).await.unwrap();
     let id = loaded.body.id;
-    let object = [72; 16];
+    let object = v
+        .store
+        .namespace_store()
+        .unwrap()
+        .new_pack_id(false)
+        .unwrap();
     let mut body = loaded.body.clone();
     body.generation = 6000;
     body.content = InodeContent::Chunks(ChunkedContent {

@@ -9,7 +9,6 @@ pub struct OrphanGcReport {
     pub expired_logs: usize,
     pub adopted: usize,
     pub marked: usize,
-    pub still_reserved: usize,
     pub absent: usize,
     pub mismatched: usize,
     pub candidate_objects: usize,
@@ -22,27 +21,38 @@ pub struct OrphanGcReport {
 
 impl NamespaceStore {
     /// Complete listing before deleting anything. Some gateways paginate by offset.
-    async fn reservation_inventory(&self, limit: usize) -> Result<BTreeMap<String, Reservation>> {
+    async fn reservation_inventory(
+        &self,
+        limit: usize,
+        current: u64,
+        report: &mut OrphanGcReport,
+    ) -> Result<BTreeMap<String, Reservation>> {
         let prefix = format!("{}namespace/reservations/", self.inner.prefix);
         let mut logs = BTreeMap::new();
         let mut remaining = limit;
         let mut next: Option<String> = None;
         loop {
-            let page = self
-                .inner
-                .base
-                .list_page_limited(&prefix, next.as_deref(), limit - logs.len())
-                .await?;
+            let page = self.inner.base.list_page(&prefix, next.as_deref()).await?;
             if page.objects.is_empty() && page.next.is_some() {
                 return Err("empty reservation listing page with continuation".into());
             }
-            if page.objects.len() > limit - logs.len() {
-                return Err("reservation inventory limit exceeded".into());
-            }
+            // Open cohorts only cost LIST. They do not consume the
+            // decoded member budget or require a GET to count them.
+            report.logs = report
+                .logs
+                .checked_add(page.objects.len())
+                .ok_or("reservation log count overflow")?;
             // Bound both concurrent control GETs and decoded log buffers.
             for chunk in page.objects.chunks(4) {
                 let mut jobs = tokio::task::JoinSet::new();
                 for object in chunk {
+                    if self
+                        .log_epoch(&object.key)
+                        .ok_or("invalid reservation address")?
+                        >= current
+                    {
+                        continue;
+                    }
                     let owner = self.clone();
                     let key = object.key.clone();
                     jobs.spawn(async move {
@@ -71,25 +81,20 @@ impl NamespaceStore {
 
     /// Never modify the epoch under an active scan or pending deletion plan.
     /// A losing CAS must re-read both the winning root and its maintenance state.
-    async fn orphan_snapshot(
-        &self,
-        latest: u64,
-        now: u64,
-        delete: bool,
-    ) -> Result<Option<Snapshot>> {
+    async fn orphan_snapshot(&self, now: u64, delete: bool) -> Result<Option<Snapshot>> {
         for _ in 0..ATTEMPTS {
             let current = self.snapshot("orphan_gc").await?;
             let gc = &current.root.gc;
             if gc.scanning.is_some() || self.gc_register().await?.0.pending.is_some() {
                 return Ok(None);
             }
-            if !delete || latest <= gc.closed_epoch {
+            // Standalone orphan collection can rotate an idle cohort. Used GC
+            // already rotates when capturing a scan, regardless of wall time.
+            if !delete || now.saturating_sub(gc.epoch_started) < 3600 {
                 return Ok(Some(current));
             }
             let mut root = current.root.clone();
-            root.gc.closed_epoch = now;
-            // Read back the actual root after success, too. A different
-            // collector could already have started a scan at that point.
+            root.gc.advance_epoch(now)?;
             self.replace_register(&current, &root).await?;
         }
         Err("orphan GC epoch closure retry budget exhausted".into())
@@ -103,22 +108,31 @@ impl NamespaceStore {
         if limit == 0 {
             return Err("empty reservation inventory budget".into());
         }
-        let logs = self.reservation_inventory(limit).await?;
-        let now = online_gc::now()?;
-        let mut report = OrphanGcReport {
-            logs: logs.len(),
-            ..Default::default()
-        };
-        let expired = logs.iter().filter(|(_, batch)| batch.epoch <= now);
-        report.expired_logs = expired.clone().count();
-        let Some(latest) = expired.clone().map(|(_, batch)| batch.epoch).max() else {
-            return Ok(report);
-        };
-        let (checkpoint, _) = self.gc_register().await?;
-        let Some(snapshot) = self.orphan_snapshot(latest, now, delete).await? else {
+        let mut report = OrphanGcReport::default();
+        let Some(snapshot) = self.orphan_snapshot(online_gc::now()?, delete).await? else {
             report.deferred = true;
             return Ok(report);
         };
+        let current_epoch = snapshot.root.gc.current_epoch;
+        let (mut checkpoint, etag) = self.gc_register().await?;
+        if checkpoint.pending.is_some() || checkpoint.cleaned_epoch >= current_epoch {
+            report.deferred = true;
+            return Ok(report);
+        }
+        // Always rediscover late logs below the watermark. An old PUT can
+        // finish after the listing that originally drained its epoch.
+        let logs = self
+            .reservation_inventory(limit, current_epoch, &mut report)
+            .await?;
+        report.expired_logs = logs.len();
+        if logs.is_empty() {
+            if delete && checkpoint.cleaned_epoch < current_epoch - 1 {
+                checkpoint.cleaned_epoch = current_epoch - 1;
+                report.deferred = !self.replace_gc(checkpoint, Some(&etag)).await?;
+            }
+            return Ok(report);
+        }
+        let expired = logs.iter();
         let names = expired
             .clone()
             .flat_map(|(_, log)| log.members.iter().map(|m| m.key.as_str()))
@@ -135,13 +149,7 @@ impl NamespaceStore {
                 return Err(e);
             }
         };
-        // A retried upload may have logged the same immutable name twice.
-        // No expired reservation can cancel another still-open reservation.
-        let open: BTreeSet<_> = logs
-            .values()
-            .filter(|b| b.epoch > now)
-            .flat_map(|b| b.members.iter().map(|m| &m.key))
-            .collect();
+        let mut drained = current_epoch - 1;
         let mut candidates = BTreeMap::new();
         let mut collisions = BTreeSet::new();
         let mut releasable = Vec::new();
@@ -149,16 +157,12 @@ impl NamespaceStore {
             let mut keep = false;
             for member in &batch.members {
                 if marked.contains(&member.key) {
-                    // Metadata has no RC entry. Keep its discovery log until
-                    // replacement makes it unreachable and deletion succeeds.
+                    // G owns the RC pages and R owns the unconsumed history.
+                    // Both retire replaced pages through the deletion queue.
                     report.marked += 1;
-                    keep = true;
                 } else if adopted.contains(&member.key) {
                     // Includes durable zero entries and the winning delta suffix.
                     report.adopted += 1;
-                } else if open.contains(&member.key) {
-                    report.still_reserved += 1;
-                    keep = true;
                 } else {
                     match self.matches_reservation(member).await {
                         Ok(true) => {
@@ -173,6 +177,9 @@ impl NamespaceStore {
                         Err(e) => return Err(e),
                     }
                 }
+            }
+            if keep {
+                drained = drained.min(batch.epoch - 1);
             }
             if !keep {
                 releasable.push(key);
@@ -189,7 +196,7 @@ impl NamespaceStore {
         // can replace the RC roots and truncate history, so retry that case.
         let current = self.snapshot("orphan_gc_verify").await?;
         let (gc, _) = self.gc_register().await?;
-        if current.root.gc.closed_epoch < latest
+        if current.root.gc.current_epoch != current_epoch
             || current.root.gc.scanning.is_some()
             || gc.pending.is_some()
             || gc.revision != checkpoint.revision
@@ -208,6 +215,10 @@ impl NamespaceStore {
         for key in releasable {
             self.inner.base.delete(key).await?;
             report.deleted_logs += 1;
+        }
+        if drained > checkpoint.cleaned_epoch {
+            checkpoint.cleaned_epoch = drained;
+            report.deferred = !self.replace_gc(checkpoint, Some(&etag)).await?;
         }
         Ok(report)
     }

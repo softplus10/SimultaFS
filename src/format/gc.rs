@@ -12,6 +12,8 @@ pub const CLOCK_MARGIN: u64 = 30;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct GcRoot {
+    /// Last fully processed closed cohort. Late logs are still inventoried.
+    pub cleaned_epoch: u64,
     pub revision: u64,
     pub applied: u64,
     pub cleaned: u64,
@@ -19,9 +21,9 @@ pub struct GcRoot {
     pub rc: Option<Reference>,
     pub pinned: Option<Reference>,
     pub pending: Option<Reference>,
-    pub installed: Option<[u8; 16]>,
+    pub installed: Option<Reference>,
 }
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct State {
     pub control: u64,
     pub history: Option<Reference>,
@@ -29,9 +31,9 @@ pub struct State {
     pub last_collection: u64,
     /// Oldest transaction generation allowed to publish after a GC capture.
     pub floor: u64,
-    /// No object first published by a later CAS may use a reservation
-    /// with a deadline at or before this Unix second.
-    pub closed_epoch: u64,
+    /// The only epoch allowed to first publish new immutable keys.
+    pub current_epoch: u64,
+    pub epoch_started: u64,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ReservedObject {
@@ -111,9 +113,30 @@ pub struct Deletions {
     pub keys: Vec<String>,
 }
 
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            current_epoch: 1,
+            epoch_started: 0,
+            control: 0,
+            history: None,
+            scanning: None,
+            last_collection: 0,
+            floor: 0,
+        }
+    }
+}
 impl State {
+    pub(crate) fn advance_epoch(&mut self, now: u64) -> Result<(), FormatError> {
+        if self.current_epoch >= u32::MAX as u64 {
+            return Err(FormatError::Invalid("epoch exhausted"));
+        }
+        self.current_epoch += 1;
+        self.epoch_started = now;
+        Ok(())
+    }
     pub fn validate(&self, generation: u64) -> Result<(), FormatError> {
-        if self.floor > generation {
+        if self.floor > generation || !(1..=u32::MAX as u64).contains(&self.current_epoch) {
             return Err(FormatError::Invalid("GC floor"));
         }
         for r in self.history.iter().chain(&self.scanning) {
@@ -128,7 +151,10 @@ impl GcRoot {
             || (self.pending.is_none() && self.cleaned != self.applied)
             || (self.applied != 0 && self.rc.is_none())
             || self.pinned.is_some() && (self.rc.is_none() || self.pinned == self.rc)
-            || self.installed == Some([0; 16])
+            || self
+                .installed
+                .as_ref()
+                .is_some_and(|r| r.validate(MAX_RECORD).is_err())
         {
             return Err(FormatError::Invalid("GC checkpoint"));
         }

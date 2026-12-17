@@ -20,11 +20,16 @@ async fn remote(server: &Server) -> Arc<Volume> {
     .unwrap()
 }
 async fn configured(server: &Server) -> Arc<Volume> {
-    let base = Volume::format(
+    let base = Volume::format_with_metadata_and_gc_policy(
         Connection::test_client(&server.endpoint),
         "unit/".into(),
         b"local WAL",
         WriterPolicy::default(),
+        crate::format::metadata::Metadata::new(0, 0, 0o755),
+        crate::volume::GcPolicy {
+            retention_seconds: 0,
+            ..Default::default()
+        },
     )
     .await
     .unwrap();
@@ -294,7 +299,7 @@ async fn encrypted_cache_read_yields_while_sqlite_is_busy() {
         release.send(()).unwrap();
     });
     let read =
-        tokio::spawn(async move { v.store.get_data_range(&v.data_name(&[9; 16]), 0, 1).await });
+        tokio::spawn(async move { v.store.get_data_range(&v.data_name(&[0; 16]), 0, 1).await });
     let before = std::time::Instant::now();
     tokio::time::sleep(Duration::from_millis(20)).await;
     assert!(
@@ -663,7 +668,7 @@ async fn flock_namespace_wal_replay_rejects_the_recaptured_inode() {
 }
 
 #[tokio::test]
-async fn replay_recovers_a_matching_pack_uploaded_before_the_root_commit() {
+async fn replay_uploads_the_cached_pack_only_in_the_publication_lane() {
     let server = Server::new();
     let v = configured(&server).await;
     let q = v.enable_commit_queue().unwrap();
@@ -673,7 +678,7 @@ async fn replay_recovers_a_matching_pack_uploaded_before_the_root_commit() {
     let data = vec![74; 4096];
     file.write(0, &data).await.unwrap();
     file.commit().await.unwrap();
-    assert_eq!(server.state.pack_puts.load(Ordering::SeqCst), 1);
+    assert_eq!(server.state.pack_puts.load(Ordering::SeqCst), 0);
     let observer = remote(&server).await;
     assert!(
         observer
@@ -704,7 +709,7 @@ async fn wal_pack_survives_epoch_closure_and_restart_before_publication() {
     let id;
     let data = vec![79; 8192];
     let extra = crate::crypto::random_uuid().unwrap();
-    let hold;
+    let pack;
     {
         let v = configured(&server).await;
         let _queue = v.enable_commit_queue().unwrap();
@@ -714,82 +719,59 @@ async fn wal_pack_survives_epoch_closure_and_restart_before_publication() {
         file.write(0, &data).await.unwrap();
         file.commit().await.unwrap();
         observer = remote(&server).await;
-        let pack = pieces(&file.base.body)[0].object;
-        hold = format!(
-            "unit/namespace/reservations/{}",
-            uuid::Uuid::from_bytes(pack).simple()
-        );
-        let ns = observer.store.namespace_store().unwrap();
-        let log = ns.get_reservation(&hold).await.unwrap();
-        assert_eq!(log.epoch, u64::MAX);
-        assert_eq!(log.members[0].key, observer.data_name(&pack));
-
-        // Simulate a previous preparation that uploaded a different pack
-        // for this receipt. Rebase must not release an admitted owner's holds.
+        pack = pieces(&file.base.body)[0].object;
+        assert_eq!(crate::storage::namespace::pack_epoch(&pack), 0);
+        assert!(v.journal().unwrap().cached_object(pack).unwrap().is_some());
+        // A discarded preparation shares this receipt. Keep the admitted
+        // owner's encrypted cache until replay confirms publication.
         let journal = v.journal().unwrap();
         let (records, _) = journal.namespace_records().unwrap();
         let owner = records.iter().find_map(|r| r.owner).unwrap();
         journal.cache_object(extra, owner, vec![9; 32]).unwrap();
-        ns.put_wal_pack(extra, vec![9; 32], false).await.unwrap();
         v.local_namespace()
             .unwrap()
             .abandon_uploads(owner)
             .await
             .unwrap();
-        assert_eq!(ns.get_reservation(&hold).await.unwrap().epoch, u64::MAX);
         assert!(journal.cached_object(extra).unwrap().is_some());
     }
-    // Simulate time passing by expiring every timed batch. A different
-    // mount closes the epoch while this cache is offline.
     let ns = observer.store.namespace_store().unwrap();
-    let logs: Vec<_> = server
-        .state
-        .objects
-        .lock()
-        .unwrap()
-        .keys()
-        .filter(|k| k.starts_with("unit/namespace/reservations/"))
-        .cloned()
-        .collect();
-    for key in logs {
-        let mut batch = ns.get_reservation(&key).await.unwrap();
-        if batch.epoch == u64::MAX {
-            continue;
-        }
-        batch.epoch = 1;
-        server
-            .state
-            .objects
-            .lock()
-            .unwrap()
-            .get_mut(&key)
-            .unwrap()
-            .0 = ns.seal_gc(&key, &batch.encode().unwrap()).unwrap();
-    }
-    assert!(observer.collect_orphans(true).await.unwrap().expired_logs > 0);
-    assert!(ns.gc_root().await.unwrap().0.gc.closed_epoch > 0);
-    assert_eq!(ns.get_reservation(&hold).await.unwrap().epoch, u64::MAX);
+    let scan = ns.gc_begin().await.unwrap();
+    ns.gc_finish_idle(&scan).await.unwrap();
+    observer.collect_orphans(true).await.unwrap();
+    assert!(ns.gc_root().await.unwrap().0.gc.current_epoch > 1);
     let v = attach(&server, remote(&server).await).await;
     let q = v.enable_commit_queue().unwrap();
     let worker = tokio::spawn(q.clone().run());
     q.barrier().await.unwrap();
     assert!(v.journal().unwrap().conflict(id).unwrap().is_none());
-    assert_ne!(ns.get_reservation(&hold).await.unwrap().epoch, u64::MAX);
+    assert!(v.journal().unwrap().cached_object(extra).unwrap().is_none());
+    let scan = ns.gc_begin().await.unwrap();
+    ns.gc_finish_idle(&scan).await.unwrap();
     observer.collect_orphans(true).await.unwrap();
-    assert!(!server.state.objects.lock().unwrap().contains_key(&hold));
-    assert!(
-        !server
-            .state
-            .objects
-            .lock()
-            .unwrap()
-            .contains_key(&observer.data_name(&extra))
-    );
     let mut reader = observer
         .file(observer.load(id).await.unwrap(), &server.cache)
         .unwrap();
     assert_eq!(reader.read(0, data.len()).await.unwrap(), data);
     finish(&q, worker).await;
+    drop(reader);
+    let spilled = || {
+        server
+            .state
+            .objects
+            .lock()
+            .unwrap()
+            .keys()
+            .filter(|key| key.contains("/namespace/packs/"))
+            .count()
+    };
+    assert_eq!(spilled(), 1);
+    observer.unlink(observer.root, "delayed").await.unwrap();
+    for _ in 0..4 {
+        observer.collect_garbage_online(true).await.unwrap();
+        observer.collect_orphans(true).await.unwrap();
+    }
+    assert_eq!(spilled(), 0);
 }
 
 #[tokio::test]
@@ -806,17 +788,10 @@ async fn abandoned_wal_upload_before_admission_is_released_on_restart() {
         };
         let journal = volume.journal().unwrap();
         journal.cache_object(id, owner, vec![12; 32]).unwrap();
-        volume
-            .store
-            .namespace_store()
-            .unwrap()
-            .put_wal_pack(id, vec![12; 32], false)
-            .await
-            .unwrap();
     }
     let observer = remote(&server).await;
     let key = observer.data_name(&id);
-    assert!(server.state.objects.lock().unwrap().contains_key(&key));
+    assert!(!server.state.objects.lock().unwrap().contains_key(&key));
     let resumed = attach(&server, remote(&server).await).await;
     assert!(
         resumed
@@ -832,7 +807,7 @@ async fn abandoned_wal_upload_before_admission_is_released_on_restart() {
             .await
             .unwrap()
             .deleted_objects,
-        1
+        0
     );
     assert!(!server.state.objects.lock().unwrap().contains_key(&key));
 }

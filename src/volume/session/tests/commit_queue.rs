@@ -296,7 +296,7 @@ async fn indexed_publication_uploads_index_pages_before_the_lane() {
             .lock()
             .unwrap()
             .keys()
-            .filter(|k| k.contains("/namespace/objects/"))
+            .filter(|k| crate::storage::namespace::test_key(k).contains("/namespace/objects/"))
             .cloned()
             .collect::<std::collections::BTreeSet<_>>()
     };

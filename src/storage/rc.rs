@@ -299,7 +299,7 @@ impl NamespaceStore {
     ) -> Result<(BTreeSet<String>, BTreeSet<String>)> {
         let roots = |t: Option<&Reference>| {
             t.iter()
-                .map(|r| (r.id, ((*r).clone(), Vec::new())))
+                .map(|r| ((r.epoch, r.id), ((*r).clone(), Vec::new())))
                 .collect::<BTreeMap<_, _>>()
         };
         let mut sides = [roots(before), roots(after)];
@@ -344,7 +344,10 @@ impl NamespaceStore {
                         Page::Branch(children) => {
                             for child in children {
                                 if side
-                                    .insert(child.page.id, (child.page.clone(), child.context()))
+                                    .insert(
+                                        (child.page.epoch, child.page.id),
+                                        (child.page.clone(), child.context()),
+                                    )
                                     .is_some()
                                 {
                                     return Err("repeated child in COW frontier".into());
@@ -436,10 +439,9 @@ impl NamespaceStore {
         // Orphan GC authenticates both trees for control page reachability,
         // but keeps only candidate rows and rows needed to replay the suffix.
         if let Some(keys) = candidates {
-            let packs = format!("{}packs/", self.inner.prefix);
             for &key in keys {
-                let id = if let Some(s) = key.strip_prefix(&packs) {
-                    Identity::Pack(uuid::Uuid::parse_str(s)?.into_bytes())
+                let id = if let Some(id) = self.pack_id(key) {
+                    Identity::Pack(id)
                 } else {
                     Identity::Metadata(key.to_owned())
                 };
@@ -527,11 +529,7 @@ impl NamespaceStore {
             .into_keys()
             .filter_map(|id| match id {
                 Identity::Metadata(k) => Some(k),
-                Identity::Pack(p) => Some(format!(
-                    "{}packs/{}",
-                    self.inner.prefix,
-                    uuid::Uuid::from_bytes(p).simple()
-                )),
+                Identity::Pack(p) => Some(self.pack_name(p)),
                 Identity::Inode(_) => None,
             })
             .collect();

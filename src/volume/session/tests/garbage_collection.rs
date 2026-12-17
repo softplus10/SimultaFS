@@ -348,7 +348,12 @@ async fn volume_gc_keeps_shared_packs_until_the_last_inode_reference_is_removed(
     y.unwrap();
     // Construct an old two-inode pack explicitly. New writers isolate inodes,
     // but GC must continue preserving legacy multi-record shared objects.
-    let id = crypto::random_uuid().unwrap();
+    let id = v
+        .store
+        .namespace_store()
+        .unwrap()
+        .new_pack_id(false)
+        .unwrap();
     let name = v.data_name(&id);
     let lifetime = pieces(&a.base.body)[0].lifetime.clone();
     let mut encoded = Vec::new();

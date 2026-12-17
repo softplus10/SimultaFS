@@ -10,8 +10,8 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 const MAGIC: &[u8; 8] = b"SMTFSHDR";
 const CONFIG_MAGIC: &[u8; 8] = b"SMTFSCFG";
-/// Version 16 requires the split RC register and durable WAL reservations.
-pub const VERSION: u16 = 16;
+/// Version 17 requires epoch-bound encrypted object names.
+pub const VERSION: u16 = 17;
 pub const MAX_SIZE: usize = 1024 * 1024;
 pub const MAX_KEYSLOTS: usize = 64;
 pub const MAX_PARAMETERS: usize = 4096;

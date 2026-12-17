@@ -13,7 +13,6 @@ impl std::fmt::Display for ReservationMismatch {
 }
 impl std::error::Error for ReservationMismatch {}
 
-const UPLOAD_SECONDS: u64 = 3600;
 // A successful publication consumes its grants. Abandoned uploads must not
 // grow the mount's receipt table without bound when no collector is running.
 const MAX_GRANTS: usize = 65_536;
@@ -26,87 +25,26 @@ pub(super) struct Reservations {
     // These grants bridge the gap between upload and the transaction which
     // first publishes the object. The durable log is independently collectible.
     grants: Mutex<BTreeMap<String, u64>>,
-    last_epoch: AtomicU64,
-}
-
-fn uuid(name: &str) -> bool {
-    name.len() == 32
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 impl NamespaceStore {
-    pub(crate) fn reservation_epoch(&self) -> Result<u64> {
-        let deadline = online_gc::now()?
-            .checked_add(UPLOAD_SECONDS)
-            .ok_or("reservation epoch overflow")?;
-        // An operation may start before its actual batches are assembled.
-        // Its initial lower bound must cover every subsequent log, even if
-        // the local clock steps backwards.
-        let last = self
-            .inner
-            .reservations
-            .last_epoch
-            .fetch_max(deadline, Ordering::Relaxed);
-        let epoch = last.max(deadline);
-        if self
-            .inner
-            .known_root
-            .lock()
-            .unwrap()
-            .as_ref()
-            .is_some_and(|(s, _)| s.root.gc.closed_epoch >= epoch)
-        {
-            return Err(stale_view().into());
+    fn validate_member(&self, member: &ReservedObject) -> Result<u64> {
+        let (kind, epoch, _) = self
+            .parse_address(&member.key)
+            .ok_or("invalid reservation key")?;
+        let limit = if kind == Kind::Pack {
+            crate::format::data_chunk::MAX_PACK_BYTES
+        } else {
+            crate::format::inode::MAX_INODE_SIZE as u64
+        };
+        if member.len > limit || member.key.len() > 1024 {
+            return Err("invalid reservation member".into());
         }
         Ok(epoch)
     }
 
-    fn validate_member(&self, member: &ReservedObject) -> Result<()> {
-        let key = member
-            .key
-            .strip_prefix(&self.inner.prefix)
-            .ok_or("foreign reservation")?;
-        let valid = match key.split_once('/') {
-            Some(("packs", id)) => {
-                uuid(id) && member.len <= crate::format::data_chunk::MAX_PACK_BYTES
-            }
-            Some(("namespace", name))
-                if member.len <= crate::format::inode::MAX_INODE_SIZE as u64 =>
-            {
-                match name.split_once('/') {
-                    Some(("objects", revision)) => {
-                        revision.rsplit_once('.').is_some_and(|(name, id)| {
-                            uuid(id)
-                                && name.len() <= 1024
-                                && name
-                                    .split('/')
-                                    .all(|s| !s.is_empty() && s != "." && s != "..")
-                        })
-                    }
-                    Some(("pages" | "history" | "scans" | "releases" | "deletions" | "rc", id)) => {
-                        uuid(id)
-                    }
-                    _ => false,
-                }
-            }
-            _ => false,
-        };
-        if !valid || member.key.len() > 1024 {
-            return Err("invalid reservation member".into());
-        }
-        Ok(())
-    }
-
     pub(crate) async fn get_reservation(&self, key: &str) -> Result<Reservation> {
-        if !key
-            .strip_prefix(&self.inner.prefix)
-            .and_then(|name| name.strip_prefix("namespace/reservations/"))
-            .is_some_and(uuid)
-        {
-            return Err("invalid reservation name".into());
-        }
+        let epoch = self.log_epoch(key).ok_or("invalid reservation name")?;
         let object = self
             .inner
             .base
@@ -114,12 +52,14 @@ impl NamespaceStore {
             .await?
             .ok_or("missing reservation")?;
         let log = Reservation::decode(&self.open_gc(key, &object.bytes)?)?;
-        if log.epoch == 0 || log.members.is_empty() {
+        if log.epoch != epoch || log.members.is_empty() {
             return Err("invalid reservation epoch or member count".into());
         }
         let mut seen = BTreeSet::new();
         for member in &log.members {
-            self.validate_member(member)?;
+            if self.validate_member(member)? != epoch {
+                return Err("reservation epoch mismatch".into());
+            }
             if !seen.insert(&member.key) {
                 return Err("duplicate reservation member".into());
             }
@@ -153,15 +93,19 @@ impl NamespaceStore {
     }
 
     async fn put_reservation(&self, members: Vec<ReservedObject>) -> Result<u64> {
-        let epoch = self.reservation_epoch()?;
+        let epoch = self.validate_member(members.first().ok_or("empty reservation")?)?;
+        for member in &members {
+            if self.validate_member(member)? != epoch {
+                return Err("mixed reservation epochs".into());
+            }
+        }
         let plain = Reservation { epoch, members }.encode()?;
         for _ in 0..8 {
-            let key = self.gc_key(
-                "reservations",
-                &Reference {
-                    id: crypto::random_uuid()?,
-                    len: plain.len() as u32,
-                },
+            let key = format!(
+                "{}namespace/reservations/{}/{}",
+                self.inner.prefix,
+                self.cohort(epoch),
+                uuid::Uuid::from_bytes(crypto::random_uuid()?).simple()
             );
             let bytes = self.seal_gc(&key, &plain)?;
             // Direct create-only write. The log itself is never reserved.
@@ -173,13 +117,24 @@ impl NamespaceStore {
     }
 
     async fn flush_reservations(&self, batch: Batch) {
-        let (members, waiters): (Vec<_>, Vec<_>) = batch.into_iter().unzip();
-        let result = self
-            .put_reservation(members)
-            .await
-            .map_err(|e| e.to_string());
-        for waiter in waiters {
-            let _ = waiter.send(result.clone());
+        let mut groups = BTreeMap::<u64, Batch>::new();
+        for (member, ack) in batch {
+            match self.validate_member(&member) {
+                Ok(epoch) => groups.entry(epoch).or_default().push((member, ack)),
+                Err(e) => {
+                    let _ = ack.send(Err(e.to_string()));
+                }
+            }
+        }
+        for group in groups.into_values() {
+            let (members, waiters): (Vec<_>, Vec<_>) = group.into_iter().unzip();
+            let result = self
+                .put_reservation(members)
+                .await
+                .map_err(|e| e.to_string());
+            for waiter in waiters {
+                let _ = waiter.send(result.clone());
+            }
         }
     }
 
@@ -210,11 +165,7 @@ impl NamespaceStore {
                 tokio::spawn(async move { owner.flush_reservations(batch).await });
             }
         }
-        let epoch = rx.await??;
-        if online_gc::now()? >= epoch {
-            return Err(stale_view().into());
-        }
-        Ok(epoch)
+        rx.await?.map_err(Into::into)
     }
 
     pub(super) async fn reserve_upload(&self, key: &str, bytes: &[u8]) -> Result<u64> {
@@ -232,12 +183,7 @@ impl NamespaceStore {
         bytes: Vec<u8>,
         expected: Option<&str>,
     ) -> Result<PutResult> {
-        if expected.is_some()
-            || !key
-                .strip_prefix(&self.inner.prefix)
-                .and_then(|k| k.strip_prefix("packs/"))
-                .is_some_and(uuid)
-        {
+        if expected.is_some() || !matches!(self.parse_address(key), Some((Kind::Pack, _, _))) {
             return Err("pack PUT requires a fresh immutable pack key".into());
         }
         let (hash, bytes) = digest(bytes).await?;
@@ -262,8 +208,8 @@ impl NamespaceStore {
     fn record_grants(&self, keys: Vec<String>, epoch: u64) -> Result<()> {
         let mut grants = self.inner.reservations.grants.lock().unwrap();
         if grants.len() + keys.len() > MAX_GRANTS {
-            let now = online_gc::now()?;
-            grants.retain(|_, deadline| *deadline > now);
+            let now = self.current_epoch();
+            grants.retain(|_, epoch| *epoch >= now);
             let additional = keys.iter().filter(|k| !grants.contains_key(*k)).count();
             if grants.len() + additional > MAX_GRANTS {
                 return Err(Box::new(TransactionLimit("reservation receipt limit")));
@@ -288,16 +234,10 @@ async fn digest(bytes: Vec<u8>) -> Result<([u8; 32], Vec<u8>)> {
 }
 
 pub(super) struct Publication {
-    epoch: u64,
-    grants: Vec<String>,
+    pub(super) epoch: u64,
+    pub(super) grants: Vec<String>,
 }
 impl Publication {
-    pub(super) fn check(&self, closed_epoch: u64) -> Result<()> {
-        if self.epoch <= closed_epoch {
-            return Err(stale_view().into());
-        }
-        Ok(())
-    }
     pub(super) fn published(&self, owner: &NamespaceStore) {
         let mut grants = owner.inner.reservations.grants.lock().unwrap();
         for key in &self.grants {
@@ -307,14 +247,6 @@ impl Publication {
 }
 
 impl NamespaceStore {
-    fn pack_name(&self, id: [u8; 16]) -> String {
-        format!(
-            "{}packs/{}",
-            self.inner.prefix,
-            uuid::Uuid::from_bytes(id).simple()
-        )
-    }
-
     pub(super) fn record_release(
         &self,
         key: String,
@@ -339,11 +271,20 @@ impl NamespaceStore {
     pub(super) fn publication_guard(&self, tx: &Transaction) -> Result<Publication> {
         // All regular page, revision and history PUTs happen after this point.
         // Previously prepared objects carry the earlier actual upload epoch.
-        let mut epoch = self.reservation_epoch()?;
+        let epoch = tx.snapshot.root.gc.current_epoch;
         let stage = tx.stage.lock().unwrap();
         let mut grants = Vec::new();
         for (&id, &(_, fresh)) in &stage.rc_packs {
-            if fresh {
+            if fresh && pack_epoch(&id) == 0 {
+                let name = self.pack_name(id);
+                if !stage
+                    .writes
+                    .get(self.relative(&name)?)
+                    .is_some_and(Option::is_some)
+                {
+                    return Err("WAL pack without payload".into());
+                }
+            } else if fresh {
                 grants.push(self.pack_name(id));
             }
         }
@@ -360,118 +301,13 @@ impl NamespaceStore {
         }
         let receipts = self.inner.reservations.grants.lock().unwrap();
         for key in &grants {
-            epoch = epoch.min(*receipts.get(key).ok_or_else(stale_view)?);
+            if receipts.get(key) != Some(&epoch) {
+                return Err(stale_view().into());
+            }
         }
         Ok(Publication { epoch, grants })
     }
-
-    // WAL members keep their immutable names across restarts. A timed grant
-    // cannot safely be renewed after a collector has selected an old upload.
-    // Give these members a durable reservation from their very first PUT.
-    fn wal_key(&self, id: [u8; 16]) -> String {
-        self.gc_key("reservations", &Reference { id, len: 0 })
-    }
-    pub(super) async fn reserve_wal(&self, id: [u8; 16], key: &str, bytes: &[u8]) -> Result<()> {
-        let member = ReservedObject {
-            key: key.to_owned(),
-            len: bytes.len() as u64,
-            hash: Sha256::digest(bytes).into(),
-        };
-        self.validate_member(&member)?;
-        let name = self.wal_key(id);
-        let plain = Reservation {
-            epoch: u64::MAX,
-            members: vec![member],
-        }
-        .encode()?;
-        let cipher = self.seal_gc(&name, &plain)?;
-        if matches!(
-            self.inner.base.put(&name, cipher, None).await?,
-            PutResult::Conflict
-        ) {
-            let old = self.get_reservation(&name).await?;
-            if old.encode()? != plain {
-                return Err("WAL reservation identity mismatch".into());
-            }
-        }
-        Ok(())
-    }
-
-    pub(crate) async fn put_wal_pack(
-        &self,
-        id: [u8; 16],
-        bytes: Vec<u8>,
-        replay: bool,
-    ) -> Result<()> {
-        let key = self.pack_name(id);
-        self.reserve_wal(id, &key, &bytes).await?;
-        let result = self.inner.base.put_data(&key, bytes.clone(), None).await?;
-        if matches!(result, PutResult::Conflict)
-            && (!replay
-                || !self
-                    .inner
-                    .base
-                    .get_data(&key, bytes.len())
-                    .await?
-                    .is_some_and(|o| o.bytes == bytes))
-        {
-            return Err("WAL pack collision".into());
-        }
-        self.record_grant(key, u64::MAX)
-    }
-
-    /// Called only after the remote ledger covers the record. A lost response
-    /// can be retried without extending an already released grant. Superseded
-    /// spills in coalesced commits still need ordinary orphan collection.
-    pub(crate) async fn release_wal(&self, id: [u8; 16], key: &str) -> Result<()> {
-        let name = self.wal_key(id);
-        let Some(old) = self.inner.base.get(&name, gc::MAX_RECORD + 1024).await? else {
-            return Ok(());
-        };
-        let mut log = Reservation::decode(&self.open_gc(&name, &old.bytes)?)?;
-        if log.epoch != u64::MAX || log.members.len() != 1 || log.members[0].key != key {
-            return Ok(());
-        }
-        log.epoch = online_gc::now()?.max(1);
-        let cipher = self.seal_gc(&name, &log.encode()?)?;
-        if matches!(
-            self.inner.base.put(&name, cipher, Some(&old.etag)).await?,
-            PutResult::Conflict
-        ) {
-            return Err("WAL release CAS conflict".into());
-        }
-        self.inner.reservations.grants.lock().unwrap().remove(key);
-        Ok(())
-    }
-
-    pub(crate) async fn release_journaled(
-        &self,
-        writes: &[PreparedWrite],
-        packs: &[[u8; 16]],
-    ) -> Result<()> {
-        for write in writes {
-            if let PreparedWrite::Put {
-                key,
-                reference,
-                bytes,
-                ..
-            } = write
-                && external(bytes)
-            {
-                self.release_wal(
-                    reference.id,
-                    &self.value_key(self.relative(key)?, reference),
-                )
-                .await?;
-            }
-        }
-        for &id in packs {
-            self.release_wal(id, &self.pack_name(id)).await?;
-        }
-        Ok(())
-    }
 }
-
 fn external(bytes: &[u8]) -> bool {
     bytes.is_empty() || bytes.len() > wire::MAX_INLINE
 }
@@ -516,12 +352,11 @@ impl NamespaceStore {
         for (name, bytes) in batch {
             let ns = self.clone();
             uploads.spawn(async move {
-                if online_gc::now()? >= epoch {
-                    return Err::<_, ConnectionError>(stale_view().into());
-                }
                 match ns.inner.base.put_data(&name, bytes, None).await? {
                     PutResult::Applied(_) => Ok(name),
-                    PutResult::Conflict => Err("immutable UUID pack collision".into()),
+                    PutResult::Conflict => {
+                        Err::<String, ConnectionError>("immutable UUID pack collision".into())
+                    }
                 }
             });
             if uploads.len() >= parallelism {

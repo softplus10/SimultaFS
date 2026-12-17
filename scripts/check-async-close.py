@@ -58,7 +58,7 @@ class Proxy(http.server.BaseHTTPRequestHandler):
         path = urllib.parse.urlsplit(self.path).path
         kind = None
         if self.command == 'PUT':
-            if '/namespace/pages/' in path:
+            if '/namespace/data/' in path and body.startswith(b'SMTFSNPE'):
                 kind = 'page'
             elif '/packs/' in path:
                 kind = 'pack'

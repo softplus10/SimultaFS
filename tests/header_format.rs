@@ -49,7 +49,7 @@ fn golden(text: &str) -> Vec<u8> {
 
 #[test]
 fn header_matches_independently_encoded_wire_fixture() {
-    let bytes = golden(include_str!("fixtures/header-v16.hex"));
+    let bytes = golden(include_str!("fixtures/header-v17.hex"));
     assert_eq!(header().encode().unwrap(), bytes);
     assert_eq!(
         Header::decode(&golden(include_str!("fixtures/header-v13.hex"))),
@@ -60,8 +60,8 @@ fn header_matches_independently_encoded_wire_fixture() {
         Err(FormatError::UnsupportedVersion(14))
     );
     assert_eq!(
-        Header::decode(&golden(include_str!("fixtures/header-v15.hex"))),
-        Err(FormatError::UnsupportedVersion(15))
+        Header::decode(&golden(include_str!("fixtures/header-v16.hex"))),
+        Err(FormatError::UnsupportedVersion(16))
     );
     assert_eq!(Header::decode(&bytes).unwrap(), header());
     assert_eq!(
@@ -72,7 +72,7 @@ fn header_matches_independently_encoded_wire_fixture() {
 
 #[test]
 fn protected_config_matches_wire_fixture_without_a_root_key_field() {
-    let bytes = golden(include_str!("fixtures/header-config-v16.hex"));
+    let bytes = golden(include_str!("fixtures/header-config-v17.hex"));
     assert_eq!(config().encode().unwrap(), bytes);
     assert_eq!(ProtectedConfig::decode(&bytes).unwrap(), config());
 }

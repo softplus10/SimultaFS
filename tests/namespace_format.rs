@@ -4,6 +4,8 @@ use simultafs::{
 };
 fn reference() -> Reference {
     Reference {
+        attempt: None,
+        epoch: 1,
         id: [1; 16],
         len: 32,
     }
@@ -44,7 +46,7 @@ fn root_history_is_bounded_unique_and_matches_generation() {
     let root = Root {
         generation: 2,
         tree: Some(reference()),
-        recent: vec![[1; 16], [2; 16]],
+        recent: vec![(1, [1; 16]), (1, [2; 16])],
         gc: Default::default(),
         flock_leases: Vec::new(),
     };
@@ -55,11 +57,11 @@ fn root_history_is_bounded_unique_and_matches_generation() {
             ..root.clone()
         },
         Root {
-            recent: vec![[1; 16], [1; 16]],
+            recent: vec![(1, [1; 16]), (1, [1; 16])],
             ..root.clone()
         },
         Root {
-            recent: vec![[0; 16], [1; 16]],
+            recent: vec![(1, [0; 16]), (1, [1; 16])],
             ..root
         },
     ] {
@@ -124,6 +126,8 @@ fn entry() -> Entry {
     Entry {
         key: "inode-key".into(),
         value: Reference {
+            attempt: None,
+            epoch: 1,
             id: [1; 16],
             len: 3,
         },
@@ -192,7 +196,10 @@ fn gc_control_rejects_invalid_floors_and_checkpoints() {
             ..Default::default()
         },
         GcRoot {
-            installed: Some([0; 16]),
+            installed: Some(Reference {
+                id: [0; 16],
+                ..reference()
+            }),
             ..Default::default()
         },
     ] {
@@ -205,6 +212,8 @@ fn gc_control_rejects_invalid_floors_and_checkpoints() {
         },
         State {
             scanning: Some(simultafs::format::namespace::Reference {
+                attempt: None,
+                epoch: 1,
                 id: [0; 16],
                 len: 1,
             }),
@@ -214,7 +223,7 @@ fn gc_control_rejects_invalid_floors_and_checkpoints() {
         let root = Root {
             generation: 1,
             tree: None,
-            recent: vec![[1; 16]],
+            recent: vec![(1, [1; 16])],
             gc,
             flock_leases: Vec::new(),
         };
@@ -230,6 +239,8 @@ fn shared_tree_branches_accept_128_children_and_reject_namespace_v4() {
             last: format!("k{i:04}"),
             height: 0,
             page: Reference {
+                attempt: None,
+                epoch: 1,
                 id: [(i + 1) as u8; 16],
                 len: 32,
             },
@@ -272,6 +283,8 @@ fn embedded_byte_codec_preserves_sequence_wire_bytes_in_both_directions() {
         let value = Entry {
             key: "key".into(),
             value: Reference {
+                attempt: None,
+                epoch: 1,
                 id: [1; 16],
                 len: len as u32,
             },

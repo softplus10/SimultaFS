@@ -547,17 +547,11 @@ async fn persistence_cow_sparse_truncate_conflicts_and_directory_merge() {
     let route = logical.strip_prefix(&prefix).unwrap();
     let physical_name = crypto::naming::route_hmac(route).unwrap();
     assert!(!physical_name.contains("~inode:"));
-    let revision_prefix = format!("{prefix}namespace/objects/{physical_name}.");
-    let revisions = c.list_page(&revision_prefix, None).await.unwrap();
-    assert!(
-        revisions.objects.is_empty(),
-        "embedded inode has no duplicate revision"
-    );
-    assert!(revisions.next.is_none());
     let pages = c
-        .list_page(&format!("{prefix}namespace/pages/"), None)
+        .list_page(&format!("{prefix}namespace/data/"), None)
         .await
         .unwrap();
+    assert!(pages.objects.iter().all(|o| !o.key.contains(physical_name)));
     assert!(!pages.objects.is_empty());
     for revision in pages.objects {
         let root = c
@@ -1532,10 +1526,28 @@ async fn canonical_revisions_rebase_across_root_collapse_without_reupload_and_su
         winner.delete(&format!("{prefix}k{i:04}")).await.unwrap();
     }
     assert!(n.commit(&winner).await.unwrap());
-    let pages = format!("{prefix}namespace/pages/");
-    let before = c.list_page(&pages, None).await.unwrap().objects.len();
+    // History and pages share opaque routing. Inspect framing in this
+    // disposable bucket to count each class independently.
+    async fn count(c: &Connection, prefix: &str) -> (usize, usize) {
+        let inventory = c
+            .list_page(&format!("{prefix}namespace/data/"), None)
+            .await
+            .unwrap();
+        assert!(inventory.next.is_none());
+        let (mut pages, mut controls) = (0, 0);
+        for o in inventory.objects {
+            let bytes = c.get(&o.key, 1024 * 1024).await.unwrap().unwrap().bytes;
+            match &bytes[..8] {
+                b"SMTFSNPE" => pages += 1,
+                b"SMTFSGCE" => controls += 1,
+                _ => panic!("embedded ciphertext unexpectedly uploaded"),
+            }
+        }
+        (pages, controls)
+    }
+    let (before, _) = count(&c, &prefix).await;
     assert!(n.commit(&writer).await.unwrap());
-    let after = c.list_page(&pages, None).await.unwrap().objects.len();
+    let (after, history) = count(&c, &prefix).await;
     assert_eq!(
         after - before,
         2,
@@ -1543,44 +1555,22 @@ async fn canonical_revisions_rebase_across_root_collapse_without_reupload_and_su
     );
     assert_eq!(n.metrics().rebases, 1);
     assert_eq!(n.metrics().cas_conflicts, 1);
-    assert!(
-        c.list_page(&format!("{prefix}namespace/objects/"), None)
-            .await
-            .unwrap()
-            .objects
-            .is_empty()
-    );
     // Ready PUTs can coalesce differently on each run. The sweep also
     // reserves the live and snapshot-only leaves before inventory.
     let logs = format!("{prefix}namespace/reservations/");
-    let history = format!("{prefix}namespace/history/");
+
     let batches = c.list_page(&logs, None).await.unwrap().objects.len();
     assert!(batches > 0);
-    assert_eq!(c.list_page(&history, None).await.unwrap().objects.len(), 4);
+    assert_eq!(history, 4);
     let swept = n
         .sweep_versions(&[snapshot_tree], None, 10000)
         .await
         .unwrap();
-    let rc = c
-        .list_page(&format!("{prefix}namespace/rc/"), None)
-        .await
-        .unwrap()
-        .objects
-        .len();
+    let (remaining, rc) = count(&c, &prefix).await;
     assert_eq!(rc, 2);
-    assert_eq!(swept, 1 + 4 + batches + rc);
-    assert_eq!(
-        c.list_page(&pages, None).await.unwrap().objects.len(),
-        after - 1
-    );
+    assert_eq!(swept, 1 + history + batches + rc);
+    assert_eq!(remaining, after - 1);
     assert!(c.list_page(&logs, None).await.unwrap().objects.is_empty());
-    assert!(
-        c.list_page(&history, None)
-            .await
-            .unwrap()
-            .objects
-            .is_empty()
-    );
     assert_eq!(
         frozen.get(&key, 8).await.unwrap().unwrap().bytes,
         vec![42; 8]
@@ -1621,10 +1611,15 @@ async fn online_gc_background_makes_progress_while_an_independent_writer_keeps_c
                 // continues. Delaying every namespace page also delays OCC
                 // read-set validation and measures asymmetric writer starvation
                 // instead of whether new commits invalidate a GC mark pass.
-                if k.contains("/namespace/history/") {
+                let result = self.0.get(k, n).await?;
+                if k.contains("/namespace/data/")
+                    && result
+                        .as_ref()
+                        .is_some_and(|o| o.bytes.starts_with(b"SMTFSGCE"))
+                {
                     tokio::time::sleep(Duration::from_millis(8)).await;
                 }
-                self.0.get(k, n).await
+                Ok(result)
             })
         }
         fn get_data_range<'a>(

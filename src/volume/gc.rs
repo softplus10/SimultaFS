@@ -322,13 +322,13 @@ impl Volume {
             }
             for key in &tree.objects {
                 if !current_objects.contains(key)
-                    && let Some(id) = key.strip_prefix(&format!("{}packs/", self.data_prefix))
+                    && let Some(id) = self
+                        .store
+                        .namespace_store()
+                        .ok_or(Error::Invalid)?
+                        .pack_id(key)
                 {
-                    report.snapshot_only_packs.insert(
-                        *uuid::Uuid::parse_str(id)
-                            .map_err(|_| Error::Invalid)?
-                            .as_bytes(),
-                    );
+                    report.snapshot_only_packs.insert(id);
                 }
             }
             for id in &report.snapshot_only_packs {
@@ -351,7 +351,12 @@ impl Volume {
             add(&mut report.listed_bytes, object.size)?;
             if live.contains(name) {
                 add(&mut report.live_bytes, object.size)?;
-            } else if owned_key(&self.prefix, name) {
+            } else if owned_key(&self.prefix, name)
+                || self
+                    .store
+                    .namespace_store()
+                    .is_some_and(|n| n.pack_id(name).is_some())
+            {
                 report.unreferenced_objects += 1;
                 add(&mut report.unreferenced_bytes, object.size)?;
                 candidates.push(object);

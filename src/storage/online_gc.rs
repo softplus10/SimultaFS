@@ -54,11 +54,7 @@ impl NamespaceStore {
         }
     }
     pub(crate) fn gc_key(&self, kind: &str, reference: &Reference) -> String {
-        format!(
-            "{}namespace/{kind}/{}",
-            self.inner.prefix,
-            uuid::Uuid::from_bytes(reference.id).simple()
-        )
+        self.address(Kind::gc(kind), reference.epoch, reference.id)
     }
     pub(crate) fn seal_gc(&self, name: &str, plain: &[u8]) -> Result<Vec<u8>> {
         // GC records can exceed a metadata page. Use a separately framed AEAD
@@ -85,6 +81,8 @@ impl NamespaceStore {
     pub(crate) async fn put_gc(&self, kind: &str, plain: Vec<u8>) -> Result<Reference> {
         for _ in 0..8 {
             let reference = Reference {
+                attempt: None,
+                epoch: self.current_epoch(),
                 id: crypto::random_uuid()?,
                 len: plain.len() as u32,
             };
@@ -228,7 +226,7 @@ impl NamespaceStore {
                 return Ok(root);
             }
             if let Some(reference) = &root.gc.scanning {
-                if gc.installed == Some(reference.id) {
+                if gc.installed.as_ref() == Some(reference) {
                     self.finish_scan(&gc).await?;
                     continue;
                 }
@@ -251,6 +249,7 @@ impl NamespaceStore {
             // after the collector captures its deletion inputs.
             root.gc.floor = root.generation;
             let reference = self.put_gc("scans", root.encode()?).await?;
+            root.gc.advance_epoch(now()?)?;
             root.gc.scanning = Some(reference);
             if self
                 .replace_register(&Snapshot { root: old, etag }, &root)
@@ -267,13 +266,13 @@ impl NamespaceStore {
         };
         let (mut gc, etag) = self.gc_register().await?;
         if gc.pending.is_some()
-            || gc.installed == Some(reference.id)
+            || gc.installed.as_ref() == Some(reference)
             || self.gc_root().await?.0.gc.scanning != captured.gc.scanning
         {
             return Ok(());
         }
         // Invalidate every outstanding proposal before reopening orphan GC.
-        gc.installed = Some(reference.id);
+        gc.installed = Some(reference.clone());
         if self.replace_gc(gc.clone(), Some(&etag)).await? {
             self.finish_scan(&gc).await?;
             self.inner
@@ -290,7 +289,7 @@ impl NamespaceStore {
             let Some(r) = &root.gc.scanning else {
                 return Ok(());
             };
-            if Some(r.id) != gc.installed {
+            if Some(r) != gc.installed.as_ref() {
                 return Ok(());
             }
             if gc.applied > root.gc.floor {
@@ -324,7 +323,7 @@ impl NamespaceStore {
         // The last previous pointer can name an already deleted delta.
         while upper > gc.applied {
             let reference = next.ok_or("missing GC delta suffix")?;
-            if records.len() >= limit || !seen.insert(reference.id) {
+            if records.len() >= limit || !seen.insert((reference.epoch, reference.id)) {
                 return Err("GC history limit/cycle".into());
             }
             let record = History::decode(&self.get_gc("history", &reference).await?)?;
@@ -349,24 +348,24 @@ impl NamespaceStore {
         &self,
         tree: &Reference,
         marked: &mut BTreeSet<String>,
-        visited: &mut BTreeMap<[u8; 16], u32>,
+        visited: &mut BTreeMap<(u64, [u8; 16]), u32>,
         limit: usize,
-        protected: Option<&BTreeMap<[u8; 16], u32>>,
+        protected: Option<&BTreeMap<(u64, [u8; 16]), u32>>,
     ) -> Result<()> {
         let mut local = BTreeSet::new();
         let mut todo = vec![(tree.clone(), vec![])];
         while let Some((r, path)) = todo.pop() {
-            if !local.insert(r.id) {
+            if !local.insert((r.epoch, r.id)) {
                 return Err("GC repeated metadata page".into());
             }
-            if let Some(len) = protected.and_then(|p| p.get(&r.id)) {
+            if let Some(len) = protected.and_then(|p| p.get(&(r.epoch, r.id))) {
                 if *len != r.len {
                     return Err("GC protected page length mismatch".into());
                 }
                 self.page(&r, &path).await?;
                 continue;
             }
-            if let Some(len) = visited.get(&r.id) {
+            if let Some(len) = visited.get(&(r.epoch, r.id)) {
                 if *len != r.len {
                     return Err("GC shared metadata page length".into());
                 }
@@ -377,7 +376,7 @@ impl NamespaceStore {
                 return Err("GC metadata mark limit".into());
             }
             let page = self.page(&r, &path).await?;
-            visited.insert(r.id, r.len);
+            visited.insert((r.epoch, r.id), r.len);
             marked.insert(self.page_key(&r));
             match page.as_ref() {
                 Page::Branch(children) => {
@@ -411,12 +410,13 @@ impl NamespaceStore {
         // Read G before checking R. Every path closing R also changes G, so
         // even a delayed installer cannot publish a page after epoch closure.
         let (mut gc, etag) = self.gc_register().await?;
+        let active = self.gc_root().await?.0.gc;
         if gc.revision != index.revision
-            || gc.installed == Some(scan.id)
+            || gc.installed.as_ref() == Some(scan)
             || gc.pending.is_some()
             || index.applied < gc.applied
             || index.applied > root.gc.floor
-            || self.gc_root().await?.0.gc.scanning != root.gc.scanning
+            || active.scanning != root.gc.scanning
         {
             return Ok(false);
         }
@@ -424,7 +424,11 @@ impl NamespaceStore {
         let (rc, pinned) = self.write_rc(index, &mut keys).await?;
         gc.rc = Some(rc);
         gc.pinned = pinned;
-        if keys.len() > index.limit || keys.iter().any(|key| !self.safe_gc_key(key)) {
+        if keys.len() > index.limit
+            || keys
+                .iter()
+                .any(|key| !self.safe_gc_key(key, active.current_epoch))
+        {
             return Err("GC deletion queue size/key".into());
         }
         let mut pending = None;
@@ -444,7 +448,7 @@ impl NamespaceStore {
         }
         gc.pending = pending;
         gc.applied = index.applied;
-        gc.installed = Some(scan.id);
+        gc.installed = Some(scan.clone());
         if gc.pending.is_none() {
             gc.cleaned = gc.applied;
         }
@@ -460,12 +464,13 @@ impl NamespaceStore {
         let Some(head) = gc.pending.take() else {
             return Ok(0);
         };
+        let current_epoch = self.gc_root().await?.0.gc.current_epoch;
         let mut next = Some(head.clone());
         let mut manifests = Vec::new();
         let mut seen = BTreeSet::new();
         let mut keys = BTreeSet::new();
         while let Some(reference) = next {
-            if manifests.len() >= limit || !seen.insert(reference.id) {
+            if manifests.len() >= limit || !seen.insert((reference.epoch, reference.id)) {
                 return Err("GC manifest limit/cycle".into());
             }
             let bytes = match self.get_gc("deletions", &reference).await {
@@ -481,7 +486,8 @@ impl NamespaceStore {
             };
             let record = gc::Deletions::decode(&bytes)?;
             for key in record.keys {
-                if !self.safe_gc_key(&key) || !keys.insert(key) || keys.len() > limit {
+                if !self.safe_gc_key(&key, current_epoch) || !keys.insert(key) || keys.len() > limit
+                {
                     return Err("GC invalid deletion manifest".into());
                 }
             }
@@ -491,7 +497,32 @@ impl NamespaceStore {
         // The durable fence and manifest are installed before the first DELETE.
         // Unique immutable names cannot be republished after this fence.
         let mut jobs = tokio::task::JoinSet::new();
-        for key in &keys {
+        // A local WAL pack is published as a logical revision. Retire
+        // the binding before acknowledging G. Its physical revision is
+        // collected by the usual metadata delta, including snapshot pins.
+        let bindings: Vec<_> = keys.iter().filter(|k| self.journal_pack(k)).collect();
+        for chunk in bindings.chunks(128) {
+            let tx = self.begin().await?;
+            // A stalled worker can wake up after a peer drained this queue
+            // and a writer reused a logical ID. Fence this exact R snapshot
+            // before reading G and never rebase a deletion onto a new binding.
+            tx.require_unchanged_root();
+            if self.gc_register().await?.0.pending.as_ref() != Some(&head) {
+                return Ok(0);
+            }
+            for key in chunk {
+                if let Some(object) = tx
+                    .get(key, crate::format::data_chunk::MAX_PACK_BYTES as usize)
+                    .await?
+                {
+                    tx.delete_checked(key, &object.etag).await?;
+                }
+            }
+            if !self.commit(&tx).await? {
+                return Err("WAL binding retirement conflict".into());
+            }
+        }
+        for key in keys.iter().filter(|k| !self.journal_pack(k)) {
             let base = self.inner.base.clone();
             let key = key.clone();
             jobs.spawn(async move { base.delete(&key).await });
@@ -507,10 +538,9 @@ impl NamespaceStore {
             return Ok(0);
         }
         self.gc_forget_seals(&keys).await;
-        // An interrupted post-ack cleanup is covered by the reservation sweep.
-        for key in manifests {
-            self.inner.base.delete(&key).await?;
-        }
+        // Manifest pages can still be in the open epoch. Their reservations
+        // take responsibility until that epoch has been closed by R.
+        drop(manifests);
         Ok(keys.len())
     }
     /// Once the deletion manifest is retired, its sealed empty logical records
@@ -520,15 +550,26 @@ impl NamespaceStore {
     async fn gc_forget_seals(&self, keys: &BTreeSet<String>) {
         let packs: Vec<_> = keys
             .iter()
-            .filter_map(|key| key.strip_prefix(&format!("{}packs/", self.inner.prefix)))
-            .map(|id| format!("{}shared-packs/{id}", self.inner.prefix))
+            .filter_map(|key| self.pack_id(key))
+            .map(|id| {
+                format!(
+                    "{}shared-packs/{}",
+                    self.inner.prefix,
+                    uuid::Uuid::from_bytes(id).simple()
+                )
+            })
             .collect();
         let progress: Vec<_> = keys
             .iter()
-            .filter_map(|key| {
-                key.strip_prefix(&format!("{}namespace/releases/", self.inner.prefix))
+            .filter_map(|k| match self.parse_address(k) {
+                Some((Kind::Release, epoch, id)) => Some(format!(
+                    "{}gc/releases/{}/{}",
+                    self.inner.prefix,
+                    epoch,
+                    uuid::Uuid::from_bytes(id).simple()
+                )),
+                _ => None,
             })
-            .map(|id| format!("{}gc/releases/{id}", self.inner.prefix))
             .collect();
         let result: Result<()> = async {
             for group in progress.chunks(128) {
@@ -581,34 +622,23 @@ impl NamespaceStore {
             log::warn!("data collection completed; sealed metadata retained: {e}");
         }
     }
-    fn safe_gc_key(&self, key: &str) -> bool {
-        let Some(key) = key.strip_prefix(&self.inner.prefix) else {
-            return false;
-        };
-        let uuid = |s: &str| {
-            s.len() == 32
-                && s.bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        };
-        if let Some(rest) = key.strip_prefix("namespace/objects/") {
-            return rest.rsplit_once('.').is_some_and(|(name, id)| {
-                uuid(id)
-                    && name.len() <= 1024
-                    && name
-                        .split('/')
-                        .all(|c| !c.is_empty() && c != "." && c != "..")
-            });
-        }
-        [
-            "namespace/pages/",
-            "namespace/history/",
-            "namespace/rc/",
-            "namespace/scans/",
-            "namespace/releases/",
-            "packs/",
-        ]
-        .iter()
-        .any(|prefix| key.strip_prefix(prefix).is_some_and(uuid))
+    fn safe_gc_key(&self, key: &str, current_epoch: u64) -> bool {
+        self.journal_pack(key)
+            || matches!(
+                self.parse_address(key),
+                Some((
+                    Kind::Journal
+                        | Kind::Value
+                        | Kind::Page
+                        | Kind::History
+                        | Kind::Scan
+                        | Kind::Release
+                        | Kind::Pack
+                        | Kind::Rc,
+                    epoch,
+                    _
+                )) if epoch<current_epoch
+            )
     }
     /// Exclusive repair. Keep the old history reachable until G has installed
     /// the census. A crash after that CAS leaves a harmless consumed tail.
@@ -623,6 +653,7 @@ impl NamespaceStore {
         let mut snapshot = Snapshot { root, etag };
         let mut fenced = snapshot.root.clone();
         fenced.gc.floor = fenced.generation;
+        fenced.gc.advance_epoch(now()?)?;
         for _ in 0..ATTEMPTS {
             if self.replace_register(&snapshot, &fenced).await? {
                 let current = self.snapshot("offline_gc").await?;
@@ -638,7 +669,7 @@ impl NamespaceStore {
                 gc.rc = Some(rc);
                 gc.pinned = pinned;
                 gc.pending = None;
-                gc.installed = fenced.gc.scanning.as_ref().map(|r| r.id);
+                gc.installed = fenced.gc.scanning.clone();
                 if !self.replace_gc(gc, Some(&g_etag)).await? {
                     break;
                 }

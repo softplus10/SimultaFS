@@ -108,7 +108,11 @@ impl PackWriter {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        let fresh_id = crypto::random_uuid()?;
+        let fresh_id = volume
+            .store
+            .namespace_store()
+            .ok_or(Error::Invalid)?
+            .new_pack_id(volume.local_namespace().is_some() && owner.is_some())?;
         let lifetime = crate::format::gc::PackStamp {
             owner: base.body.id,
             birth: volume
@@ -246,27 +250,16 @@ impl PackWriter {
                     let _work = volume
                         .resources
                         .work_memory(bytes.len() as u64 * 2 + 4096)?;
-                    let cached = bytes.clone();
                     tokio::task::spawn_blocking(move || {
-                        journal.cache_object(object_id, owner, cached)
+                        journal.cache_object(object_id, owner, bytes)
                     })
                     .await??;
-                    volume
-                        .store
-                        .namespace_store()
-                        .ok_or(Error::Invalid)?
-                        .put_wal_pack(object_id, bytes, false)
-                        .await?;
-                    volume.journal().ok_or(Error::Invalid)?.uploaded(object_id);
+                    // The publishing transaction, not local fsync, assigns
+                    // the physical epoch of a recoverable pack.
                     return Ok(());
                 }
                 match volume.store.put_data(&name, bytes, None).await? {
-                    PutResult::Applied(_) => {
-                        if let Some(journal) = volume.journal() {
-                            journal.uploaded(object_id);
-                        }
-                        Ok(())
-                    }
+                    PutResult::Applied(_) => Ok(()),
                     PutResult::Conflict => {
                         Err(Error::Other("immutable UUID pack collision".into()))
                     }

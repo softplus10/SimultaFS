@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Derive synthetic header-v16/inode-v16 serialization fixtures independently.
+"""Derive synthetic header-v17/inode-v16 serialization fixtures independently.
 
 These are serialization test vectors, not encrypted volumes or a migration tool.
 The plaintext fixtures track schema changes to the header and inode.
@@ -89,3 +89,8 @@ for name in ('header', 'header-config'):
     encoded = bytearray.fromhex((fixtures / f'{name}-v15.hex').read_text())
     encoded[8:10] = (16).to_bytes(2, 'little')
     (fixtures / f'{name}-v16.hex').write_text(encoded.hex(' ')+'\n')
+
+for name in ('header', 'header-config'):
+    encoded = bytearray.fromhex((fixtures / f'{name}-v16.hex').read_text())
+    encoded[8:10] = (17).to_bytes(2, 'little')
+    (fixtures / f'{name}-v17.hex').write_text(encoded.hex(' ')+'\n')

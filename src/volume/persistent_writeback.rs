@@ -190,7 +190,7 @@ pub struct Journal {
     client: std::sync::OnceLock<Id>,
     blocked: Mutex<BTreeMap<Id, String>>,
     producers: Mutex<BTreeMap<Id, (Receipt, std::sync::Weak<Producer>)>>,
-    uploaded: Mutex<std::collections::BTreeSet<Id>>,
+
     failed_namespace: Mutex<std::collections::BTreeSet<u64>>,
     ready: std::sync::atomic::AtomicBool,
     recovery: tokio::sync::Mutex<()>,
@@ -390,7 +390,7 @@ impl Journal {
             client: std::sync::OnceLock::new(),
             blocked: Mutex::default(),
             producers: Mutex::default(),
-            uploaded: Mutex::default(),
+
             failed_namespace: Mutex::default(),
             ready: std::sync::atomic::AtomicBool::new(false),
             recovery: tokio::sync::Mutex::new(()),
@@ -468,7 +468,7 @@ impl Journal {
             let id = crypto::random_uuid()?;
             j.put_record(tx, META, "client", &id)?;
             j.put_record(tx, META, "sequence", &0u64)?;
-            j.put_record(tx, META, "protocol", &3u8)?;
+            j.put_record(tx, META, "protocol", &4u8)?;
             Ok(id)
         })?;
         journal.client.set(client).map_err(|_| Error::Invalid)?;
@@ -554,7 +554,7 @@ impl Journal {
             }
             if let Some(cipher) = get(tx, META, "protocol")? {
                 let version: u8 = j.decode(META, "protocol", &cipher)?;
-                if version != 3 {
+                if version != 4 {
                     return Err(Error::Invalid);
                 }
             }
@@ -955,11 +955,7 @@ impl Journal {
 
     /// Include superseded upload attempts that are absent from the final file.
     /// A rebase may abandon only a private, unadmitted receipt.
-    pub(super) fn receipt_packs(
-        self: &Arc<Self>,
-        owner: Receipt,
-        publication: Option<u64>,
-    ) -> Result<Vec<Id>> {
+    pub(super) fn unadmitted_receipt_packs(self: &Arc<Self>, owner: Receipt) -> Result<Vec<Id>> {
         self.with_db(move |_, tx| {
             let sequence = tx
                 .query_row(
@@ -968,7 +964,7 @@ impl Journal {
                     |row| row.get::<_, u64>(0),
                 )
                 .optional()?;
-            if sequence != publication {
+            if sequence.is_some() {
                 return Ok(Vec::new());
             }
             let mut stmt = tx.prepare("SELECT pack FROM pack_members WHERE token=?")?;
@@ -997,23 +993,19 @@ impl Journal {
                 .transpose()
         })
     }
-    pub(super) fn uploaded(&self, id: Id) {
-        self.uploaded.lock().unwrap().insert(id);
-    }
     pub(super) async fn restore_object(self: &Arc<Self>, volume: &Volume, id: Id) -> Result<()> {
-        if self.uploaded.lock().unwrap().contains(&id) {
+        if crate::storage::namespace::pack_epoch(&id) != 0 {
             return Ok(());
         }
-        let bytes = self.blocking(move |j| j.cached_object(id)).await?;
-        let Some(bytes) = bytes else { return Ok(()) };
-        volume
-            .store
-            .namespace_store()
-            .ok_or(Error::Invalid)?
-            .put_wal_pack(id, bytes, true)
-            .await?;
-        self.uploaded(id);
-        Ok(())
+        let bytes = self
+            .blocking(move |j| j.cached_object(id))
+            .await?
+            .ok_or(Error::Missing)?;
+        let key = volume.data_name(&id);
+        match volume.store.put(&key, bytes, None).await? {
+            crate::storage::s3::PutResult::Applied(_) => Ok(()),
+            crate::storage::s3::PutResult::Conflict => Err(Error::Conflict),
+        }
     }
 }
 fn parse_pack(key: &str) -> Result<Id> {

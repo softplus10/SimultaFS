@@ -635,11 +635,10 @@ impl Volume {
         ))
     }
     fn data_name(&self, object: &[u8; 16]) -> String {
-        format!(
-            "{}packs/{}",
-            self.data_prefix,
-            uuid::Uuid::from_bytes(*object).simple()
-        )
+        self.store
+            .namespace_store()
+            .expect("pack requires namespace")
+            .pack_name(*object)
     }
     fn data_record_len(piece: &Piece, suite: &Algorithm) -> Result<usize> {
         Ok(piece.chunk_len as usize + encryption::nonce_size(suite)? + encryption::TAG_SIZE)

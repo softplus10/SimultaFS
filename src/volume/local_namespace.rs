@@ -190,7 +190,6 @@ impl Volume {
             .collect();
         for id in journal.blocking(|j| j.unadmitted_packs()).await? {
             if !pending.contains(&id) {
-                namespace.release_wal(id, &self.data_name(&id)).await?;
                 journal.blocking(move |j| j.forget_unadmitted(id)).await?;
             }
         }
@@ -819,7 +818,6 @@ impl LocalNamespace {
                 .collect::<Vec<_>>();
             // Ledger coverage is durable even if a new local edit forces a
             // rebuild retry. Never wait for remote CAS under admission.
-            self.release_holds(&applied).await?;
             let _admission = self.admission.lock().await;
             if self.state.lock().unwrap().version != version {
                 continue;
@@ -833,7 +831,7 @@ impl LocalNamespace {
                     .await?;
             }
             if !applied.is_empty() {
-                self.finish_ack(&applied).await?;
+                self.acknowledged(&applied).await?;
             }
             let mut state = self.state.lock().unwrap();
             state.view = transaction;
@@ -896,9 +894,9 @@ impl LocalNamespace {
     pub(super) async fn abandon_uploads(&self, owner: Receipt) -> Result<()> {
         let packs = self
             .journal
-            .blocking(move |j| j.receipt_packs(owner, None))
+            .blocking(move |j| j.unadmitted_receipt_packs(owner))
             .await?;
-        self.namespace.release_journaled(&[], &packs).await?;
+
         for id in packs {
             self.journal
                 .blocking(move |j| j.forget_unadmitted(id))
@@ -908,32 +906,6 @@ impl LocalNamespace {
     }
 
     pub async fn acknowledged(&self, records: &[Arc<Record>]) -> Result<()> {
-        self.release_holds(records).await?;
-        self.finish_ack(records).await
-    }
-
-    async fn release_holds(&self, records: &[Arc<Record>]) -> Result<()> {
-        // The namespace CAS has made the ledger durable. Turn the WAL
-        // reservations into ordinary orphan candidates before dropping the
-        // local receipt, including on recovery from a lost acknowledgment.
-        for r in records {
-            let mut packs = r.objects.clone();
-            if let Some(owner) = r.owner {
-                let sequence = r.sequence;
-                packs.extend(
-                    self.journal
-                        .blocking(move |j| j.receipt_packs(owner, Some(sequence)))
-                        .await?,
-                );
-                packs.sort_unstable();
-                packs.dedup();
-            }
-            self.namespace.release_journaled(&r.writes, &packs).await?;
-        }
-        Ok(())
-    }
-
-    async fn finish_ack(&self, records: &[Arc<Record>]) -> Result<()> {
         let sequences = records.iter().map(|r| r.sequence).collect();
         self.journal
             .blocking(move |j| j.ack_namespace(sequences))
@@ -970,15 +942,15 @@ struct LocalStore {
 }
 impl LocalStore {
     async fn cached_data(&self, key: &str) -> Result<Option<Vec<u8>>> {
-        let Some((_, id)) = key.rsplit_once("/packs/") else {
+        let Some(id) = self.local.namespace.pack_id(key) else {
             return Ok(None);
         };
-        let Ok(id) = uuid::Uuid::parse_str(id) else {
+        if crate::storage::namespace::pack_epoch(&id) != 0 {
             return Ok(None);
-        };
+        }
         self.local
             .journal
-            .blocking(move |j| j.cached_object(id.into_bytes()))
+            .blocking(move |j| j.cached_object(id))
             .await
     }
 }

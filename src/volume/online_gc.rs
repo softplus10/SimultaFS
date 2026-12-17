@@ -187,8 +187,9 @@ impl Volume {
     ) -> Result<(bool, BTreeSet<String>)> {
         let namespace = self.store.namespace_store().ok_or(Error::Invalid)?;
         let progress = format!(
-            "{}gc/releases/{}",
+            "{}gc/releases/{}/{}",
             self.prefix,
+            head.epoch,
             uuid::Uuid::from_bytes(head.id).simple()
         );
         let mut baseline: Option<PackBaseline> = None;

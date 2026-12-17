@@ -35,6 +35,7 @@ impl Spec for DirectoryTree {
     }
     fn address(child: &Child) -> Address {
         Address {
+            epoch: 0,
             id: child.page.id,
             len: child.page.len,
         }

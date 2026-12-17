@@ -70,8 +70,8 @@ def main():
                     counters['request_body_bytes'] += len(body)
                     counters['http_milliseconds'] += (time.monotonic() - started) * 1000
                     if self.command == 'PUT':
-                        kind = ('pack' if '/packs/' in path else 'page' if '/namespace/pages/' in path
-                                else 'revision' if '/namespace/objects/' in path
+                        kind = ('pack' if '/packs/' in path else 'page' if body.startswith(b'SMTFSNPE')
+                                else 'revision' if '/namespace/data/' in path and not body.startswith(b'SMTFSGCE')
                                 else 'root' if path.endswith('/namespace/root') else 'other')
                         counters[kind + '_puts'] += 1
                         counters[kind + '_bytes'] += len(body)

@@ -69,7 +69,7 @@ pub(super) fn run(args: Args) -> Result<(), ConnectionError> {
             if delete { "collection" } else { "report only" },
         );
         println!(
-            "Reservations: {} logs, {} expired",
+            "Reservations: {} logs, {} in closed epochs",
             report.logs, report.expired_logs
         );
         if report.mismatched > 0 {
@@ -83,8 +83,8 @@ pub(super) fn run(args: Args) -> Result<(), ConnectionError> {
             return Ok(());
         }
         println!(
-            "Members: {} tracked by RC, {} marked GC objects, {} still reserved, {} absent",
-            report.adopted, report.marked, report.still_reserved, report.absent
+            "Members: {} tracked by RC, {} marked GC objects, {} absent",
+            report.adopted, report.marked, report.absent
         );
         println!(
             "Candidates: {} objects, {} logs",

@@ -40,6 +40,7 @@ const DEFAULT_PACKING: Packing = Packing::new(MAX_ITEMS, TARGET_BYTES);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Address {
+    pub epoch: u64,
     pub id: [u8; 16],
     pub len: u32,
 }
@@ -156,6 +157,9 @@ pub(crate) type Loaded<S> = (Arc<<S as Spec>::Page>, u8);
 pub(crate) trait Store<S: Spec>: Sync {
     type Error: From<FormatError> + From<crypto::Error> + Send;
     type Writes: Send;
+    fn epoch(&self) -> u64 {
+        0
+    }
     fn invalid(&self, reason: &'static str) -> Self::Error;
     fn too_large(&self) -> Self::Error;
     fn conflict(&self) -> Self::Error;
@@ -169,7 +173,7 @@ pub(crate) trait Store<S: Spec>: Sync {
     ) -> BoxFuture<'a, Result<(), Self::Error>>;
 }
 
-type MemoKey = ([u8; 16], u32, [u8; 32]);
+type MemoKey = (Address, [u8; 32]);
 struct Cached<S: Spec> {
     summary: Option<(S::Child, u8)>,
     edit: Edit<S>,
@@ -289,6 +293,7 @@ impl<'a, S: Spec, B: Store<S>> Engine<'a, S, B> {
             return Err(self.store.too_large());
         }
         let address = Address {
+            epoch: self.store.epoch(),
             id: crypto::random_uuid()?,
             len: plain.len() as u32,
         };
@@ -460,12 +465,13 @@ impl<'a, S: Spec, B: Store<S>> Engine<'a, S, B> {
             let digest: [u8; 32] = Sha256::digest(&*encoded).into();
             let address = current.as_ref().map_or(
                 Address {
+                    epoch: 0,
                     id: [0; 16],
                     len: 0,
                 },
                 |i| i.address,
             );
-            let memo = (address.id, address.len, digest);
+            let memo = (address, digest);
             if let Some(cached) = prepared.entries.get(&memo) {
                 if let Some(expected) = current.as_ref().and_then(|i| i.expected.as_ref())
                     && cached.summary.as_ref() != Some(expected)

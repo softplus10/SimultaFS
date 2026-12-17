@@ -484,10 +484,7 @@ async fn deleting_a_snapshot_retires_its_exclusive_metadata_after_history_compac
         .create_snapshot("saved", SnapshotOptions::default())
         .await
         .unwrap();
-    let tree = format!(
-        "unit/namespace/pages/{}",
-        uuid::Uuid::from_bytes(info.tree.id).simple()
-    );
+    let tree = v.store.namespace_store().unwrap().page_key(&info.tree);
     write(&v, &server, id, 46).await;
     v.collect_garbage_online(true).await.unwrap();
     v.collect_garbage_online(true).await.unwrap();
@@ -783,7 +780,12 @@ async fn many_packs(v: &Arc<Volume>, name: &str) -> ([u8; 16], BTreeSet<[u8; 16]
     // Synthetic authenticated metadata stresses cardinality without allocating
     // 256 MiB of plaintext. These fixture packs are never read as file data.
     for offset in 0..4200 {
-        let object = crate::crypto::random_uuid().unwrap();
+        let object = v
+            .store
+            .namespace_store()
+            .unwrap()
+            .new_pack_id(false)
+            .unwrap();
         ids.insert(object);
         let mut piece = Piece::whole(
             offset,

@@ -15,6 +15,8 @@ fn info() -> SnapshotInfo {
         root: [2; 16],
         generation: 0,
         tree: simultafs::format::namespace::Reference {
+            attempt: None,
+            epoch: 1,
             id: [4; 16],
             len: 1234,
         },

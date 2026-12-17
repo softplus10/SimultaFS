@@ -19,6 +19,7 @@ impl Spec for Metadata {
     }
     fn address(child: &Child) -> Address {
         Address {
+            epoch: child.page.epoch,
             id: child.page.id,
             len: child.page.len,
         }
@@ -54,6 +55,8 @@ impl Spec for Metadata {
             last: last.into(),
             height,
             page: Reference {
+                attempt: None,
+                epoch: address.epoch,
                 id: address.id,
                 len: address.len,
             },
@@ -63,6 +66,9 @@ impl Spec for Metadata {
 impl Store<Metadata> for NamespaceStore {
     type Error = ConnectionError;
     type Writes = PageUploads;
+    fn epoch(&self) -> u64 {
+        self.current_epoch()
+    }
     fn invalid(&self, reason: &'static str) -> ConnectionError {
         reason.into()
     }
@@ -75,6 +81,8 @@ impl Store<Metadata> for NamespaceStore {
     fn load<'a>(&'a self, input: &'a Input<Metadata>) -> BoxFuture<'a, Result<(Arc<Page>, u8)>> {
         Box::pin(async move {
             let reference = Reference {
+                attempt: None,
+                epoch: input.address.epoch,
                 id: input.address.id,
                 len: input.address.len,
             };
@@ -112,12 +120,10 @@ impl Store<Metadata> for NamespaceStore {
                 owner.reserve_upload(&key, &bytes).await?;
                 match owner.inner.base.put_immutable(&key, bytes).await? {
                     PutResult::Applied(_) => {
-                        owner
-                            .inner
-                            .pages
-                            .lock()
-                            .unwrap()
-                            .insert((reference.id, reference.len, Vec::new()), page);
+                        owner.inner.pages.lock().unwrap().insert(
+                            (reference.epoch, reference.id, reference.len, Vec::new()),
+                            page,
+                        );
                         Ok(())
                     }
                     PutResult::Conflict => Err("immutable metadata page collision".into()),
@@ -136,7 +142,7 @@ impl NamespaceStore {
         let mut context = Vec::new();
         let mut seen = BTreeSet::new();
         while let Some(reference) = next {
-            if !seen.insert(reference.id) || seen.len() > wire::MAX_DEPTH + 1 {
+            if !seen.insert((reference.epoch, reference.id)) || seen.len() > wire::MAX_DEPTH + 1 {
                 return Err("metadata tree cycle/depth".into());
             }
             let page = self.page(&reference, &context).await?;
@@ -186,6 +192,7 @@ impl NamespaceStore {
                 ))
             }
             Some(r) => Some(Input::root(Address {
+                epoch: r.epoch,
                 id: r.id,
                 len: r.len,
             })),
