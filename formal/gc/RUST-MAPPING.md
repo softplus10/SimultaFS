@@ -59,7 +59,9 @@ can still leak. The other projections use symbolic unique keys to isolate GC.
 PackRetry starts with two completed uploads in different open epochs. Closure
 can race a replacement PUT or resolution of an uncertain CAS. The controls
 exercise publishing expired data, latching expiry, replaying a successful CAS
-and discarding an open pack. Each range represents one physical pack. The
+and discarding an open pack. Under weak fairness of writer steps and bounded
+closure, the session eventually completes without another external barrier.
+Each range represents one physical pack. The
 Rust tests also check the bytes read back and the number of actual PUTs.
 
 These finite checks assume linearizable register CAS, injective physical naming,

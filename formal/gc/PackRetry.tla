@@ -61,8 +61,10 @@ Upload ==
     /\ phase' = "publish"
     /\ UNCHANGED <<closed, pack, receipt>>
 
-Next == Tick \/ Sweep \/ Publish \/ Resolve \/ Reserve \/ Upload
-Spec == Init /\ [][Next]_vars
+Writer == Publish \/ Resolve \/ Reserve \/ Upload
+Next == Tick \/ Sweep \/ Writer
+Spec == Init /\ [][Next]_vars /\ WF_vars(Writer)
+Completes == <>(phase = "done")
 Intact == receipt \subseteq stored
 NoLatch == phase # "failed"
 Once == receipt # {} => phase \in {"done", "uncertain"}
