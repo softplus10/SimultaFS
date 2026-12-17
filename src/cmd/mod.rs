@@ -79,7 +79,7 @@ enum Command {
         #[command(subcommand)]
         command: writeback::Command,
     },
-    /// Inspect S3 connectivity without modifying the bucket.
+    /// Check S3 access, test backend capabilities, or inspect usage.
     S3 {
         #[command(subcommand)]
         command: s3::Command,
