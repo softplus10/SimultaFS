@@ -20,11 +20,11 @@ Root { child:Child, height:u8 }
 Child { first:u64, end:u64, count:u64, id:[u8;16], len:u32 }
 Page = Leaf(Vec<Record>) | Branch(Vec<Child>)
 Record { start:u64, end:u64, value:Value }
-Value = Extent { object:[u8;16], record_offset:u32, chunk_offset:u32, chunk_len:u32, data:DataContext, lifetime:PackStamp } | Version(u64)
+Value = Extent { object:[u8;16], record_offset:u64, chunk_offset:u32, chunk_len:u32, data:DataContext, lifetime:PackStamp } | Version(u64)
 PackStamp { owner:[u8;16], birth:u64 }
 ```
 
-Each tree has at most 16,000,000 records, fanout 128, height at most six, and
+Each tree has at most 134,217,728 records, fanout 128, height at most six, and
 64 KiB plaintext pages. These are format/resource bounds, not verified workload
 scale. `start..end` ranges and child spans are ordered and nonoverlapping;
 child counts and bounds must match the authenticated page. Pages use an
@@ -73,8 +73,8 @@ cloning and restore can still require an expanded working copy.
 
 The frame layout is unchanged. Before exceeding one million records or
 directory entries, upgrade every reader, writer and maintenance client.
-Older clients reject larger summaries. At 16 million full 8 MiB records,
-the dense-file arithmetic limit is about 122 TiB. Fragmentation, version
+Older clients reject larger summaries. At 2²⁷ full 8 MiB records,
+the dense-file arithmetic limit is 1 PiB. Fragmentation, version
 ranges, resource budgets and remote limits can reduce the usable size.
 This figure is independent of the volume's inventory scan budget.
 
@@ -100,6 +100,6 @@ The 2026-11-27 run passed the full 111-test default Rust suite and six real-stor
 tests. Actual mounted validation completed 1,050 append/fsync generations and
 verified the resulting checksum before and after offline GC/remount. These runs
 used Linux 6.12 and the pinned MinIO server; the format maximum is not a benchmark
-claim for 16,000,000-record files.
+claim for 134,217,728-record files.
 
 See the [cold edit and GC measurements](benchmarks/index-and-gc-scale-2026-12-17.md) for the tested workloads and limitations.

@@ -18,7 +18,7 @@ and field versions, retaining older untouched intervals. Old handles therefore
 remain mergeable after arbitrarily many unrelated commits; there is no age cutoff
 or retained-history floor. Equal-byte and ABA changes remain detectable. This is
 conflict metadata, not an operation journal. Small maps are inline; larger maps promote to the encrypted
-[file version tree](file-index.md), bounded to 16,000,000 intervals and the mount's
+[file version tree](file-index.md), bounded to 134,217,728 intervals and the mount's
 managed memory budget.
 CAS/merge retry is bounded to 16 attempts. Local data survives a failed fsync while
 the shared local inode state remains open. Metadata uses field-based merge: independent fields are preserved; equal
@@ -37,7 +37,7 @@ Sparse ranges are implicit gaps between ordered slice extents and create no S3
 data objects. All-hole files have an empty extent list. Writes fill only their
 actual byte ranges; untouched source slices retain their immutable object identities.
 `st_blocks` reports committed data bytes rather than logical hole size. Logical
-length is bounded by i64::MAX; indexed files can hold up to 16,000,000 actual extents; gaps represent holes.
+length is bounded by i64::MAX; indexed files can hold up to 134,217,728 actual extents; gaps represent holes.
 
 ## Append: first successful CAS wins
 

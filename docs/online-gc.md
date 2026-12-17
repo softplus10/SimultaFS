@@ -37,6 +37,9 @@ publication reserves at flush. Inspect policy with `inspect --verify`. To change
 run `set-gc-policy --offline` with the selected `--interval-seconds`,
 `--retention-seconds` or `--max-objects`, and remount.
 
+The object budget is a positive `u64`. Each collector checks that its host
+can represent the configured budget before scanning. A higher budget permits
+more work and can increase memory and temporary disk requirements.
 New volumes default to 1,000,000 objects. Existing volumes keep their stored policy. It bounds RC pages, distinct delta
 keys, history, manifests and reservation scans separately. A leaf holds up
 to 128 rows. A snapshot drop scans the snapshot-only tree plus the paths
@@ -46,6 +49,16 @@ Memory use also depends on leaf occupancy and key lengths. With a long
 retention window, size the budget for the unconsumed history as well as the RC tree. The online report
 counts snapshot-protected packs encountered in the loaded pages for that
 pass. Use offline inspection for a full inventory.
+
+## Rebuilding the reference counts
+
+Exclusive recovery uses a local SQLite B-tree to order rows by tree and
+identity hash. When a root exceeds one leaf, the first hash digit partitions
+its rebuild into 16 shards with up to four workers. The resulting immutable
+pages use the existing radix format. Online point edits copy affected paths with
+the same four-writer limit across changed shards. One checkpoint CAS publishes
+both roots together. The shards share the
+same publication boundary.
 
 ## Protocol
 

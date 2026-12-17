@@ -54,7 +54,7 @@ ChunkedContent {
 }
 ChunkSlice {
   offset:u64, len:u32,               // logical file range
-  object:[u8;16], record_offset:u32, // pack UUID and record byte position
+  object:[u8;16], record_offset:u64, // pack UUID and record byte position
   chunk_offset:u32, chunk_len:u32,   // source offset and complete plaintext length
   data:DataContext,                 // this record only; never a future-write key
   lifetime: { owner:[u8;16], birth:u64 }, // original owner and conservative birth generation

@@ -90,8 +90,12 @@ cache target. File keys and data payloads stay out of these databases.
 
 These cache targets cover only the temporary databases. Traversal still
 tracks inode identities, listings for individual directories and visited
-pages. Exclusive recovery also keeps pack ownership, snapshot lifetimes
-and checkpoint maps in memory. Online collection uses the volume's
+pages. Exclusive repair stores distinct pack owners, snapshot lifetimes,
+metadata visits and ordered checkpoint rows in a private temporary SQLite
+database with a 4 MiB page-cache target. It scans 128 rows per batch and
+reads at most 129 rows to decide whether an RC prefix fits in a leaf.
+Allow disk for these indexes as well. Live inode link counts, revision
+tracking and per-directory traversal still consume memory. Online collection uses the volume's
 independent encrypted policy. Size memory and temporary disk space for
 the workload before increasing the object budget.
 

@@ -75,8 +75,10 @@ slots; existing mounts remain usable. A competing header edit is reported as a
 conflict, not silently overwritten. Old cached headers/master keys are not revoked.
 
 Writer policy: `--chunk-size` controls the AEAD/read record size, defaulting to
-8 MiB (64 KiB–64 MiB). `--pack-size` controls the plaintext target per S3 PUT,
-defaulting to 32 MiB; it must be at least chunk size and at most 64 MiB.
+8 MiB (64 KiB–64 MiB). `--pack-size` controls the plaintext target per object
+(default 32 MiB, minimum chunk size, maximum 8 GiB). Above 64 MiB, see
+[large direct packs](data-packs.md#large-direct-packs) for spool sizing
+and conditional multipart requirements.
 Record sizes above 32 MiB require an explicit larger `--pack-size`. Packs
 hold at most 1,024 records. Partial packs stay open across writes and flush at
 commit/fsync or when upload slots or memory require progress. The target does
@@ -238,7 +240,7 @@ retention. The reservation sweep collects abandoned uploads. Late arrivals
 can require [offline collection](garbage-collection.md).
 Link counts are not a reclamation authority after partial failures.
 Sparse holes create no data objects. Large files use the [extent/version trees](file-index.md);
-logical size is bounded by i64::MAX and each tree by 16,000,000 records.
+logical size is bounded by i64::MAX and each tree by 134,217,728 records.
 [Local budgets and s3 usage](resources-and-usage.md) bound managed resources and
 report current stored bytes without a shared write counter. `statfs` reports a
 fixed virtual capacity; rollback protection, encrypted local cache, key rotation
