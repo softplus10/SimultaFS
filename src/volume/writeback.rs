@@ -1,11 +1,12 @@
 //! Mount-local, bounded close writeback. No on-disk format or recovery journal.
 use super::{
-    Error, FileSession, Result,
+    ConflictInfo, Error, FileSession, Result,
     inode_cache::InodeCache,
     resources::{Memory, Resources},
 };
 use std::{
     collections::{HashMap, VecDeque},
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex, TryLockError, Weak,
         atomic::{AtomicBool, Ordering},
@@ -69,6 +70,13 @@ impl Entry {
             || self.run == RunState::Running
             || self.waiters != 0
             || self.session.strong_count() != 0
+    }
+
+    fn conflict(&self) -> Option<&Session> {
+        match self.failure.as_ref()?.error.as_ref() {
+            Error::Conflict => self.pending.as_ref(),
+            _ => None,
+        }
     }
 
     fn can_prune(&self) -> bool {
@@ -336,6 +344,56 @@ impl Writeback {
             }
             changed.await;
         }
+    }
+
+    /// Snapshot IDs only. Never wait for an inode lock or disk/network I/O
+    /// while holding the queue mutex.
+    pub fn conflicts(&self) -> Vec<Id> {
+        let mut ids: Vec<_> = self
+            .state
+            .lock()
+            .unwrap()
+            .entries
+            .iter()
+            .filter_map(|(&id, entry)| entry.conflict().map(|_| id))
+            .collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    fn with_conflict<T>(
+        &self,
+        id: Id,
+        action: impl FnOnce(&FileSession) -> Result<T>,
+    ) -> Result<T> {
+        let lookup = || {
+            self.state
+                .lock()
+                .unwrap()
+                .entries
+                .get(&id)
+                .and_then(Entry::conflict)
+                .cloned()
+                .ok_or(Error::Missing)
+        };
+        let session = lookup()?;
+        let guard = session
+            .lock()
+            .map_err(|_| Error::Other("inode state poisoned".into()))?;
+        // An explicit retry may have cleared the failure while we waited.
+        if !Arc::ptr_eq(&session, &lookup()?) || !guard.is_dirty() {
+            return Err(Error::Missing);
+        }
+        action(&guard)
+    }
+
+    pub fn conflict_info(&self, id: Id) -> Result<ConflictInfo> {
+        self.with_conflict(id, |session| Ok(session.conflict_info()))
+    }
+
+    /// Called from a blocking control thread or after shutdown has drained.
+    pub fn export_conflict(&self, runtime: &Handle, id: Id, dir: &Path) -> Result<PathBuf> {
+        self.with_conflict(id, |session| session.export_conflict(runtime, dir))
     }
 
     /// Mount-wide explicit barrier, including closed inodes retained by errors.

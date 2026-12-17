@@ -9,6 +9,7 @@ mod permissions;
 mod state;
 mod xattrs;
 use fuser::*;
+pub(crate) use inodes::inode_number;
 pub use state::S3Filesystem;
 use std::{ffi::OsStr, time::SystemTime};
 impl Filesystem for S3Filesystem {

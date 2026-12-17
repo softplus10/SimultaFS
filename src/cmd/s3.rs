@@ -56,7 +56,7 @@ pub(super) fn run(command: Command) -> Result<(), ConnectionError> {
 }
 
 async fn check_s3(args: S3Args) -> Result<(), ConnectionError> {
-    let timeout_seconds = args.timeout_seconds;
+    let timeout_seconds = args.options.timeout_seconds;
     let timeout = Duration::from_secs(timeout_seconds);
     let bucket = args.bucket.clone();
     tokio::time::timeout(timeout, async {

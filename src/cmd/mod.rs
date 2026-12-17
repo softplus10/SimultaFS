@@ -20,6 +20,7 @@ mod set_gc_policy;
 #[cfg(feature = "sharing")]
 mod share;
 mod snapshot;
+mod writeback;
 
 use clap::{Parser, Subcommand};
 use simultafs::storage::s3::ConnectionError;
@@ -73,6 +74,11 @@ enum Command {
     SetGcPolicy(set_gc_policy::Args),
     /// Mount an encrypted S3 volume with experimental writable FUSE support.
     Mount(mount::Args),
+    /// List, export and recover local writeback conflicts.
+    Writeback {
+        #[command(subcommand)]
+        command: writeback::Command,
+    },
     /// Check S3 access, test backend capabilities, or inspect usage.
     S3 {
         #[command(subcommand)]
@@ -101,6 +107,7 @@ pub(crate) fn run() -> Result<(), ConnectionError> {
         Command::Gc(args) => gc::run(args),
         Command::SetGcPolicy(args) => set_gc_policy::run(args),
         Command::Mount(args) => mount::run(args),
+        Command::Writeback { command } => writeback::run(command),
         Command::S3 { command } => s3::run(command),
     }
 }
@@ -294,6 +301,72 @@ mod tests {
             .expect("S3 mounts require --cache-dir");
         assert_eq!(error.kind(), ErrorKind::MissingRequiredArgument);
         assert!(error.to_string().contains("--cache-dir"));
+    }
+
+    #[test]
+    fn writeback_controls_are_local_and_recovery_accepts_a_header_backup() {
+        let id = "7fe5dd55-4941-4ceb-a1f7-a5b03256c812";
+        for args in [
+            vec![
+                "mount",
+                "/mnt",
+                "--bucket",
+                "b",
+                "--cache-dir",
+                "/cache",
+                "--writeback-dir",
+                "/wb",
+            ],
+            vec!["writeback", "list", "--writeback-dir", "/wb"],
+            vec!["writeback", "export", id, "--writeback-dir", "/wb"],
+            vec![
+                "writeback",
+                "recover",
+                "--input",
+                "a",
+                "--output",
+                "b",
+                "--header",
+                "backup",
+                "--slot",
+                id,
+            ],
+            vec![
+                "writeback",
+                "recover",
+                "--input",
+                "a",
+                "--output",
+                "b",
+                "--bucket",
+                "bucket",
+            ],
+        ] {
+            Cli::try_parse_from(["simultafs"].into_iter().chain(args)).unwrap();
+        }
+        assert!(
+            Cli::try_parse_from([
+                "simultafs",
+                "writeback",
+                "export",
+                "invalid",
+                "--writeback-dir",
+                "/wb"
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "simultafs",
+                "writeback",
+                "recover",
+                "--input",
+                "a",
+                "--header",
+                "backup"
+            ])
+            .is_err()
+        );
     }
 
     #[test]
