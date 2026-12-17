@@ -93,6 +93,10 @@ type Prepared = crate::btree::Prepared<tree::Metadata>;
 mod online_gc;
 #[path = "rc.rs"]
 mod rc;
+#[path = "rc_rebuild.rs"]
+mod rc_rebuild;
+pub(crate) use online_gc::Census;
+pub(crate) use rc_rebuild::Rebuild;
 #[path = "reservation.rs"]
 mod reservation;
 pub(crate) use rc::Checkpoint;
@@ -1323,8 +1327,12 @@ impl NamespaceStore {
                     crate::format::gc::Identity::Metadata(k) => marked.contains(k),
                     _ => true,
                 });
-                self.reset_checkpoint(snapshot.root.clone(), snapshot.etag.clone(), &index)
-                    .await?;
+                self.reset_checkpoint(
+                    snapshot.root.clone(),
+                    snapshot.etag.clone(),
+                    online_gc::Census::Memory(&index),
+                )
+                .await?;
                 rotated = true;
             }
         }
@@ -1338,9 +1346,8 @@ impl NamespaceStore {
         }
         let (gc, _) = self.gc_register().await?;
         marked.extend(
-            self.read_rc(&gc, usize::MAX, None, true, false)
-                .await?
-                .pages,
+            // Verify every page, retaining only its key for the sweep.
+            self.read_rc(&gc, usize::MAX, None, true, true).await?.pages,
         );
         // Finish the complete inventory on disk before deleting anything.
         // Offset-based continuation tokens are invalidated by removals mid-scan.

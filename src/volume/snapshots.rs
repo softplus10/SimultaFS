@@ -510,7 +510,10 @@ impl Volume {
         let inventory = self
             .snapshot_inventory(&snapshot.info, &physical, options.max_objects)
             .await?;
-        let tree = snapshot.volume.reachable(&inventory).await?;
+        let tree = snapshot
+            .volume
+            .reachable_with_records(&inventory, &mut |_, _| Ok(()))
+            .await?;
         let mut ids = BTreeMap::from([(snapshot.info.root, self.allocate_inode(&parent)?)]);
         let mut queue = std::collections::VecDeque::from([snapshot.info.root]);
         while let Some(old_parent) = queue.pop_front() {

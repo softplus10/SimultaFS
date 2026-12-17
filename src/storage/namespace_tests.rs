@@ -2176,3 +2176,76 @@ fn epoch_rotation_does_not_skip_grace_after_long_idle() {
     assert!(state.rotate_if_due(103_600).unwrap());
     assert_eq!((state.current_epoch, state.closed_epoch), (3, 1));
 }
+
+#[tokio::test]
+async fn disk_rebuild_preserves_owners_and_shards_across_online_edits() {
+    use crate::format::gc::{Identity, PackStamp};
+    let (_, ns) = setup().await;
+    let tx = ns.begin().await.unwrap();
+    tx.put("unit/a", vec![1], None).await.unwrap();
+    assert!(ns.commit(&tx).await.unwrap());
+    let (root, etag) = ns.gc_root().await.unwrap();
+    let started = std::time::Instant::now();
+    let n = if std::env::var_os("SIMULTAFS_TEST_LARGE_CENSUS").is_some() {
+        100_000u128
+    } else {
+        4096
+    };
+    let census = Rebuild::new().unwrap();
+    ns.mark_rebuild_tree(root.tree.as_ref().unwrap(), &census, 10_000, None)
+        .await
+        .unwrap();
+    for i in 1_u128..=n {
+        census.live(Identity::Inode(i.to_be_bytes()), 1).unwrap();
+    }
+    let stamp = PackStamp {
+        owner: 1_u128.to_be_bytes(),
+        birth: 1,
+    };
+    let pack = [42; 16];
+    for inode in [1u128, 2, 1] {
+        census.own(pack, &stamp, inode.to_be_bytes()).unwrap();
+    }
+    assert_eq!(census.owners(pack).unwrap().len(), 2);
+    let mut cursor = vec![];
+    loop {
+        let rows = census.batch(&mut cursor).unwrap();
+        if rows.is_empty() {
+            break;
+        }
+        assert!(rows.len() <= 128);
+        for row in rows {
+            census.stage(row, root.generation, None).unwrap();
+        }
+    }
+    ns.reset_checkpoint(root, etag, Census::Disk(&census))
+        .await
+        .unwrap();
+    let rebuilt = started.elapsed();
+    let before = ns
+        .gc_fold(&ns.gc_root().await.unwrap().0, &[], 10_000)
+        .await
+        .unwrap();
+    assert_eq!(before.counts[&Identity::Pack(pack)].refs, 2);
+    assert!(before.pages.len() > 16);
+    for i in 1_u128..=n {
+        assert_eq!(before.counts[&Identity::Inode(i.to_be_bytes())].refs, 1);
+    }
+    let tx = ns.begin().await.unwrap();
+    tx.put("unit/b", vec![2], None).await.unwrap();
+    tx.rc_inode(2_u128.to_be_bytes(), 2).unwrap();
+    assert!(ns.commit(&tx).await.unwrap());
+    let scan = ns.gc_begin().await.unwrap();
+    let history = ns.gc_history(&scan, 10_000).await.unwrap();
+    let index = ns
+        .gc_fold_prefix(&scan, &history, scan.generation, 10_000, false)
+        .await
+        .unwrap();
+    eprintln!(
+        "Rebuilt {n} inode rows in {rebuilt:?}, {} RC pages, {} pages loaded for a single edit",
+        before.pages.len(),
+        index.pages.len()
+    );
+    assert!(index.pages.len() < before.pages.len());
+    assert_eq!(index.counts[&Identity::Inode(2_u128.to_be_bytes())].refs, 2);
+}

@@ -2,6 +2,10 @@
 use super::*;
 use crate::format::gc::{self, History, PackDeath, Unlinked};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
+pub(crate) enum Census<'a> {
+    Memory(&'a Checkpoint),
+    Disk(&'a Rebuild),
+}
 
 pub(crate) fn now() -> Result<u64> {
     Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())
@@ -342,58 +346,6 @@ impl NamespaceStore {
         }
         Ok(records)
     }
-    pub(crate) async fn gc_mark_tree(
-        &self,
-        tree: &Reference,
-        marked: &mut BTreeSet<String>,
-        visited: &mut BTreeMap<(u64, [u8; 16]), u32>,
-        limit: usize,
-        protected: Option<&BTreeMap<(u64, [u8; 16]), u32>>,
-    ) -> Result<()> {
-        let mut local = BTreeSet::new();
-        let mut todo = vec![(tree.clone(), vec![])];
-        while let Some((r, path)) = todo.pop() {
-            if !local.insert((r.epoch, r.id)) {
-                return Err("GC repeated metadata page".into());
-            }
-            if let Some(len) = protected.and_then(|p| p.get(&(r.epoch, r.id))) {
-                if *len != r.len {
-                    return Err("GC protected page length mismatch".into());
-                }
-                self.page(&r, &path).await?;
-                continue;
-            }
-            if let Some(len) = visited.get(&(r.epoch, r.id)) {
-                if *len != r.len {
-                    return Err("GC shared metadata page length".into());
-                }
-                self.page(&r, &path).await?;
-                continue;
-            }
-            if marked.len() >= limit || visited.len() >= limit {
-                return Err("GC metadata mark limit".into());
-            }
-            let page = self.page(&r, &path).await?;
-            visited.insert((r.epoch, r.id), r.len);
-            marked.insert(self.page_key(&r));
-            match page.as_ref() {
-                Page::Branch(children) => {
-                    todo.extend(children.iter().map(|c| (c.page.clone(), c.context())))
-                }
-                Page::Leaf(entries) => {
-                    for e in entries {
-                        if e.inline.is_empty() {
-                            if marked.len() >= limit {
-                                return Err("GC metadata mark limit".into());
-                            }
-                            marked.insert(self.value_key(&e.key, &e.value));
-                        }
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
     pub(crate) async fn gc_install(
         &self,
         root: &Root,
@@ -654,10 +606,13 @@ impl NamespaceStore {
         &self,
         root: Root,
         etag: String,
-        index: &Checkpoint,
+        index: Census<'_>,
     ) -> Result<()> {
         let (mut gc, g_etag) = self.gc_register().await?;
-        let (rc, pinned) = self.write_rc(index, &mut BTreeSet::new()).await?;
+        let (rc, pinned) = match index {
+            Census::Memory(index) => self.write_rc(index, &mut BTreeSet::new()).await?,
+            Census::Disk(db) => self.rebuild_roots(db).await?,
+        };
         let mut snapshot = Snapshot { root, etag };
         let mut fenced = snapshot.root.clone();
         fenced.gc.floor = fenced.generation;

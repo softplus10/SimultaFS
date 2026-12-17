@@ -9,6 +9,10 @@ use crate::{
     },
     storage::sweep_spool::SweepSpool,
 };
+use crate::{
+    format::gc::Identity,
+    storage::namespace::{Census, Rebuild},
+};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy)]
@@ -27,7 +31,6 @@ impl Default for GcOptions {
 }
 #[derive(Debug, Default)]
 pub struct GcReport {
-    pub(super) snapshot_only_packs: BTreeSet<[u8; 16]>,
     pub listed_objects: usize,
     pub listed_bytes: u128,
     pub live_inodes: usize,
@@ -43,31 +46,15 @@ pub struct GcReport {
     pub deleted_objects: usize,
     /// Retired physical namespace pages/revisions reclaimed only by offline sweep.
     pub namespace_versions_deleted: usize,
-    snapshot_lifetimes: BTreeMap<crate::format::gc::Identity, (u64, u64, u64)>,
-    inode_links: BTreeMap<[u8; 16], u32>,
-    pub(super) current_packs:
-        BTreeMap<[u8; 16], (crate::format::gc::PackStamp, BTreeSet<[u8; 16]>)>,
     pub deleted_bytes: u128,
 }
 mod inventory;
 pub(super) use inventory::Inventory;
 pub(super) struct Reachable {
     links: BTreeMap<[u8; 16], u32>,
-    pub packs: BTreeMap<[u8; 16], (crate::format::gc::PackStamp, BTreeSet<[u8; 16]>)>,
     pub inodes: BTreeMap<[u8; 16], u8>,
     pub etags: BTreeMap<String, String>,
     pub logical_bytes: u128,
-}
-
-fn note_snapshot(
-    lifetimes: &mut BTreeMap<crate::format::gc::Identity, (u64, u64, u64)>,
-    id: crate::format::gc::Identity,
-    g: u64,
-) {
-    let (min, max, count) = lifetimes.entry(id).or_insert((g, g, 0));
-    *min = (*min).min(g);
-    *max = (*max).max(g);
-    *count += 1;
 }
 
 fn add(total: &mut u128, value: u64) -> Result<()> {
@@ -121,22 +108,6 @@ impl Volume {
             })
             .await?;
         Ok(inventory)
-    }
-    pub(super) async fn reachable(&self, inventory: &Inventory) -> Result<Reachable> {
-        let mut packs: BTreeMap<[u8; 16], (crate::format::gc::PackStamp, BTreeSet<[u8; 16]>)> =
-            BTreeMap::new();
-        let mut tree = self
-            .reachable_with_records(inventory, &mut |inode, piece| {
-                packs
-                    .entry(piece.object)
-                    .or_insert_with(|| (piece.lifetime.clone(), BTreeSet::new()))
-                    .1
-                    .insert(inode.body.id);
-                Ok(())
-            })
-            .await?;
-        tree.packs = packs;
-        Ok(tree)
     }
     pub(super) async fn reachable_with_records(
         &self,
@@ -223,7 +194,6 @@ impl Volume {
         }
         Ok(Reachable {
             links,
-            packs: BTreeMap::new(),
             inodes: seen,
             etags,
             logical_bytes,
@@ -268,59 +238,53 @@ impl Volume {
     /// All clients, including unlinked open files/mappings and upload workers,
     /// MUST be stopped for the entire scan/sweep. ETags detect some violations,
     /// but cannot turn this protocol into an online collector.
-    async fn collect_garbage_inner(&self, options: GcOptions, rebuild: bool) -> Result<GcReport> {
+    async fn collect_garbage_inner(
+        &self,
+        options: GcOptions,
+        rebuild: Option<&Rebuild>,
+    ) -> Result<GcReport> {
         let inventory = self.gc_inventory(options.max_objects).await?;
         let catalog = self.read_inventory_catalog(&inventory).await?.catalog;
-        // Only exclusive checkpoint recovery needs per-pack owner maps.
-        let tree = if rebuild {
-            self.reachable(&inventory).await?
-        } else {
-            self.reachable_with_records(&inventory, &mut |_, _| Ok(()))
-                .await?
-        };
+        let tree = self
+            .reachable_with_records(&inventory, &mut |inode, piece| {
+                if let Some(db) = rebuild {
+                    db.own(piece.object, &piece.lifetime, inode.body.id)?;
+                }
+                Ok(())
+            })
+            .await?;
+        if let Some(db) = rebuild {
+            for (&id, &refs) in &tree.links {
+                db.live(Identity::Inode(id), refs)?;
+            }
+        }
         inventory.mark(&format!("{}header", self.prefix))?;
         let mut report = GcReport {
             listed_objects: inventory.len(),
             live_inodes: tree.inodes.len(),
-            inode_links: tree.links,
-            current_packs: tree.packs,
             logical_file_bytes: tree.logical_bytes,
             ..Default::default()
         };
+        drop(tree);
         inventory.mark(&self.snapshot_catalog_name())?;
         for info in &catalog.snapshots {
             let view = self.snapshot_volume(info);
             let saved_inventory = self
                 .snapshot_inventory(info, &inventory, options.max_objects)
                 .await?;
-            if !rebuild {
-                let tree = view
-                    .reachable_with_records(&saved_inventory, &mut |_, p| {
-                        inventory.mark(&self.data_name(&p.object))?;
-                        inventory.mark_if_present(&self.shared_pack_name(&p.object))?;
-                        Ok(())
-                    })
-                    .await?;
-                report.snapshots += 1;
-                report.snapshot_inodes += tree.inodes.len();
-                continue;
-            }
-            let tree = view.reachable(&saved_inventory).await?;
-            use crate::format::gc::Identity;
-            for id in tree
-                .inodes
-                .keys()
-                .copied()
-                .map(Identity::Inode)
-                .chain(tree.packs.keys().copied().map(Identity::Pack))
-            {
-                note_snapshot(&mut report.snapshot_lifetimes, id, info.generation);
-            }
-            for id in tree.packs.keys() {
-                if !report.current_packs.contains_key(id) && report.snapshot_only_packs.insert(*id)
-                {
-                    inventory.mark(&self.data_name(id))?;
-                    inventory.mark_if_present(&self.shared_pack_name(id))?;
+            let tree = view
+                .reachable_with_records(&saved_inventory, &mut |_, p| {
+                    inventory.mark(&self.data_name(&p.object))?;
+                    inventory.mark_if_present(&self.shared_pack_name(&p.object))?;
+                    if let Some(db) = rebuild {
+                        db.pin(Identity::Pack(p.object), info)?;
+                    }
+                    Ok(())
+                })
+                .await?;
+            if let Some(db) = rebuild {
+                for &id in tree.inodes.keys() {
+                    db.pin(Identity::Inode(id), info)?;
                 }
             }
             report.snapshots += 1;
@@ -380,143 +344,114 @@ impl Volume {
     // Exclusive GC can reconstruct the complete checkpoint even when old
     // history is corrupt. Keep snapshot-only bytes as zero references with
     // conservative intervals so online snapshot deletion can retire them.
-    async fn rebuild_gc_indexes(&self, report: &GcReport, limit: usize) -> Result<()> {
-        use crate::format::gc::{Count, Identity};
+    async fn rebuild_gc_indexes(&self, db: &Rebuild, limit: usize) -> Result<()> {
         let ns = self.store.namespace_store().ok_or(Error::Invalid)?;
         let (root, etag) = ns.gc_root().await?;
-        let mut index = crate::storage::namespace::Checkpoint::default();
-        let mut lifetimes = report.snapshot_lifetimes.clone();
-        let view = self.view(ns.frozen(root.tree.clone().ok_or(Error::Invalid)?));
-        let mut live = BTreeSet::new();
-        ns.gc_mark_tree(
-            root.tree.as_ref().ok_or(Error::Invalid)?,
-            &mut live,
-            &mut BTreeMap::new(),
-            limit,
-            None,
-        )
-        .await?;
+        let tree = root.tree.as_ref().ok_or(Error::Invalid)?;
+        let view = self.view(ns.frozen(tree.clone()));
+        ns.mark_rebuild_tree(tree, db, limit, None).await?;
         for snapshot in view.read_snapshot_catalog().await?.catalog.snapshots {
-            let mut saved = BTreeSet::new();
-            ns.gc_mark_tree(
-                &snapshot.tree,
-                &mut saved,
-                &mut BTreeMap::new(),
-                limit,
-                None,
-            )
-            .await?;
-            for key in saved {
-                note_snapshot(&mut lifetimes, Identity::Metadata(key), snapshot.generation);
+            ns.mark_rebuild_tree(&snapshot.tree, db, limit, Some(&snapshot))
+                .await?;
+        }
+        db.check_pins(limit)?;
+        let mut cursor = vec![];
+        loop {
+            let batch = db.batch(&mut cursor)?;
+            if batch.is_empty() {
+                break;
             }
-            if lifetimes.len() > limit {
-                return Err(Error::TooLarge);
+            for row in batch {
+                let retirement = if let Identity::Pack(id) = &row.id
+                    && row.refs == 0
+                {
+                    let (pack, _) = view.read_shared_pack(id).await?.ok_or(Error::Invalid)?;
+                    if !pack.inodes.is_empty() || pack.retirement.is_none() {
+                        return Err(Error::Invalid);
+                    }
+                    pack.retirement
+                } else {
+                    None
+                };
+                db.stage(row, root.generation, retirement)?;
             }
         }
-        let current = report
-            .inode_links
-            .iter()
-            .map(|(&id, &n)| (Identity::Inode(id), u64::from(n)))
-            .chain(
-                report
-                    .current_packs
-                    .iter()
-                    .map(|(&id, (_, owners))| (Identity::Pack(id), owners.len() as u64)),
-            )
-            .chain(live.into_iter().map(|k| (Identity::Metadata(k), 1)));
-        for (id, refs) in current {
-            let birth = lifetimes.remove(&id).map_or(root.generation, |v| v.0);
-            index.counts.insert(
-                id,
-                Count {
-                    birth,
-                    refs,
-                    ..Default::default()
-                },
-            );
-        }
-        for (id, (birth, last, snapshot_rc)) in lifetimes {
-            let retirement = if let Identity::Pack(pack) = &id {
-                let (row, _) = view.read_shared_pack(pack).await?.ok_or(Error::Invalid)?;
-                if !row.inodes.is_empty() || row.retirement.is_none() {
-                    return Err(Error::Invalid);
+        ns.reset_checkpoint(root, etag, Census::Disk(db)).await?;
+        Ok(())
+    }
+
+    async fn repair_pack_owners(&self, db: &Rebuild) -> Result<()> {
+        let mut cursor = vec![];
+        loop {
+            let batch = db.batch(&mut cursor)?;
+            if batch.is_empty() {
+                break;
+            }
+            let mut group = vec![];
+            let mut pinned = BTreeSet::new();
+            for row in batch {
+                let Identity::Pack(id) = row.id else { continue };
+                if row.refs == 0 {
+                    pinned.insert(id);
+                } else {
+                    group.push((id, row.stamp.ok_or(Error::Invalid)?));
                 }
-                row.retirement
-            } else {
-                None
-            };
-            let death = last
-                .checked_add(1)
-                .filter(|&d| d <= root.generation)
-                .ok_or(Error::Invalid)?;
-            index.counts.insert(
-                id,
-                Count {
-                    birth,
-                    death: Some(death),
-                    snapshot_rc,
-                    retirement,
-                    ..Default::default()
-                },
-            );
+            }
+            self.retain_snapshot_pack_deaths(&pinned).await?;
+            if group.is_empty() {
+                continue;
+            }
+            let group = &group;
+            self.transaction(|view| async move {
+                for (id, stamp) in group {
+                    let old = view.read_shared_pack(id).await?;
+                    let refs = db.owners(*id)?;
+                    if old.is_none() && refs.as_slice() == [stamp.owner] {
+                        continue;
+                    }
+                    let pack = crate::format::gc::SharedPack {
+                        birth: stamp.birth,
+                        sealed: false,
+                        retirement: None,
+                        inodes: refs,
+                    };
+                    view.write_shared_pack(id, &pack, old.as_ref().map(|(_, e)| e.as_str()))
+                        .await?;
+                }
+                Ok(())
+            })
+            .await?;
         }
-        ns.reset_checkpoint(root, etag, &index).await?;
         Ok(())
     }
 
     pub async fn collect_garbage(&self, options: GcOptions) -> Result<GcReport> {
         if options.delete {
-            let preflight = self
-                .transaction_once(|v| async move {
-                    v.collect_garbage_inner(
-                        GcOptions {
-                            delete: false,
-                            ..options
-                        },
-                        true,
-                    )
-                    .await
-                })
-                .await?;
-            let mut packs = preflight.current_packs.iter();
-            loop {
-                let group = packs.by_ref().take(128).collect::<Vec<_>>();
-                if group.is_empty() {
-                    break;
-                }
-                let group = &group;
-                self.transaction(|view| async move {
-                    for (id, (stamp, refs)) in group {
-                        let old = view.read_shared_pack(id).await?;
-                        if old.is_none() && refs.len() == 1 && refs.contains(&stamp.owner) {
-                            continue;
-                        }
-                        let pack = crate::format::gc::SharedPack {
-                            birth: stamp.birth,
-                            sealed: false,
-                            retirement: None,
-                            inodes: refs.iter().copied().collect(),
-                        };
-                        view.write_shared_pack(id, &pack, old.as_ref().map(|(_, e)| e.as_str()))
-                            .await?;
-                    }
-                    Ok(())
-                })
-                .await?;
-            }
-            self.retain_snapshot_pack_deaths(&preflight.snapshot_only_packs)
-                .await?;
-        }
-        let mut report = self
-            .transaction_once(
-                |v| async move { v.collect_garbage_inner(options, options.delete).await },
-            )
+            let preflight = Rebuild::new()?;
+            let db = &preflight;
+            self.transaction_once(|v| async move {
+                v.collect_garbage_inner(
+                    GcOptions {
+                        delete: false,
+                        ..options
+                    },
+                    Some(db),
+                )
+                .await
+            })
             .await?;
-        if options.delete
+            self.repair_pack_owners(db).await?;
+        }
+        let rebuild = options.delete.then(Rebuild::new).transpose()?;
+        let db = rebuild.as_ref();
+        let mut report = self
+            .transaction_once(|v| async move { v.collect_garbage_inner(options, db).await })
+            .await?;
+        if let Some(db) = rebuild
             && let Some(namespace) = self.store.namespace_store()
         {
-            self.rebuild_gc_indexes(&report, options.max_objects)
-                .await?;
+            self.rebuild_gc_indexes(&db, options.max_objects).await?;
+            drop(db);
             let namespace = namespace.with_empty_caches();
             let transaction = namespace.begin().await?;
             let view = self.view(transaction.clone());
