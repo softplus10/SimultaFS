@@ -6,7 +6,7 @@ jar digest and expects a named counterexample for each injected fault.
 The projections use one namespace register R and one GC register G. R selects
 content, the winning delta chain, the floor, the current upload epoch and a
 unique active scan. G selects live and snapshot-only COW trees, applied
-and cleaned generations, the completed scan and a deletion queue. A collector
+and cleaned generations, the cleaned epoch, the completed scan and a deletion queue. A collector
 can stop between any two durable transitions. Recovery uses those same steps.
 
 | Model action | Rust operation and durable effect |
@@ -14,17 +14,18 @@ can stop between any two durable transitions. Recovery uses those same steps.
 | Reservation PutLog, AckLog, PutMember | The upload queue persists one encrypted batch before releasing member PUTs. |
 | Reservation PublishCAS, Rebase, CloseCAS | NamespaceStore::commit checks first-use receipts against the exact current epoch on each attempt. The content CAS links the tree and its exact delta. |
 | GenerationRC Publish, Capture | Publish net pack changes and final inode link counts. Forbid resurrection, reseal snapshot-only restores, fence the original source generation on rebase. |
-| SnapshotRC BeginR | gc_begin raises the floor and captures the tree, catalog and delta head under one R CAS. plan_collection chooses an expired prefix through the retention boundary. |
+| SnapshotRC BeginR | gc_begin advances current_epoch, raises the floor and captures the tree, catalog and delta head under one R CAS. plan_collection chooses an expired prefix through the retention boundary. |
 | SnapshotRC InstallG | Fold (applied,cut] in order. A first zero counts every catalog entry and retained drop whose source is in [birth,death). Already pinned zero rows subtract matching drops in this prefix once. gc_install conditionally publishes both RC roots, cut, scan ID and exact physical keys together in G. |
 | SnapshotRC FinishR | Close only the matching scan after G has consumed it. Writers keep appending. The delta reader stops at G.applied without dereferencing an older link. |
 | SnapshotRC Delete, AckG | gc_resume drains the named queue idempotently after R closes. A G CAS acknowledges that queue and advances cleaned only after all deletes succeed. |
 | SplitOrphan Prepare, InstallG, PeerG | Each proposal uses the G revision read before checking the R scan. Even idle completion changes G so a stalled collector cannot win after its scan closes. |
-| SplitOrphan CloseEpochR, MarkG, Sweep | Defer under a scan or pending work. Fence new uploads, mark both RC trees and unconsumed logs. Check the closed epoch, active scan, G revision and pending queue before deleting. Ordinary content commits preserve this fence. |
+| SplitOrphan CloseEpochR, MarkG, Sweep | Defer under a scan or pending work. Fence new uploads, mark both RC trees and unconsumed logs. Check current_epoch, active scan, G revision and pending queue before deleting. Ordinary content commits preserve this fence. |
 | EpochCollision Reserve, Put | The reversible physical address binds type, epoch and object identity. The authenticated batch precedes create-only upload. A collision never grants authority over the existing bytes. |
 | EpochCollision Advance, Commit, Retry | R.current_epoch closes every smaller epoch in one CAS. Resolve an uncertain previous CAS before checking first publications against the new R. Old live references remain valid. |
 | EpochCollision Retire, Select, Delete | Close the cohort before reclaiming its members. Repeated stale DELETEs are confined to that cohort, including when a later writer draws the same UUID. |
 | WalReservation Prepare, Put, Crash | Keep encrypted local bytes through publication. A retry can bind them to a new epoch without changing the logical identity. |
 | WalReservation Commit, Ack, Sweep | Read the remote ledger before replay. The remote CAS covers the new physical binding and ledger together. Only then may the cache discard the local record. |
+| WalRetirement ReadR, CheckG, DeleteCAS | gc_resume captures an R transaction, verifies the exact manifest is still pending in G and requires an unchanged root before dropping a journal binding. gc_forget_seals runs only after G acknowledges the manifest. |
 | Reservation ConfirmAbsent, DropLog | Keep the log through uncertain deletion. Zero rows are owned until the durable deletion queue takes over. |
 
 The first two models check single-object lifetime and upload safety independently.
@@ -38,7 +39,8 @@ SnapshotRC checks exclusive membership of live and pinned rows. WalReservation
 checks crash recovery, ledger coverage and retry across an epoch boundary.
 EpochCollision uses two writers, two UUIDs and two epochs. It allows stale PUTs
 and arbitrary repeats of selected deletes, even after a new publication.
-It checks content ownership as well as physical presence. An abandoned late PUT
+It checks content ownership as well as physical presence. WalRetirement
+checks a delayed delete against peer completion and logical ID reuse. An abandoned late PUT
 can still leak. The other projections use symbolic unique keys to isolate GC.
 
 | Projection | Distinct states | Negative controls |
@@ -49,10 +51,11 @@ can still leak. The other projections use symbolic unique keys to isolate GC.
 | SplitOrphan, one scan and one page | 25 | 3 |
 | WalReservation, one pending member | 48 | 3 |
 | EpochCollision, two writers with reuse | 5,274 | 5 |
+| WalRetirement, two workers and a reused ID | 24 | 3 |
 
 These finite checks assume linearizable register CAS, injective physical naming,
-one contiguous lifetime per object and no PUT arriving after absence was
-confirmed. Reservation also checks eventual cleanup under weak fairness.
+and one contiguous lifetime per physical identity. Eventual cleanup also
+requires no PUT arriving after absence was confirmed. Reservation also checks eventual cleanup under weak fairness.
 The projections abstract the COW layout, real clocks, multi-object jobs,
 physical storage failures and the Rust implementation. The tests cover
 those boundaries separately.

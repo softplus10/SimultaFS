@@ -87,3 +87,7 @@ run_check EpochCollision Adopt Intact
 run_check EpochCollision AliasEpoch Intact
 run_check EpochCollision EarlyRetire Intact
 run_check EpochCollision StaleCAS Intact
+run_check WalRetirement
+run_check WalRetirement SkipCheck Intact
+run_check WalRetirement Rebase Intact
+run_check WalRetirement EarlyReuse Intact
