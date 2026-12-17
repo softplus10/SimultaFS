@@ -78,6 +78,26 @@ async fn partial_upload_report_does_not_fence_and_delete_failure_keeps_the_log()
     let server = Server::new();
     let (v, _) = server.file_with_single_record_packs(64 * 1024).await;
     let ns = v.store.namespace_store().unwrap();
+    // Setup can batch its page and history into a single log. Supply two
+    // independent open batches explicitly to exceed the one-member budget.
+    let epoch = ns.current_epoch();
+    for id in [[7; 16], [8; 16]] {
+        let log = format!(
+            "unit/namespace/reservations/{}/{}",
+            ns.cohort(epoch),
+            uuid::Uuid::from_bytes(id).simple()
+        );
+        let key = ns.address(Kind::Value, epoch, id);
+        reserve(
+            &v,
+            &server,
+            &log,
+            &Reservation {
+                epoch,
+                members: vec![member(&key, b"pending")],
+            },
+        );
+    }
     let before = ns.gc_root().await.unwrap().1;
     let fresh = v.collect_orphans(true).await.unwrap();
     assert_eq!(fresh.expired_logs, 0);
