@@ -64,3 +64,14 @@ run_check Reservation noOverlay PublishedIntact
 run_check Reservation noMark PublishedIntact
 run_check Reservation earlyDrop ReservationCoverage
 run_check Reservation forgetZero PublishedIntact
+run_check SnapshotRC
+run_check SnapshotRC Dedup Exact
+run_check SnapshotRC NoRetention Exact
+run_check SnapshotRC Inclusive Exact
+run_check SnapshotRC DoubleDrop Exact
+run_check SnapshotRC LateCapture Exact
+run_check SnapshotRC EarlyAck Drained
+run_check SplitOrphan
+run_check SplitOrphan SkipPeerCAS Intact
+run_check SplitOrphan IgnoreEpoch Intact
+run_check SplitOrphan CloseDuringScan Intact
