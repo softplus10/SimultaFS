@@ -2,7 +2,7 @@
 use super::{codec, header::FormatError, inode::MAX_INLINE_SIZE};
 use serde::{Deserialize, Serialize};
 pub const FANOUT: usize = crate::btree::MAX_ITEMS;
-pub const MAX_ENTRIES: u64 = 1_000_000;
+pub const MAX_ENTRIES: u64 = 16_000_000;
 pub const MAX_HEIGHT: u8 = 6;
 type Result<T> = std::result::Result<T, FormatError>;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

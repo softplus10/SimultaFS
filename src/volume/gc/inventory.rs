@@ -147,3 +147,31 @@ fn duplicate_keys_budgets_and_rechecks_fail_closed() {
     c.push(object("b", 2)).unwrap();
     assert!(a.verify(&c).is_err());
 }
+
+#[test]
+fn default_inventory_exceeds_former_ceiling_and_spills() {
+    let limit = crate::volume::GcOptions::default().max_objects;
+    assert_eq!(limit, 1_000_000);
+    let mut inventory = Inventory::new(limit).unwrap();
+    for i in 0..100_005 {
+        inventory
+            .push(ListedObject {
+                key: format!("unit/packs/{i:032x}"),
+                etag: format!("etag-{i}"),
+                size: i,
+            })
+            .unwrap();
+    }
+    let db = inventory.db.get_mut().unwrap();
+    let pages: i64 = db.query_row("PRAGMA page_count", [], |r| r.get(0)).unwrap();
+    let size: i64 = db.query_row("PRAGMA page_size", [], |r| r.get(0)).unwrap();
+    assert!(pages * size > 2 * 1024 * 1024);
+    assert_eq!(
+        inventory
+            .get(&format!("unit/packs/{:032x}", 100004))
+            .unwrap()
+            .unwrap()
+            .size,
+        100004
+    );
+}

@@ -34,7 +34,7 @@ impl Default for SnapshotOptions {
     fn default() -> Self {
         Self {
             offline: false,
-            max_objects: 100_000,
+            max_objects: crate::format::gc::DEFAULT_MAX_OBJECTS as usize,
         }
     }
 }

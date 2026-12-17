@@ -2,6 +2,10 @@
 use super::{codec, header::FormatError, namespace::Reference};
 use serde::{Deserialize, Serialize};
 
+/// Initial online policy and default per-inventory offline scan budget.
+pub const DEFAULT_MAX_OBJECTS: u32 = 1_000_000;
+/// Bound release-chain cycle detection independently of the configured scan budget.
+pub const MAX_RELEASE_PAGES: usize = 1_000_000;
 pub const MAX_ITEMS: usize = 4096;
 pub const MAX_PACK_DELTAS: usize = 24_576;
 pub const MAX_RECORD: usize = 512 * 1024;

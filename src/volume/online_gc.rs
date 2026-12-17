@@ -209,7 +209,9 @@ impl Volume {
                 let mut keys = BTreeSet::new();
                 let mut next = Some(head.clone());
                 while let Some(r) = next {
-                    if !keys.insert(namespace.gc_key("releases", &r)) || keys.len() > 100_000 {
+                    if !keys.insert(namespace.gc_key("releases", &r))
+                        || keys.len() > crate::format::gc::MAX_RELEASE_PAGES
+                    {
                         return Err(Error::Invalid);
                     }
                     next = gc::ReleaseJob::decode(&namespace.get_gc("releases", &r).await?)?.next;

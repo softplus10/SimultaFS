@@ -26,7 +26,7 @@ impl Default for FsckOptions {
         Self {
             offline: false,
             repair: false,
-            max_objects: 100_000,
+            max_objects: crate::format::gc::DEFAULT_MAX_OBJECTS as usize,
         }
     }
 }

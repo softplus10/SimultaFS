@@ -490,7 +490,7 @@ impl LocalNamespace {
             let mut next = release.clone();
             let mut seen = BTreeSet::new();
             while let Some(r) = next {
-                if !seen.insert(r.id) || seen.len() > 100_000 {
+                if !seen.insert(r.id) || seen.len() > crate::format::gc::MAX_RELEASE_PAGES {
                     return Err(Error::Invalid);
                 }
                 let mut page = crate::format::gc::ReleaseJob::decode(

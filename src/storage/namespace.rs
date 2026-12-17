@@ -51,7 +51,7 @@ fn flock_lease(leases: &[wire::FlockLease], session: [u8; 16]) -> Option<u64> {
 }
 const MAX_READS: usize = 4096;
 const MAX_WRITES: usize = 1024;
-const MAX_INVENTORY: usize = 100_000;
+const MAX_INVENTORY: usize = crate::format::gc::DEFAULT_MAX_OBJECTS as usize;
 const MAX_STAGED: usize = 32 * 1024 * 1024;
 type Result<T> = std::result::Result<T, ConnectionError>;
 type PageCacheKey = (u64, [u8; 16], u32, Vec<u8>);

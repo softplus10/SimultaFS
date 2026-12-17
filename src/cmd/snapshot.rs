@@ -26,7 +26,7 @@ struct RestoreArgs {
     #[arg(long, hide = true)]
     offline: bool,
     /// Bound the entire volume inventory, including snapshots and orphan objects.
-    #[arg(long, default_value_t = 100_000, value_parser = clap::value_parser!(u64).range(1..))]
+    #[arg(long, default_value_t = SnapshotOptions::default().max_objects as u64, value_parser = clap::value_parser!(u64).range(1..))]
     max_objects: u64,
 }
 impl RestoreArgs {
