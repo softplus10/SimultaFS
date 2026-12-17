@@ -1706,7 +1706,8 @@ async fn losing_cas_cannot_rebase_a_pack_across_its_closed_epoch() {
     tx.put("unit/publish", vec![3], None).await.unwrap();
     tx.rc_pack(id, 1, true).unwrap();
     let mut root = n.gc_root().await.unwrap().0;
-    root.gc.current_epoch = epoch + 1;
+    root.gc.current_epoch = epoch + 2;
+    root.gc.closed_epoch = epoch;
     root.gc.control += 1;
     *m.root_replacement.lock().unwrap() = Some(
         wire::seal(
@@ -1898,6 +1899,7 @@ async fn failed_import_does_not_grant_any_partial_pack_birth() {
 async fn split_gc_recovers_after_g_install_before_r_close_and_preserves_appends() {
     let (m, ns) = setup().await;
     ns.put("unit/a", vec![1], None).await.unwrap();
+    ns.close_uploads().await;
     let scan = ns.gc_begin().await.unwrap();
     let history = ns.gc_history(&scan, 100).await.unwrap();
     let index = ns.gc_fold(&scan, &history, 100).await.unwrap();
@@ -1915,7 +1917,7 @@ async fn split_gc_recovers_after_g_install_before_r_close_and_preserves_appends(
     assert!(peer.gc_root().await.unwrap().0.gc.scanning.is_some());
     assert!(m.objects.lock().unwrap().contains_key(&old));
     peer.put("unit/b", vec![2], None).await.unwrap();
-    assert_eq!(peer.gc_resume(100).await.unwrap(), 2);
+    assert_eq!(peer.gc_resume(100).await.unwrap(), 1); // open scan remains reserved
     assert!(!m.objects.lock().unwrap().contains_key(&old));
     let root = peer.gc_root().await.unwrap().0;
     assert!(root.gc.scanning.is_none());
@@ -1951,6 +1953,7 @@ async fn rc_path_copy_keeps_unread_siblings_and_queues_only_replaced_pages() {
     tx.put("unit/b", vec![2], None).await.unwrap();
     tx.rc_inode(2_u128.to_be_bytes(), 2).unwrap();
     assert!(ns.commit(&tx).await.unwrap());
+    ns.close_uploads().await;
     let scan = ns.gc_begin().await.unwrap();
     let history = ns.gc_history(&scan, 1000).await.unwrap();
     let index = ns
@@ -2038,8 +2041,7 @@ async fn wal_spill_rebinds_after_failed_root_cas_and_rotation() {
     m.reject_root.store(true, Ordering::SeqCst);
     assert!(ns.commit(&tx).await.is_err());
     let old = reservation_keys(&m);
-    let scan = ns.gc_begin().await.unwrap();
-    ns.gc_finish_idle(&scan).await.unwrap();
+    ns.close_uploads().await;
     let retry = ns.with_empty_caches();
     let tx = retry.begin().await.unwrap();
     assert!(tx.stage_journaled(&writes).await.unwrap());
@@ -2085,8 +2087,7 @@ async fn colliding_pack_writers_cannot_adopt_or_overwrite_the_winner() {
     tx.rc_pack(id, 1, true).unwrap();
     tx.put("unit/winner", vec![1], None).await.unwrap();
     assert!(first.commit(&tx).await.unwrap());
-    let scan = first.gc_begin().await.unwrap();
-    first.gc_finish_idle(&scan).await.unwrap();
+    first.close_uploads().await;
     first.collect_orphans(true, 100).await.unwrap();
     assert_eq!(memory.objects.lock().unwrap()[&name].bytes, vec![11]);
     assert_eq!(bytes(&first, "unit/loser").await, None);
@@ -2110,9 +2111,8 @@ async fn old_epoch_delete_never_targets_reused_uuid_and_keys_are_canonical() {
     let mut first = ns.new_pack_id(false).unwrap();
     let old_pack = ns.pack_name(first);
     ns.put_data(&old_pack, vec![1], None).await.unwrap();
-    let scan = ns.gc_begin().await.unwrap();
-    ns.gc_finish_idle(&scan).await.unwrap();
-    first[..4].copy_from_slice(&2u32.to_be_bytes());
+    ns.close_uploads().await;
+    first[..4].copy_from_slice(&3u32.to_be_bytes());
     let new_pack = ns.pack_name(first);
     ns.put_data(&new_pack, vec![2], None).await.unwrap();
     let tx = ns.begin().await.unwrap();
@@ -2132,8 +2132,7 @@ async fn epoch_switch_after_preparation_retries_metadata_without_publishing_stal
     let writer = ns.begin().await.unwrap();
     writer.put("unit/late", vec![8; 8192], None).await.unwrap();
     let other = ns.with_empty_caches();
-    let scan = other.gc_begin().await.unwrap();
-    other.gc_finish_idle(&scan).await.unwrap();
+    other.close_uploads().await;
     assert!(!ns.commit(&writer).await.unwrap());
     assert_eq!(bytes(&other, "unit/late").await, None);
     let retry = ns.begin().await.unwrap();
@@ -2141,4 +2140,37 @@ async fn epoch_switch_after_preparation_retries_metadata_without_publishing_stal
     assert!(ns.commit(&retry).await.unwrap());
     other.collect_orphans(true, 100).await.unwrap();
     assert_eq!(bytes(&other, "unit/late").await, Some(vec![9; 8192]));
+}
+
+#[tokio::test]
+async fn losing_cas_rebases_a_pack_across_rotation_while_still_open() {
+    let (_, ns) = setup().await;
+    let id = ns.new_pack_id(false).unwrap();
+    ns.put_data(&ns.pack_name(id), vec![7], None).await.unwrap();
+    let tx = ns.begin().await.unwrap();
+    tx.put("unit/late", vec![1; 8192], None).await.unwrap();
+    tx.rc_pack(id, 1, true).unwrap();
+    let peer = ns.with_empty_caches();
+    peer.tick_epoch().await;
+    assert!(ns.commit(&tx).await.unwrap());
+    assert_eq!(ns.metrics().cas_conflicts, 1);
+    peer.tick_epoch().await;
+    peer.collect_orphans(true, 100).await.unwrap();
+    assert!(peer.get_data(&ns.pack_name(id), 1).await.unwrap().is_some());
+    assert_eq!(bytes(&peer, "unit/late").await, Some(vec![1; 8192]));
+}
+
+#[test]
+fn epoch_rotation_does_not_skip_grace_after_long_idle() {
+    let mut state = crate::format::gc::State {
+        epoch_started: 100,
+        ..Default::default()
+    };
+    assert!(!state.rotate_if_due(99).unwrap());
+    assert!(!state.rotate_if_due(3699).unwrap());
+    assert!(state.rotate_if_due(100_000).unwrap());
+    assert_eq!((state.current_epoch, state.closed_epoch), (2, 0));
+    assert!(!state.rotate_if_due(103_599).unwrap());
+    assert!(state.rotate_if_due(103_600).unwrap());
+    assert_eq!((state.current_epoch, state.closed_epoch), (3, 1));
 }

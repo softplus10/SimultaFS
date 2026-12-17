@@ -31,8 +31,9 @@ pub struct State {
     pub last_collection: u64,
     /// Oldest transaction generation allowed to publish after a GC capture.
     pub floor: u64,
-    /// The only epoch allowed to first publish new immutable keys.
+    /// Allocate new uploads here. First publication accepts (closed, current].
     pub current_epoch: u64,
+    pub closed_epoch: u64,
     pub epoch_started: u64,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -117,6 +118,7 @@ impl Default for State {
     fn default() -> Self {
         Self {
             current_epoch: 1,
+            closed_epoch: 0,
             epoch_started: 0,
             control: 0,
             history: None,
@@ -127,7 +129,29 @@ impl Default for State {
     }
 }
 impl State {
-    pub(crate) fn advance_epoch(&mut self, now: u64) -> Result<(), FormatError> {
+    pub const EPOCH_SECONDS: u64 = 3600;
+
+    /// Rotate at most once per maintenance CAS. Never catch up by skipping
+    /// epochs: an upload could have started just before this scan.
+    pub(crate) fn rotate_if_due(&mut self, now: u64) -> Result<bool, FormatError> {
+        if now.saturating_sub(self.epoch_started) < Self::EPOCH_SECONDS {
+            return Ok(false);
+        }
+        let previous = self.current_epoch;
+        self.advance_epoch(now)?;
+        self.closed_epoch = previous - 1;
+        Ok(true)
+    }
+
+    /// Exclusive offline inventory has no in-flight writers. It must close
+    /// every existing cohort before removing their reservation logs.
+    pub(crate) fn close_all_epochs(&mut self, now: u64) -> Result<(), FormatError> {
+        self.advance_epoch(now)?;
+        self.closed_epoch = self.current_epoch - 1;
+        Ok(())
+    }
+
+    fn advance_epoch(&mut self, now: u64) -> Result<(), FormatError> {
         if self.current_epoch >= u32::MAX as u64 {
             return Err(FormatError::Invalid("epoch exhausted"));
         }
@@ -136,8 +160,12 @@ impl State {
         Ok(())
     }
     pub fn validate(&self, generation: u64) -> Result<(), FormatError> {
-        if self.floor > generation || !(1..=u32::MAX as u64).contains(&self.current_epoch) {
-            return Err(FormatError::Invalid("GC floor"));
+        if self.floor > generation
+            || !(1..=u32::MAX as u64).contains(&self.current_epoch)
+            || self.closed_epoch >= self.current_epoch
+            || self.current_epoch - self.closed_epoch > 2
+        {
+            return Err(FormatError::Invalid("GC floor or epoch window"));
         }
         for r in self.history.iter().chain(&self.scanning) {
             r.validate(MAX_RECORD)?;

@@ -20,8 +20,7 @@ fn orphan_keys(v: &Volume) -> (String, String, String) {
 }
 async fn close(v: &Volume) {
     let ns = v.store.namespace_store().unwrap();
-    let scan = ns.gc_begin().await.unwrap();
-    ns.gc_finish_idle(&scan).await.unwrap();
+    ns.close_uploads().await;
 }
 
 fn put(server: &Server, key: &str, bytes: &[u8]) {
@@ -330,6 +329,7 @@ async fn active_index_pages_handoff_to_gc_then_retire() {
     v.collect_garbage_online_with_options(options)
         .await
         .unwrap();
+    close(&v).await;
     let report = v.collect_orphans(true).await.unwrap();
     assert!(report.deleted_logs > 0);
     assert!(!exists(&server, &indexes[0]));

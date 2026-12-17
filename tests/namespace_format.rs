@@ -207,6 +207,16 @@ fn gc_control_rejects_invalid_floors_and_checkpoints() {
     }
     for gc in [
         State {
+            current_epoch: 2,
+            closed_epoch: 2,
+            ..Default::default()
+        },
+        State {
+            current_epoch: 4,
+            closed_epoch: 1,
+            ..Default::default()
+        },
+        State {
             floor: 2,
             ..Default::default()
         },

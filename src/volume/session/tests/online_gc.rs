@@ -88,6 +88,7 @@ async fn online_gc_reclaims_unmaterialized_open_versions_and_reads_retry() {
     let old = packs(&v, id).await;
     let mut open = v.file(v.load(id).await.unwrap(), &server.cache).unwrap();
     write(&v, &server, id, 22).await;
+    v.store.namespace_store().unwrap().close_uploads().await;
     v.collect_garbage_online(true).await.unwrap();
     assert!(!exists(&server, &v, &old));
     assert_eq!(open.read(0, 8192).await.unwrap(), vec![22; 8192]);
@@ -110,6 +111,7 @@ async fn indexed_open_reloads_after_its_old_pages_are_collected() {
     writer.write(0, &vec![16; 1024 * 1024]).await.unwrap();
     writer.commit().await.unwrap();
     drop(writer);
+    v.store.namespace_store().unwrap().close_uploads().await;
     v.collect_garbage_online(true).await.unwrap();
     assert_eq!(
         old.read(0, 1024 * 1024).await.unwrap(),
@@ -152,6 +154,7 @@ async fn materialized_mapping_reads_after_online_gc_reclaims_its_packs() {
     writer.write(0, &[22; 8192]).await.unwrap();
     writer.commit().await.unwrap();
     drop(writer);
+    v.store.namespace_store().unwrap().close_uploads().await;
     v.collect_garbage_online(true).await.unwrap();
     for pack in old {
         assert!(!exists(&server, &v, &BTreeSet::from([pack])));
@@ -253,6 +256,7 @@ async fn restore_copies_a_zero_count_pack_and_snapshots_protect_each_lifetime_se
     file.resize(0).unwrap();
     file.commit().await.unwrap();
     drop(file); // second death
+    v.store.namespace_store().unwrap().close_uploads().await;
     v.collect_garbage_online(true).await.unwrap();
     assert!(!exists(&server, &v, &original));
     assert!(exists(&server, &v, &copied));
@@ -317,6 +321,7 @@ async fn restore_reseals_clipped_records_once_and_keeps_other_live_packs_shared(
     v.delete_snapshot(snapshot.id, SnapshotOptions::default())
         .await
         .unwrap();
+    v.store.namespace_store().unwrap().close_uploads().await;
     v.collect_garbage_online(true).await.unwrap();
     let mut expected = vec![9; 8192];
     expected[1024..1536].fill(5);
@@ -431,6 +436,7 @@ async fn shared_pack_lifetime_serializes_two_last_reference_releases() {
                 .is_empty()
         );
     }
+    v.store.namespace_store().unwrap().close_uploads().await;
     v.collect_garbage_online(true).await.unwrap();
     assert!(!exists(&server, &v, &old));
     assert_eq!(data(&v, &server, id).await, vec![32; 8192]);
@@ -448,6 +454,7 @@ async fn registered_and_retained_snapshots_protect_packs_until_collection() {
         .await
         .unwrap();
     write(&v, &server, id, 42).await;
+    v.store.namespace_store().unwrap().close_uploads().await;
     v.collect_garbage_online(true).await.unwrap();
     assert!(exists(&server, &v, &old));
     let view = v.open_snapshot(info.id).await.unwrap();
@@ -486,6 +493,7 @@ async fn deleting_a_snapshot_retires_its_exclusive_metadata_after_history_compac
         .unwrap();
     let tree = v.store.namespace_store().unwrap().page_key(&info.tree);
     write(&v, &server, id, 46).await;
+    v.store.namespace_store().unwrap().close_uploads().await;
     v.collect_garbage_online(true).await.unwrap();
     v.collect_garbage_online(true).await.unwrap();
     assert!(server.state.objects.lock().unwrap().contains_key(&tree));
@@ -513,6 +521,7 @@ async fn unlink_can_retire_a_pack_while_a_remote_reader_is_open() {
     let old = packs(&v, id).await;
     let mut f = v.file(v.load(id).await.unwrap(), &server.cache).unwrap();
     v.unlink(v.root, "file").await.unwrap();
+    v.store.namespace_store().unwrap().close_uploads().await;
     v.collect_garbage_online(true).await.unwrap();
     assert!(f.read(0, 8192).await.unwrap_err().is_stale());
     assert!(matches!(v.load(id).await, Err(Error::Missing)));
@@ -527,6 +536,7 @@ async fn interrupted_delete_resumes_while_unrelated_writer_commits() {
     write(&v, &server, id, 61).await;
     let old = packs(&v, id).await;
     write(&v, &server, id, 62).await;
+    v.store.namespace_store().unwrap().close_uploads().await;
     server.state.deny_delete.store(true, Ordering::SeqCst);
     assert!(v.collect_garbage_online(true).await.is_err());
     let ns = v.store.namespace_store().unwrap();
@@ -644,6 +654,7 @@ async fn failed_offline_inventory_does_not_discard_online_history() {
     v.delete_snapshot(snap.id, SnapshotOptions::default())
         .await
         .unwrap();
+    v.store.namespace_store().unwrap().close_uploads().await;
     v.collect_garbage_online(true).await.unwrap();
     assert!(!exists(&server, &v, &old));
 }
@@ -672,6 +683,7 @@ async fn background_gc_collects_without_a_manual_command() {
     write(&v, &server, id, 84).await;
     let old = packs(&v, id).await;
     write(&v, &server, id, 85).await;
+    v.store.namespace_store().unwrap().close_uploads().await;
     let worker = v.start_background_gc().unwrap().unwrap();
     tokio::time::timeout(Duration::from_secs(20), async {
         while exists(&server, &v, &old) {
@@ -699,6 +711,7 @@ async fn collectors_share_a_checkpoint_and_only_one_plan_wins() {
     .unwrap();
     let ns = v.store.namespace_store().unwrap();
     let second = other.store.namespace_store().unwrap();
+    v.store.namespace_store().unwrap().close_uploads().await;
     let captured = ns.gc_begin().await.unwrap();
     let peer = second.gc_begin().await.unwrap();
     assert_eq!(peer.gc.scanning, captured.gc.scanning);
@@ -713,7 +726,7 @@ async fn collectors_share_a_checkpoint_and_only_one_plan_wins() {
         )
         .await
         .unwrap();
-    let keys = BTreeSet::from([ns.gc_key("scans", captured.gc.scanning.as_ref().unwrap())]);
+    let keys = BTreeSet::from([ns.gc_key("history", captured.gc.history.as_ref().unwrap())]);
     let (a, b) = tokio::join!(
         ns.gc_install(&captured, &index, &keys),
         second.gc_install(&peer, &index, &keys)
@@ -732,6 +745,7 @@ async fn only_retired_manifest_pages_can_disappear_during_resume() {
     let server = Server::new();
     let v = volume(&server).await;
     let ns = v.store.namespace_store().unwrap();
+    v.store.namespace_store().unwrap().close_uploads().await;
     let captured = ns.gc_begin().await.unwrap();
     let index = ns
         .gc_fold(
@@ -741,7 +755,7 @@ async fn only_retired_manifest_pages_can_disappear_during_resume() {
         )
         .await
         .unwrap();
-    let keys = BTreeSet::from([ns.gc_key("scans", captured.gc.scanning.as_ref().unwrap())]);
+    let keys = BTreeSet::from([ns.gc_key("history", captured.gc.history.as_ref().unwrap())]);
     assert!(ns.gc_install(&captured, &index, &keys).await.unwrap());
     let head = ns.gc_register().await.unwrap().0.pending.unwrap();
     let key = ns.gc_key("deletions", &head);
@@ -840,11 +854,13 @@ async fn more_than_4096_pack_releases_are_resumable_for_truncate_and_unlink() {
     f.resize(0).unwrap();
     f.commit().await.unwrap();
     drop(f);
+    v.store.namespace_store().unwrap().close_uploads().await;
     v.collect_garbage_online(true).await.unwrap();
     assert!(!exists(&server, &v, &old));
     assert_eq!(v.load(id).await.unwrap().body.size().unwrap(), 0);
     let (id, old) = many_packs(&v, "unlink").await;
     v.unlink(v.root, "unlink").await.unwrap();
+    v.store.namespace_store().unwrap().close_uploads().await;
     v.collect_garbage_online(true).await.unwrap();
     v.collect_garbage_online(true).await.unwrap();
     assert!(matches!(v.load(id).await, Err(Error::Missing)));
@@ -911,6 +927,7 @@ async fn clock_skew_cannot_expire_a_later_pack_before_an_older_death() {
         exists(&server, &v, &newer),
         "later generation must wait for the older history boundary"
     );
+    v.store.namespace_store().unwrap().close_uploads().await;
     v.collect_garbage_online(true).await.unwrap();
     assert!(!exists(&server, &v, &old));
     assert!(!exists(&server, &v, &newer));
@@ -966,6 +983,7 @@ async fn snapshot_rc_counts_ids_at_birth_excludes_death_and_consumes_each_drop_o
         .create_snapshot("c", SnapshotOptions::default())
         .await
         .unwrap();
+    v.store.namespace_store().unwrap().close_uploads().await;
     v.collect_garbage_online(true).await.unwrap();
     let checkpoint = ns
         .gc_fold(&ns.gc_root().await.unwrap().0, &[], 1000)
@@ -1012,4 +1030,81 @@ async fn snapshot_rc_counts_ids_at_birth_excludes_death_and_consumes_each_drop_o
     v.collect_garbage_online(true).await.unwrap();
     assert!(!exists(&server, &v, &old));
     v.open_snapshot(at_death.id).await.unwrap();
+}
+
+#[tokio::test]
+async fn direct_preuploads_survive_a_scan_without_a_second_put() {
+    let server = Server::new();
+    let (v, mut file) = server.file_with_single_record_packs(8 * 1024 * 1024).await;
+    let ns = v.store.namespace_store().unwrap();
+    let data = vec![88; 16 * 1024 * 1024];
+    file.write(0, &data).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(45), async {
+        while server.state.pack_puts.load(Ordering::SeqCst) < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    v.collect_garbage_online(true).await.unwrap();
+    let gc = ns.gc_root().await.unwrap().0.gc;
+    assert_eq!((gc.current_epoch, gc.closed_epoch), (1, 0));
+    file.commit().await.unwrap();
+    assert_eq!(server.state.pack_puts.load(Ordering::SeqCst), 2);
+    let mut reader = v
+        .file(v.load(file.base.body.id).await.unwrap(), &server.cache)
+        .unwrap();
+    assert_eq!(reader.read(0, data.len()).await.unwrap(), data);
+}
+
+#[tokio::test]
+async fn background_writeback_accepts_mixed_open_epochs_without_latching() {
+    let server = Server::new();
+    let (v, mut file) = server.file_with_single_record_packs(65536).await;
+    let ns = v.store.namespace_store().unwrap();
+    let queue = v.enable_commit_queue().unwrap();
+    let worker = tokio::spawn(queue.clone().run());
+    file.write(0, &vec![1; 65536]).await.unwrap();
+    wait_for(|| server.state.pack_puts.load(Ordering::SeqCst) == 1).await;
+    ns.tick_epoch().await;
+    file.write(65536, &vec![2; 65536]).await.unwrap();
+    wait_for(|| server.state.pack_puts.load(Ordering::SeqCst) == 2).await;
+    v.collect_garbage_online(true).await.unwrap();
+    assert_eq!(v.collect_orphans(true).await.unwrap().expired_logs, 0);
+    file.commit_background().await.unwrap();
+    file.commit().await.unwrap();
+    assert_eq!(server.state.pack_puts.load(Ordering::SeqCst), 2);
+    let ids = pieces(&file.base.body);
+    assert_eq!(
+        ids.iter()
+            .map(|p| crate::storage::namespace::pack_epoch(&p.object))
+            .collect::<Vec<_>>(),
+        [1, 2]
+    );
+    queue.shutdown().await;
+    worker.await.unwrap();
+}
+
+#[tokio::test]
+async fn retired_open_pack_waits_for_closure_before_physical_collection() {
+    let server = Server::new();
+    let v = volume(&server).await;
+    let ns = v.store.namespace_store().unwrap();
+    let id = v.create(v.root, "file", FILE).await.unwrap().body.id;
+    write(&v, &server, id, 5).await;
+    let old = packs(&v, id).await;
+    ns.tick_epoch().await;
+    write(&v, &server, id, 6).await;
+    let report = v.collect_garbage_online(true).await.unwrap();
+    assert_eq!(report.candidate_packs, 1);
+    let retired = old.first().unwrap();
+    assert!(v.read_shared_pack(retired).await.unwrap().unwrap().0.sealed);
+    assert_eq!(report.deleted_objects, 0);
+    assert_eq!(v.collect_orphans(true).await.unwrap().expired_logs, 0);
+    assert!(exists(&server, &v, &old));
+    ns.tick_epoch().await;
+    v.collect_orphans(true).await.unwrap();
+    assert!(!exists(&server, &v, &old));
+    assert!(v.read_shared_pack(retired).await.unwrap().is_none());
+    assert_eq!(data(&v, &server, id).await, vec![6; 8192]);
 }

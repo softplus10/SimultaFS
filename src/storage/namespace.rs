@@ -1074,11 +1074,13 @@ impl NamespaceStore {
             }
             // Check after resolving any previous uncertain outcome. Reusing a
             // prepared tree after an epoch-closing CAS is unsafe.
-            if publication.epoch != snapshot.root.gc.current_epoch {
-                if publication.grants.is_empty() {
-                    return Ok(false);
-                }
+            if publication.oldest_grant <= snapshot.root.gc.closed_epoch {
                 return Err(stale_view().into());
+            }
+            if transaction.snapshot.root.gc.current_epoch <= snapshot.root.gc.closed_epoch
+                || publication.newest_grant > snapshot.root.gc.current_epoch
+            {
+                return Ok(false);
             }
             let nodes = match self
                 .apply(
@@ -1316,7 +1318,7 @@ impl NamespaceStore {
         if !rotated {
             // Never inventory an open epoch for later physical deletion.
             let mut fenced = snapshot.root.clone();
-            fenced.gc.advance_epoch(online_gc::now()?)?;
+            fenced.gc.close_all_epochs(online_gc::now()?)?;
             if !self.replace_register(&snapshot, &fenced).await? {
                 return Err("namespace changed before offline epoch closure".into());
             }

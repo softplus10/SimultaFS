@@ -249,7 +249,7 @@ impl NamespaceStore {
             // after the collector captures its deletion inputs.
             root.gc.floor = root.generation;
             let reference = self.put_gc("scans", root.encode()?).await?;
-            root.gc.advance_epoch(now()?)?;
+            root.gc.rotate_if_due(now()?)?;
             root.gc.scanning = Some(reference);
             if self
                 .replace_register(&Snapshot { root: old, etag }, &root)
@@ -275,10 +275,8 @@ impl NamespaceStore {
         gc.installed = Some(reference.clone());
         if self.replace_gc(gc.clone(), Some(&etag)).await? {
             self.finish_scan(&gc).await?;
-            self.inner
-                .base
-                .delete(&self.gc_key("scans", reference))
-                .await?;
+            // The scan itself was created in an open cohort. Its batch
+            // remains eligible for orphan collection after closure.
         }
         Ok(())
     }
@@ -424,16 +422,22 @@ impl NamespaceStore {
         let (rc, pinned) = self.write_rc(index, &mut keys).await?;
         gc.rc = Some(rc);
         gc.pinned = pinned;
-        if keys.len() > index.limit
-            || keys
-                .iter()
-                .any(|key| !self.safe_gc_key(key, active.current_epoch))
-        {
-            return Err("GC deletion queue size/key".into());
+        if keys.len() > index.limit {
+            return Err("GC deletion queue size".into());
+        }
+        // Open batches have never been handed off by orphan GC. Their
+        // reservations still cover these objects, including replaced RC
+        // pages. An early DELETE could allow reuse under a delayed retry.
+        let mut ready = Vec::new();
+        for key in keys {
+            match self.retirement_epoch(&key) {
+                Some(e) if e <= active.closed_epoch => ready.push(key),
+                Some(e) if e <= active.current_epoch => continue,
+                _ => return Err("GC deletion queue key".into()),
+            }
         }
         let mut pending = None;
-        let keys: Vec<_> = keys.into_iter().collect();
-        for batch in keys.chunks(256).rev() {
+        for batch in ready.chunks(256).rev() {
             pending = Some(
                 self.put_gc(
                     "deletions",
@@ -464,7 +468,7 @@ impl NamespaceStore {
         let Some(head) = gc.pending.take() else {
             return Ok(0);
         };
-        let current_epoch = self.gc_root().await?.0.gc.current_epoch;
+        let closed_epoch = self.gc_root().await?.0.gc.closed_epoch;
         let mut next = Some(head.clone());
         let mut manifests = Vec::new();
         let mut seen = BTreeSet::new();
@@ -486,7 +490,9 @@ impl NamespaceStore {
             };
             let record = gc::Deletions::decode(&bytes)?;
             for key in record.keys {
-                if !self.safe_gc_key(&key, current_epoch) || !keys.insert(key) || keys.len() > limit
+                if self.retirement_epoch(&key).is_none_or(|e| e > closed_epoch)
+                    || !keys.insert(key)
+                    || keys.len() > limit
                 {
                     return Err("GC invalid deletion manifest".into());
                 }
@@ -543,11 +549,10 @@ impl NamespaceStore {
         drop(manifests);
         Ok(keys.len())
     }
-    /// Once the deletion manifest is retired, its sealed empty logical records
-    /// can also disappear. UUID names are never reused, and all pre-retirement
-    /// source views were fenced before physical deletion. A cleanup failure
-    /// retains a small safe fence for the exclusive orphan sweep.
-    async fn gc_forget_seals(&self, keys: &BTreeSet<String>) {
+    /// Remove terminal fences only after the manifest or the reservation
+    /// sweep confirms physical retirement. A cleanup failure retains a small
+    /// safe fence for the exclusive offline sweep.
+    pub(super) async fn gc_forget_seals(&self, keys: &BTreeSet<String>) {
         let packs: Vec<_> = keys
             .iter()
             .filter_map(|key| self.pack_id(key))
@@ -622,23 +627,23 @@ impl NamespaceStore {
             log::warn!("data collection completed; sealed metadata retained: {e}");
         }
     }
-    fn safe_gc_key(&self, key: &str, current_epoch: u64) -> bool {
-        self.journal_pack(key)
-            || matches!(
-                self.parse_address(key),
-                Some((
-                    Kind::Journal
-                        | Kind::Value
-                        | Kind::Page
-                        | Kind::History
-                        | Kind::Scan
-                        | Kind::Release
-                        | Kind::Pack
-                        | Kind::Rc,
-                    epoch,
-                    _
-                )) if epoch<current_epoch
-            )
+    fn retirement_epoch(&self, key: &str) -> Option<u64> {
+        // A journal binding is removed by namespace CAS, not object DELETE.
+        if self.journal_pack(key) {
+            return Some(0);
+        }
+        let (kind, epoch, _) = self.parse_address(key)?;
+        match kind {
+            Kind::Journal
+            | Kind::Value
+            | Kind::Page
+            | Kind::History
+            | Kind::Scan
+            | Kind::Release
+            | Kind::Pack
+            | Kind::Rc => Some(epoch),
+            _ => None,
+        }
     }
     /// Exclusive repair. Keep the old history reachable until G has installed
     /// the census. A crash after that CAS leaves a harmless consumed tail.
@@ -653,7 +658,7 @@ impl NamespaceStore {
         let mut snapshot = Snapshot { root, etag };
         let mut fenced = snapshot.root.clone();
         fenced.gc.floor = fenced.generation;
-        fenced.gc.advance_epoch(now()?)?;
+        fenced.gc.close_all_epochs(now()?)?;
         for _ in 0..ATTEMPTS {
             if self.replace_register(&snapshot, &fenced).await? {
                 let current = self.snapshot("offline_gc").await?;

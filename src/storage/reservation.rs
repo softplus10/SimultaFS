@@ -208,8 +208,14 @@ impl NamespaceStore {
     fn record_grants(&self, keys: Vec<String>, epoch: u64) -> Result<()> {
         let mut grants = self.inner.reservations.grants.lock().unwrap();
         if grants.len() + keys.len() > MAX_GRANTS {
-            let now = self.current_epoch();
-            grants.retain(|_, epoch| *epoch >= now);
+            let closed = self
+                .inner
+                .known_root
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map_or(0, |(s, _)| s.root.gc.closed_epoch);
+            grants.retain(|_, epoch| *epoch > closed);
             let additional = keys.iter().filter(|k| !grants.contains_key(*k)).count();
             if grants.len() + additional > MAX_GRANTS {
                 return Err(Box::new(TransactionLimit("reservation receipt limit")));
@@ -234,7 +240,8 @@ async fn digest(bytes: Vec<u8>) -> Result<([u8; 32], Vec<u8>)> {
 }
 
 pub(super) struct Publication {
-    pub(super) epoch: u64,
+    pub(super) oldest_grant: u64,
+    pub(super) newest_grant: u64,
     pub(super) grants: Vec<String>,
 }
 impl Publication {
@@ -271,7 +278,8 @@ impl NamespaceStore {
     pub(super) fn publication_guard(&self, tx: &Transaction) -> Result<Publication> {
         // All regular page, revision and history PUTs happen after this point.
         // Previously prepared objects carry the earlier actual upload epoch.
-        let epoch = tx.snapshot.root.gc.current_epoch;
+        let mut oldest_grant = u64::MAX;
+        let mut newest_grant = 0;
         let stage = tx.stage.lock().unwrap();
         let mut grants = Vec::new();
         for (&id, &(_, fresh)) in &stage.rc_packs {
@@ -285,10 +293,12 @@ impl NamespaceStore {
                     return Err("WAL pack without payload".into());
                 }
             } else if fresh {
+                newest_grant = newest_grant.max(pack_epoch(&id));
                 grants.push(self.pack_name(id));
             }
         }
         for job in &stage.releases {
+            newest_grant = newest_grant.max(job.epoch);
             grants.push(self.gc_key("releases", job));
         }
         for (key, value) in &stage.writes {
@@ -296,16 +306,21 @@ impl NamespaceStore {
                 && v.uploaded
                 && external(&v.object.bytes)
             {
+                newest_grant = newest_grant.max(v.reference.epoch);
                 grants.push(self.value_key(key, &v.reference));
             }
         }
         let receipts = self.inner.reservations.grants.lock().unwrap();
         for key in &grants {
-            if receipts.get(key) != Some(&epoch) {
-                return Err(stale_view().into());
-            }
+            let earliest = *receipts.get(key).ok_or_else(stale_view)?;
+            // A release chain can have older dependencies than its head.
+            oldest_grant = oldest_grant.min(earliest);
         }
-        Ok(Publication { epoch, grants })
+        Ok(Publication {
+            oldest_grant,
+            newest_grant,
+            grants,
+        })
     }
 }
 fn external(bytes: &[u8]) -> bool {

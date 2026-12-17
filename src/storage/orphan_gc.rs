@@ -24,7 +24,7 @@ impl NamespaceStore {
     async fn reservation_inventory(
         &self,
         limit: usize,
-        current: u64,
+        closed: u64,
         report: &mut OrphanGcReport,
     ) -> Result<BTreeMap<String, Reservation>> {
         let prefix = format!("{}namespace/reservations/", self.inner.prefix);
@@ -49,7 +49,7 @@ impl NamespaceStore {
                     if self
                         .log_epoch(&object.key)
                         .ok_or("invalid reservation address")?
-                        >= current
+                        > closed
                     {
                         continue;
                     }
@@ -79,6 +79,21 @@ impl NamespaceStore {
         Ok(logs)
     }
 
+    #[cfg(test)]
+    pub(crate) async fn tick_epoch(&self) {
+        let started = self.gc_root().await.unwrap().0.gc.epoch_started;
+        self.orphan_snapshot(started + crate::format::gc::State::EPOCH_SECONDS, true)
+            .await
+            .unwrap()
+            .expect("no active GC");
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn close_uploads(&self) {
+        self.tick_epoch().await;
+        self.tick_epoch().await;
+    }
+
     /// Never modify the epoch under an active scan or pending deletion plan.
     /// A losing CAS must re-read both the winning root and its maintenance state.
     async fn orphan_snapshot(&self, now: u64, delete: bool) -> Result<Option<Snapshot>> {
@@ -88,13 +103,10 @@ impl NamespaceStore {
             if gc.scanning.is_some() || self.gc_register().await?.0.pending.is_some() {
                 return Ok(None);
             }
-            // Standalone orphan collection can rotate an idle cohort. Used GC
-            // already rotates when capturing a scan, regardless of wall time.
-            if !delete || now.saturating_sub(gc.epoch_started) < 3600 {
+            let mut root = current.root.clone();
+            if !delete || !root.gc.rotate_if_due(now)? {
                 return Ok(Some(current));
             }
-            let mut root = current.root.clone();
-            root.gc.advance_epoch(now)?;
             self.replace_register(&current, &root).await?;
         }
         Err("orphan GC epoch closure retry budget exhausted".into())
@@ -113,21 +125,21 @@ impl NamespaceStore {
             report.deferred = true;
             return Ok(report);
         };
-        let current_epoch = snapshot.root.gc.current_epoch;
+        let closed_epoch = snapshot.root.gc.closed_epoch;
         let (mut checkpoint, etag) = self.gc_register().await?;
-        if checkpoint.pending.is_some() || checkpoint.cleaned_epoch >= current_epoch {
+        if checkpoint.pending.is_some() || checkpoint.cleaned_epoch > closed_epoch {
             report.deferred = true;
             return Ok(report);
         }
         // Always rediscover late logs below the watermark. An old PUT can
         // finish after the listing that originally drained its epoch.
         let logs = self
-            .reservation_inventory(limit, current_epoch, &mut report)
+            .reservation_inventory(limit, closed_epoch, &mut report)
             .await?;
         report.expired_logs = logs.len();
         if logs.is_empty() {
-            if delete && checkpoint.cleaned_epoch < current_epoch - 1 {
-                checkpoint.cleaned_epoch = current_epoch - 1;
+            if delete && checkpoint.cleaned_epoch < closed_epoch {
+                checkpoint.cleaned_epoch = closed_epoch;
                 report.deferred = !self.replace_gc(checkpoint, Some(&etag)).await?;
             }
             return Ok(report);
@@ -149,8 +161,9 @@ impl NamespaceStore {
                 return Err(e);
             }
         };
-        let mut drained = current_epoch - 1;
+        let mut drained = closed_epoch;
         let mut candidates = BTreeMap::new();
+        let mut retired = BTreeSet::new();
         let mut collisions = BTreeSet::new();
         let mut releasable = Vec::new();
         for (key, batch) in expired {
@@ -164,6 +177,14 @@ impl NamespaceStore {
                     // Includes durable zero entries and the winning delta suffix.
                     report.adopted += 1;
                 } else {
+                    // Open retirements keep their terminal seal until this
+                    // sweep confirms absence, including after a lost DELETE.
+                    if matches!(
+                        self.parse_address(&member.key),
+                        Some((Kind::Pack | Kind::Release, _, _))
+                    ) {
+                        retired.insert(member.key.clone());
+                    }
                     match self.matches_reservation(member).await {
                         Ok(true) => {
                             candidates.insert(&member.key, member);
@@ -196,7 +217,7 @@ impl NamespaceStore {
         // can replace the RC roots and truncate history, so retry that case.
         let current = self.snapshot("orphan_gc_verify").await?;
         let (gc, _) = self.gc_register().await?;
-        if current.root.gc.current_epoch != current_epoch
+        if current.root.gc.closed_epoch != closed_epoch
             || current.root.gc.scanning.is_some()
             || gc.pending.is_some()
             || gc.revision != checkpoint.revision
@@ -211,6 +232,8 @@ impl NamespaceStore {
             }
             report.deleted_objects += 1;
         }
+        retired.retain(|key| !collisions.contains(key));
+        self.gc_forget_seals(&retired).await;
         // A failed or ambiguous member DELETE leaves its reservation intact.
         for key in releasable {
             self.inner.base.delete(key).await?;

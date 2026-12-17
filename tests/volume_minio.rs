@@ -27,6 +27,55 @@ fn prefix() -> String {
     )
 }
 
+// Move the authenticated clock back on the disposable volume. Let real
+// orphan GC issue the next epoch and leave the second tick due for used GC.
+// This keeps zero-retention deletion tests independent of wall-clock sleeps.
+async fn age_uploads(c: &Connection, v: &Volume, prefix: &str, password: &[u8]) {
+    use simultafs::{
+        crypto::{kdf, objects},
+        format::{header, namespace},
+    };
+    let header = header::Header::decode(
+        &c.get(&format!("{prefix}header"), header::MAX_SIZE)
+            .await
+            .unwrap()
+            .unwrap()
+            .bytes,
+    )
+    .unwrap();
+    let unlocked = objects::unlock_header(&header, password, &header.keyslots[0].id).unwrap();
+    let fs = header.filesystem_id;
+    let key = kdf::derive(&unlocked.master_key, &fs, kdf::Purpose::Namespace).unwrap();
+    let name = format!("{prefix}namespace/root");
+    for step in 0..2 {
+        let obj = c
+            .get(&name, namespace::MAX_ROOT + 1024)
+            .await
+            .unwrap()
+            .unwrap();
+        let plain = namespace::open(&key, &fs, &name, &obj.bytes, true).unwrap();
+        let mut root = namespace::Root::decode(&plain).unwrap();
+        root.gc.epoch_started = 0;
+        root.gc.control += 1;
+        let bytes = namespace::seal(
+            &key,
+            &fs,
+            &name,
+            &header.protected.algorithm,
+            &root.encode().unwrap(),
+            true,
+        )
+        .unwrap();
+        assert!(matches!(
+            c.put(&name, bytes, Some(&obj.etag)).await.unwrap(),
+            PutResult::Applied(_)
+        ));
+        if step == 0 {
+            assert_eq!(v.collect_orphans(true).await.unwrap().expired_logs, 0);
+        }
+    }
+}
+
 async fn format_online_gc_volume(
     store: impl Into<Arc<dyn simultafs::storage::ObjectStore>>,
     prefix: String,
@@ -96,6 +145,7 @@ async fn online_gc_shared_pack_snapshots_and_open_unlinked_files() {
     drop(f);
     let mut open = v.file(v.load(clone).await.unwrap(), &cache).unwrap();
     v.unlink(v.root, "clone").await.unwrap();
+    age_uploads(&c, &v, &prefix, b"online gc").await;
     v.collect_garbage_online(true).await.unwrap();
     assert_eq!(open.read(0, 8192).await.unwrap(), vec![1; 8192]);
     drop(open);
@@ -287,6 +337,7 @@ async fn online_gc_reopens_a_durable_manifest_after_delete_failure() {
     f.write(0, &vec![8; 8192]).await.unwrap();
     f.commit().await.unwrap();
     drop(f);
+    age_uploads(&c, &v, &prefix, b"durable GC").await;
     interrupted.fail.store(true, Ordering::SeqCst);
     assert!(v.collect_garbage_online(true).await.is_err());
     v.create(v.root, "survivor", inode::FILE).await.unwrap();
@@ -1704,6 +1755,7 @@ async fn online_gc_background_makes_progress_while_an_independent_writer_keeps_c
     )
     .await
     .unwrap();
+    age_uploads(&c, &v, &prefix, b"continuous gc").await;
     let store: Arc<dyn ObjectStore> = Arc::new(SlowScan(c.clone()));
     let collector = Volume::open(
         store,
@@ -1824,6 +1876,7 @@ async fn online_gc_releases_more_than_a_transaction_of_real_packs() {
     f.resize(0).unwrap();
     f.commit().await.unwrap();
     drop(f);
+    age_uploads(&c, &v, &prefix, b"large release").await;
     let report = v.collect_garbage_online(true).await.unwrap();
     assert!(
         c.list_page(&format!("{prefix}packs/"), None)

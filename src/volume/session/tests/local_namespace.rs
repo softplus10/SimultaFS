@@ -736,8 +736,7 @@ async fn wal_pack_survives_epoch_closure_and_restart_before_publication() {
         assert!(journal.cached_object(extra).unwrap().is_some());
     }
     let ns = observer.store.namespace_store().unwrap();
-    let scan = ns.gc_begin().await.unwrap();
-    ns.gc_finish_idle(&scan).await.unwrap();
+    ns.close_uploads().await;
     observer.collect_orphans(true).await.unwrap();
     assert!(ns.gc_root().await.unwrap().0.gc.current_epoch > 1);
     let v = attach(&server, remote(&server).await).await;
@@ -746,8 +745,7 @@ async fn wal_pack_survives_epoch_closure_and_restart_before_publication() {
     q.barrier().await.unwrap();
     assert!(v.journal().unwrap().conflict(id).unwrap().is_none());
     assert!(v.journal().unwrap().cached_object(extra).unwrap().is_none());
-    let scan = ns.gc_begin().await.unwrap();
-    ns.gc_finish_idle(&scan).await.unwrap();
+    ns.close_uploads().await;
     observer.collect_orphans(true).await.unwrap();
     let mut reader = observer
         .file(observer.load(id).await.unwrap(), &server.cache)
@@ -769,6 +767,7 @@ async fn wal_pack_survives_epoch_closure_and_restart_before_publication() {
     observer.unlink(observer.root, "delayed").await.unwrap();
     for _ in 0..4 {
         observer.collect_garbage_online(true).await.unwrap();
+        ns.close_uploads().await;
         observer.collect_orphans(true).await.unwrap();
     }
     assert_eq!(spilled(), 0);
