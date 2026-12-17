@@ -101,3 +101,5 @@ tests. Actual mounted validation completed 1,050 append/fsync generations and
 verified the resulting checksum before and after offline GC/remount. These runs
 used Linux 6.12 and the pinned MinIO server; the format maximum is not a benchmark
 claim for 16,000,000-record files.
+
+See the [cold edit and GC measurements](benchmarks/index-and-gc-scale-2026-12-17.md) for the tested workloads and limitations.
