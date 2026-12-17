@@ -129,6 +129,24 @@ AWS S3 requires `s3:ListBucket` permission for this check; errors such as 403
 can indicate a missing bucket or insufficient access and are not always
 specific enough to distinguish the two.
 
+Before formatting a volume on a new backend, run the optional **write test**
+with the same S3 settings. Use a disposable prefix where you have permission
+to create, read, list and delete objects.
+
+```sh
+simultafs s3 capabilities --bucket my-bucket --prefix scratch/
+```
+
+The command checks HeadBucket, then writes a randomly named probe object.
+It verifies duplicate creation is rejected, exactly one of two concurrent
+If-Match writes succeeds, and a stale ETag cannot overwrite the winner. It
+compares the stored bytes and ETag, tests Range GET, HEAD and ListObjectsV2,
+then deletes the object and verifies it is gone. A failure returns a nonzero
+exit code. Cleanup runs after confirmed creation even if a later check fails.
+Versioned buckets may retain older versions and delete markers. Omitting
+`--prefix` places the probe at the bucket root. Each operation has its own
+timeout. One successful race cannot guarantee atomicity under every workload.
+
 `--timeout-seconds` defaults to 120 seconds, including adaptive SDK retries (at
 most three attempts). Non-PUT requests have a per-attempt timeout of half the
 operation timeout; GET body reads also have an idle timeout of that length.
@@ -165,9 +183,8 @@ contents, write rejection, and clean unmount. It requires `/dev/fuse`.
 GitHub Actions runs these checks. The S3 integration tests use a local HTTP
 server and dummy credentials to verify signed HEAD requests and access-denied
 handling; they do not contact a cloud provider. They also verify rejection of
-incomplete credentials and the absence of an AWS credential fallback. This checks
-connectivity only, not full S3 API or conditional-write support. Real-provider
-compatibility requires running `s3 check` with that provider's endpoint and credentials.
+incomplete credentials and the absence of an AWS credential fallback. The MinIO
+integration workflow also runs `s3 capabilities` against a disposable bucket.
 
 ## Object formats and encryption
 
