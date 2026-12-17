@@ -88,8 +88,8 @@ pub(super) fn run(args: Args) -> Result<(), ConnectionError> {
     if args.create_bucket {
         return Err("--create-bucket is only valid with format".into());
     }
-    let capacity_bytes = capacity_gib
-        .map(|gib| gib.checked_mul(1 << 30).ok_or("capacity overflow"))
+    let capacity_blocks = capacity_gib
+        .map(|gib| handlers::capacity_blocks(gib).ok_or("capacity overflow"))
         .transpose()?;
     let mountpoint = mountpoint.canonicalize()?;
     if !mountpoint.is_dir() || std::fs::read_dir(&mountpoint)?.next().is_some() {
@@ -171,8 +171,8 @@ pub(super) fn run(args: Args) -> Result<(), ConnectionError> {
         Duration::from_millis(writeback_delay_ms),
         writeback_batch_files as usize,
     )?;
-    if let Some(bytes) = capacity_bytes {
-        filesystem.set_capacity_bytes(bytes);
+    if let Some(blocks) = capacity_blocks {
+        filesystem.set_capacity_blocks(blocks);
     }
     filesystem.set_node_limit(max_cached_inodes)?;
     let mut config = Config::default();

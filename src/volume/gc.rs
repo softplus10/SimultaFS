@@ -29,17 +29,17 @@ impl Default for GcOptions {
 pub struct GcReport {
     pub(super) snapshot_only_packs: BTreeSet<[u8; 16]>,
     pub listed_objects: usize,
-    pub listed_bytes: u64,
+    pub listed_bytes: u128,
     pub live_inodes: usize,
     pub snapshots: usize,
     pub snapshot_inodes: usize,
     pub live_objects: usize,
-    pub live_bytes: u64,
+    pub live_bytes: u128,
     /// Regular-file logical bytes, counting hard-linked inodes once.
-    pub logical_file_bytes: u64,
+    pub logical_file_bytes: u128,
     pub ignored_objects: usize,
     pub unreferenced_objects: usize,
-    pub unreferenced_bytes: u64,
+    pub unreferenced_bytes: u128,
     pub deleted_objects: usize,
     /// Retired physical namespace pages/revisions reclaimed only by offline sweep.
     pub namespace_versions_deleted: usize,
@@ -47,7 +47,7 @@ pub struct GcReport {
     inode_links: BTreeMap<[u8; 16], u32>,
     pub(super) current_packs:
         BTreeMap<[u8; 16], (crate::format::gc::PackStamp, BTreeSet<[u8; 16]>)>,
-    pub deleted_bytes: u64,
+    pub deleted_bytes: u128,
 }
 mod inventory;
 pub(super) use inventory::Inventory;
@@ -56,7 +56,7 @@ pub(super) struct Reachable {
     pub packs: BTreeMap<[u8; 16], (crate::format::gc::PackStamp, BTreeSet<[u8; 16]>)>,
     pub inodes: BTreeMap<[u8; 16], u8>,
     pub etags: BTreeMap<String, String>,
-    pub logical_bytes: u64,
+    pub logical_bytes: u128,
 }
 
 fn note_snapshot(
@@ -70,8 +70,10 @@ fn note_snapshot(
     *count += 1;
 }
 
-fn add(total: &mut u64, value: u64) -> Result<()> {
-    *total = total.checked_add(value).ok_or(Error::TooLarge)?;
+fn add(total: &mut u128, value: u64) -> Result<()> {
+    *total = total
+        .checked_add(u128::from(value))
+        .ok_or(Error::TooLarge)?;
     Ok(())
 }
 fn owned_key(prefix: &str, key: &str) -> bool {

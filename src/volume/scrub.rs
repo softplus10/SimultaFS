@@ -30,7 +30,7 @@ pub struct ScrubReport {
     pub checked_packs: usize,
     pub checked_records: usize,
     /// Plaintext bytes authenticated in pack records, including shared records once.
-    pub checked_bytes: u64,
+    pub checked_bytes: u128,
 }
 
 type Records = BTreeMap<([u8; 16], u32), Record>;
@@ -202,7 +202,7 @@ impl Volume {
             report.checked_records += batch.len();
             report.checked_bytes = report
                 .checked_bytes
-                .checked_add(plaintext as u64)
+                .checked_add(plaintext as u128)
                 .ok_or(Error::TooLarge)?;
             let view = self.clone();
             jobs.spawn(async move { view.verify_range(&name, &etag, offset, len, batch).await });

@@ -11,6 +11,21 @@ mod xattrs;
 use fuser::*;
 pub use state::S3Filesystem;
 use std::{ffi::OsStr, time::SystemTime};
+
+pub(crate) const STATFS_BLOCK_SIZE: u32 = 4096;
+
+// The count of 4 KiB blocks fits in statfs even when the byte count is 2^64.
+pub(crate) fn capacity_blocks(gib: u64) -> Option<u64> {
+    gib.checked_mul((1 << 30) / u64::from(STATFS_BLOCK_SIZE))
+}
+
+#[test]
+fn display_capacity_uses_blocks_without_overflowing_bytes() {
+    assert_eq!(capacity_blocks(1 << 20), Some(1 << 38));
+    assert_eq!(capacity_blocks(1 << 34), Some(1 << 52));
+    assert_eq!(capacity_blocks(1 << 46), None);
+}
+
 impl Filesystem for S3Filesystem {
     fn flock(
         &self,
@@ -30,8 +45,17 @@ impl Filesystem for S3Filesystem {
     fn statfs(&self, _req: &Request, _ino: INodeNo, reply: ReplyStatfs) {
         let _trace = simultafs::request_trace::operation("statfs");
         // Virtual display capacity only; no usage requests or remote quota.
-        let blocks = self.capacity_bytes / 4096;
-        reply.statfs(blocks, blocks, blocks, 0, u64::MAX, 4096, 255, 4096);
+        let blocks = self.capacity_blocks;
+        reply.statfs(
+            blocks,
+            blocks,
+            blocks,
+            0,
+            u64::MAX,
+            STATFS_BLOCK_SIZE,
+            255,
+            STATFS_BLOCK_SIZE,
+        );
     }
     fn destroy(&mut self) {
         let _trace = simultafs::request_trace::operation("destroy");

@@ -64,7 +64,7 @@ async fn check_s3(args: S3Args) -> Result<(), ConnectionError> {
 /// Read-only scan used only by this CLI; each invocation lists current objects.
 struct Usage {
     objects: usize,
-    bytes: u64,
+    bytes: u128,
     scanned_at: u64,
 }
 
@@ -81,7 +81,7 @@ async fn scan_usage(
     let mut token = None;
     let mut tokens = std::collections::BTreeSet::new();
     let mut objects = 0usize;
-    let mut bytes = 0u64;
+    let mut bytes = 0u128;
     loop {
         let page = connection.list_page(prefix, token.as_deref()).await?;
         for object in page.objects {
@@ -92,7 +92,7 @@ async fn scan_usage(
                 return Err("usage inventory exceeds object limit".into());
             }
             bytes = bytes
-                .checked_add(object.size)
+                .checked_add(u128::from(object.size))
                 .ok_or("usage byte count overflow")?;
         }
         match page.next {
