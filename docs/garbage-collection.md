@@ -2,7 +2,7 @@
 
 For collection while mounts and writers remain active, use the separate
 [`gc --online` and `gc --orphans` protocols](online-gc.md). The inspection/sweep rules below describe
-the existing offline mode, which rebuilds the RC and expiration indexes.
+the existing offline mode, which rebuilds the RC tree.
 
 `simultafs gc` reports reachable and unreferenced objects in one volume prefix.
 It does not repair namespace operations, replay writes, restore open files, or
@@ -21,7 +21,7 @@ simultafs gc --prefix test/ --password-file /private/password --offline --delete
 `--offline` asserts that the operator has stopped every client; it does not stop
 or discover clients. Offline deletion requires both flags. If a sweep fails,
 keep clients stopped and rerun it through checkpoint publication. The sweep
-may have updated pack ownership before replacing the RC and expiration indexes. Read-only inspection during
+may have updated pack ownership before replacing the RC tree. Read-only inspection during
 activity can fail or produce a report that immediately becomes stale. Successful
 inspection does not authorize an online sweep. In particular, root reachability
 cannot protect unlinked-but-open files, mapped files or unpublished uploads.

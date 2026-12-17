@@ -144,7 +144,7 @@ ACLs again before publication. See [inode format](object-format.md) and
 
 ## Compatibility and namespace transactions
 
-Header v14 and inode v16 reject previous volumes. There is no compatibility path or
+Header v15 and inode v16 reject previous volumes. There is no compatibility path or
 automatic migration. Export with an old client and import into a new, separate volume.
 All metadata publication now uses [one namespace-root CAS](atomic-namespace.md).
 Rename, rmdir, create, link/unlink and private index-page changes commit together;

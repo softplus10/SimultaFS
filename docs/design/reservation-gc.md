@@ -18,7 +18,7 @@ Neither job can infer ownership from age or a successful PUT alone.
    ready writer schedules a flush after one scheduler yield. At most 128
    members share one log. The default window is one hour. Include
    packs, external revisions, COW pages, RC deltas and GC tree pages as applicable.
-   Embedded revisions have no separate physical key. The mutable root and the
+   Embedded revisions have no separate physical key. Both mutable registers and the
    reservation itself need no reservation.
 2. Wait for the log PUT to succeed before starting **any** member PUT. On an
    unresolved result, stop the batch. Upload members in parallel within existing
@@ -49,8 +49,9 @@ ordering of log, members and root.
 
 ## Publication and compaction
 
-The root names the delta head, RC Tree, Expiration Tree, their common applied
-generation, GC floor and closed epoch. Each winning delta identifies its root
+The namespace register R names the delta head, GC floor, active scan and
+closed epoch. A separate register G names the RC tree and pending deletion
+queue. Its generations satisfy `cleaned <= applied <= floor <= current`. Each winning delta identifies its root
 generation and predecessor. Two contenders for the same generation can produce
 different objects. Follow only the chain selected by the root. Account for every
 content generation. Maintenance CAS updates have a separate control revision. Reject
@@ -91,33 +92,43 @@ the physical key is part of the authenticated data.
 
 ## Used-object GC and snapshots
 
-Record the first live generation `b` and first zero generation `d`. The
-Expiration Tree indexes retired identities by `d`. Under the no-resurrection
-rule each lifetime is one interval `[b, d)`. Save the captured tree **and its
-original generation** in each snapshot entry. At every catalog CAS, including
-rebase, require `source_generation >= gc_floor`. Recapture or reject a stale
-capture. Never relabel the old tree with the newer catalog commit generation.
+A snapshot records its source tree and generation. Every publication attempt
+requires `source_generation >= floor`, including rebases. Previously registered
+snapshots below the floor remain valid. The collector saves an immutable scan,
+then raises the floor to the captured generation and links that scan by R CAS.
+Writers continue to append deltas. Replay starts after G.applied and stops at
+the first retained generation. The floor can therefore be ahead of applied.
+This conservative choice also fences older in-flight writers on an idle
+collection. An unexpired transition blocks all later ones.
+The oldest unconsumed delta can have a dangling predecessor. Never fetch it.
 
-Capture a generation, rotate the delta head and raise the floor in one CAS.
-The scan checkpoint fixes the tree, catalog and delta prefix. A second CAS
-installs the indexes and durable deletion work against that scan. It preserves
-later content commits. Only after installation can GC delete an object.
+One contiguous lifetime runs from first publication `b` to first zero `d`.
+While live RC is positive, snapshot RC stays zero. At death the collector
+sorts catalog source generations together with sources of drops still in the
+retained suffix. Two binary searches give the number of IDs in `[b,d)`.
+A snapshot at birth counts, one at death does not. If two IDs pin generation
+8 of a pack live from 5 through 9, its snapshot RC becomes two. Each drop in a
+subsequent expired prefix subtracts one. Live edge multiplicity does not
+multiply the number of snapshots. A delayed release records the generation
+that removed the edge. The last logical loss across owners determines death.
 
-- Its count is zero and `d <= gc_floor`. A new snapshot exactly at `d` cannot see it.
-- No registered or retention-protected snapshot has a source generation in
-  `[b, d)`. Existing snapshots below the floor remain valid.
-- Its retirement falls within the expired generation prefix. Its deletion
-  manifest remains registered until acknowledged.
-
-For example, a snapshot of generation 8 saved in generation 12 protects a pack
-live in generations 5 through 9, even with floor 10. A new request to save that
-same generation 8 after floor 10 must fail or recapture.
+G publishes the new RC reference, applied generation, scan ID and pending
+queue with one CAS. The proposal depends on the G revision read before
+rechecking the R scan. Even an idle scan changes that revision before closing
+R. This prevents a stalled installer from publishing after orphan GC resumes.
+A restart seeing the same installed scan closes R without replaying drops.
+A zero row without pins hands off to the queue in this CAS. It names exact
+physical keys for dead packs, metadata, consumed deltas, completed jobs,
+the scan and replaced RC pages. Shared pages stay reachable. G itself is
+overwritten in place. Successful DELETEs can be repeated. Only acknowledgment
+of the same queue advances cleaned and clears pending. Reservation logs
+cover abandoned preparations and interrupted cleanup of queue pages.
 
 Restore copies records from retired packs under new identities. A stale view
 can return `ESTALE` after collection. The floor protects snapshot registration
 and publication, without promising indefinite reader lifetime.
 
-## Orphan GC and the GC trees themselves
+## Orphan GC and RC pages
 
 Finish listing first, close expired epochs, then read a consistent root.
 Defer if a scan or deletion manifest is active. Verify the root ETag again
@@ -127,15 +138,14 @@ surviving positive source. Process each closed batch member independently.
 - For ordinary objects, consult the checkpoint plus winning delta suffix. Hand
   off **both positive and zero** entries to used-object GC. Only an untracked,
   owned key can be an orphan. A missing delta or unreadable tree aborts deletion.
-- For GC metadata, traverse the published RC and Expiration Trees once per
-  pass, deduplicate shared COW pages, and mark the required delta suffix. Include
-  any pinned older checkpoints. Snapshots retain namespace trees only. This
-  avoids counting the RC Tree's own pages inside itself. The walk scales with
-  reachable GC pages and outstanding deltas. RC leaves contain up to 128
-  entries, expiration leaves up to 256, and branches up to 256 references.
-  At one million RC entries, a cold walk reads 7,813 RC leaves plus 32
-  branches, excluding expiration and suffix reads. Both trees are rebuilt
-  in full during compaction. These are real scaling limits.
+- For GC metadata, traverse the published RC tree once per orphan pass
+  and mark the required delta suffix and release jobs. Snapshots retain
+  namespace trees only. RC pages never count themselves. The RC tree
+  routes on successive SHA-256 nibbles of tagged identities. Branches have
+  up to 16 children and leaves hold up to 128 entries. Ordinary compaction
+  reads touched paths and rewrites only changed pages. A batch consuming
+  snapshot drops currently reads the whole RC tree to find pinned rows.
+  Orphan marking and exclusive rebuilds also require a full walk.
 - Retain the log for a marked GC page or delta until it is superseded and
   deleted, unless a separate durable retirement record takes responsibility.
   Dropping the last log while a control page is live would lose its future
@@ -173,7 +183,8 @@ closed and will need sufficient budget on a subsequent run.
 
 ### Local MinIO measurements
 
-Measured on an isolated loopback MinIO server backed by tmpfs, using the
+These reservation-only measurements used the prior v14 draft on an isolated
+loopback MinIO server backed by tmpfs, using the
 debug build, a two-thread Tokio runtime, eight requests in flight at most
 and writer parallelism two. Format each volume first, count physical objects
 before and after the workload, then run `collect_orphans(false)` three times
@@ -195,4 +206,4 @@ other ready uploads differently across runs. Serial commits offer fewer
 opportunities to batch. These local timings exclude remote network latency,
 the work to authenticate expired candidates and index traversal.
 
-Run `scripts/check-gc-tla.sh` for the two bounded models and negative controls.
+Run `scripts/check-gc-tla.sh` for the four bounded models and negative controls.

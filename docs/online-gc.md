@@ -1,6 +1,6 @@
 # Online garbage collection
 
-Header v14 and namespace v11 require fresh volumes. All clients must use the
+Header v15 and namespace v12 require fresh volumes. All clients must use the
 new protocol. Inode v16, file-index v5 and snapshot catalog v4 are unchanged.
 The GC state and the namespace AEAD version have changed. No in-place upgrade
 or changes to existing Drive volumes are included.
@@ -15,9 +15,9 @@ simultafs gc --prefix test/ --password-file /private/password --online
 simultafs gc --prefix test/ --password-file /private/password --orphans
 ```
 
-- `--online` compacts the published reference counts (RC) and expiration
-  records. It also processes deferred unlinks and pack releases. This path
-  needs no physical LIST.
+- `--online` compacts expired deltas into the reference count (RC) tree.
+  It also processes deferred unlinks and pack releases. This path needs no
+  physical LIST.
 - `--orphans` lists only `namespace/reservations/`. It can run separately from
   compaction. It defers while a used-object scan or its manifest is active.
   An unchanged log can cover a mix of live, failed and abandoned writes.
@@ -33,10 +33,14 @@ with `inspect --verify`. To change policy stop all mounts and collectors,
 run `set-gc-policy --offline` with the selected `--interval-seconds`,
 `--retention-seconds` or `--max-objects`, and remount.
 
-The default object budget is 100,000. It bounds index entries, expiration
-events, physical deltas, history, manifests and reservation scans. Increase
+The default object budget is 100,000. It bounds loaded RC entries,
+physical deltas, history, manifests and reservation scans. Increase
 it if a scan exceeds its budget. Pending manifests keep their original work.
-Counts represent objects and events, not a byte quota.
+The budget counts objects and events. A full RC walk is required for
+snapshot drops and orphan marking. With a long retention window, size the
+budget for the unconsumed history as well as the RC tree. The online report
+counts snapshot-protected packs encountered in the loaded pages for that
+pass. Use offline inspection for a full inventory.
 
 ## Protocol
 
@@ -48,30 +52,30 @@ Counts represent objects and events, not a byte quota.
    predecessor, pack gains and losses, final inode link counts, snapshot
    releases and deferred jobs. The delta takes effect at the **next**
    generation. Control-only CAS updates leave the content clock unchanged.
-3. A collector rotates the chain, pins its input in a durable scan and raises
-   the snapshot floor in one root CAS. Existing snapshot generations continue
-   to protect their own intervals. A losing snapshot capture must revalidate
-   its original generation before publishing a rebased catalog edit.
-4. Replay in generation order, comparing adjacent COW trees to obtain physical
-   metadata changes. Equal subtrees at the same depth are skipped. Build the
-   ordered RC and Expiration Trees under `namespace/rc/` and
-   `namespace/expiration/`. Both record the same applied generation. A
-   second CAS installs both indexes and the deletion manifest, consumes that
-   scan and preserves appends made after capture. Any client can resume.
-5. A pack reaching zero must have a matching retirement token. The sharing
-   table serializes competing owners. Release jobs process at most 128 packs
-   and 128 private keys per page with an atomic cursor, up to 64 pages per
-   planning pass. Retention expires a generation prefix, so skewed timestamps
-   cannot create holes. Registered snapshots and recently deleted snapshots
-   protect objects live at their source generations. Restoring a snapshot
-   copies retired pack records under fresh IDs and can share live packs.
-6. The manifest owns selected zero entries until DELETE succeeds. A conditional
-   update clears only the exact completed manifest. Missing records, gaps,
-   inconsistent claims or unreadable authenticated pages stop reclamation.
-7. Orphan GC closes elapsed upload epochs by root CAS. It checks both indexes
-   plus the winning suffix for published objects, and marks the GC pages and
-   required logs. It verifies candidate ciphertext against each reservation
-   and confirms absence before dropping the last discovery record.
+3. A namespace CAS raises the snapshot floor to the captured generation and
+   records a durable scan. The scan fixes the catalog, tree and delta head.
+   Writers can append during GC. A rebased snapshot must still satisfy the
+   floor using its original source generation.
+4. Starting at the GC register's applied generation, process deltas through
+   the first retained root. Stop before the first unexpired transition even
+   if later clocks moved backwards. Compare adjacent namespace trees to
+   identify changed physical keys. Replay pack and inode changes in order.
+   Release jobs advance an atomic cursor in batches of up to 128 packs and
+   128 private keys per page, with 64 pages per planning pass.
+5. When live RC reaches zero, count snapshot IDs whose source lies in
+   `[birth, death)`. Include snapshots removed by unconsumed deltas.
+   For already pinned entries, subtract only drops in this batch. Seal each
+   unpinned dead pack against its exact retirement token. Restore copies
+   retired records under new identities and can share verified live packs.
+6. The `namespace/gc-root` CAS publishes the new COW RC tree, applied
+   generation, scan ID and queue of exact physical keys together. Close the
+   matching scan in the namespace register. Any collector can resume this
+   step. Drain the queue idempotently and advance the cleaned generation
+   by CAS after all deletions succeed.
+7. Orphan GC closes elapsed upload epochs by namespace CAS. It marks the
+   current RC tree and unconsumed suffix and rechecks the namespace ETag.
+   It verifies ciphertext against reservations and confirms absence before
+   removing the last discovery record.
 
 See [design and request budget](design/reservation-gc.md) and the
 [TLA+ to Rust mapping](../formal/gc/RUST-MAPPING.md).
@@ -87,7 +91,7 @@ A PUT arriving **after** a sweep has confirmed absence and removed the log
 can leak an object. No late-PUT rescan is attempted. Use [exclusive offline
 GC](garbage-collection.md) for that case, unlogged objects and detached
 inodes from an interrupted multi-batch restore. Offline GC reconstructs the
-indexes from the live census and snapshot-only lifetimes. Drain all writeback
+RC tree from the live census and snapshot-only lifetimes. Drain all writeback
 queues first. An offline sweep may remove unpublished dependencies even when
 a reservation is still open. Stop all clients for the entire offline run. If it fails or is interrupted, complete a fresh
 offline sweep before resuming clients. Repairs to the sharing table can

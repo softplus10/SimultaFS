@@ -57,7 +57,7 @@ writers and upload workers before a full offline sweep.
 
 ## Format and retention
 
-Header v14 requires snapshot catalog v4. Earlier headers and catalogs are rejected.
+Header v15 requires snapshot catalog v4. Earlier headers and catalogs are rejected.
 There is no in-place migration. Export using the old client and import to a fresh
 volume. Never point old and new clients at the same volume.
 
@@ -107,8 +107,8 @@ dead records in a live pack are not compacted.
 Online GC checks the captured generation against each object's lifetime.
 An object born at generation `b` and first retired at `d` stays protected by
 any registered snapshot with `b <= generation < d`. The retention period can
-also protect recently deleted snapshots. This check uses the reference count
-and expiration indexes and the committed deltas since compaction. The
+also protect recently deleted snapshots. When live references first reach zero, GC counts snapshot IDs in that
+interval. Each deletion reduces the saved count once its delta expires. The
 separate orphan pass lists reservation logs. See [online GC](online-gc.md).
 
 ## Restore and durability boundary

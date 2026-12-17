@@ -123,7 +123,7 @@ access; it is not safe to sweep while mounts are active.
 
 ## Compatibility and validation
 
-Inode envelopes and bodies are v16; file-index pages are v5. Header v14 requires a fresh volume; directory payload encodings are unchanged. Metadata/index pages retain compact data-chunk v2 crypto;
+Inode envelopes and bodies are v16; file-index pages are v5. Header v15 requires a fresh volume; directory payload encodings are unchanged. Metadata/index pages retain compact data-chunk v2 crypto;
 File data uses the record AAD above. Inode v1–v15 volumes and schema-1 data records
 are rejected, with no automatic migration, as permitted by the development format policy.
 

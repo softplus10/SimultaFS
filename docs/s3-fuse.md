@@ -231,7 +231,7 @@ hard links and survive snapshots and remounts. Linux POSIX access ACLs participa
 in kernel permission checks. New children inherit the directory default ACL
 subject to the requested mode. Each ACL holds up to 256 entries. chmod updates
 the access mask. Mounts require POSIX_ACL and DONT_MASK kernel capabilities.
-Header v14 requires a fresh volume and compatible clients on every mount.
+Header v15 requires a fresh volume and compatible clients on every mount.
 Other xattr namespaces and fallocate are unsupported. Cross-directory rename
 uses the namespace-root transaction. Mounts support whole-file flock.
 [Online GC](online-gc.md) reclaims eligible packs and unlinked inodes after

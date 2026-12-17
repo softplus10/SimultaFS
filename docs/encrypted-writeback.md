@@ -3,7 +3,7 @@
 The optional client disk queue acknowledges eligible local changes after an
 encrypted, FULL-synchronous SQLite WAL commit. Namespace publication runs in the
 background through the existing root CAS. This is separate from the gateway's
-cache. Header v14 requires inode v16 and namespace v11. The encrypted journal
+cache. Header v15 requires inode v16 and namespace v12. The encrypted journal
 retains the original reservation deadline for replay of prepared uploads.
 
 ```sh
