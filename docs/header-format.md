@@ -48,7 +48,7 @@ for assigned IDs and schemas. Unknown descriptors can be parsed but never execut
 The GC interval is 0 through 2³²−1 seconds. Zero selects manual collection.
 Retention is a minimum age in seconds, and the object budget must be positive.
 Fresh volumes default to a 300-second interval, 86,400 seconds of retention and a
-budget of 100,000 objects. Manual and scheduled online collection use this
+budget of 1,000,000 objects. Manual and scheduled online collection use this
 same policy.
 
 The global default inode/chunk encryption descriptors were removed in v4:

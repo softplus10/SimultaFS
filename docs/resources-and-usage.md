@@ -63,7 +63,10 @@ Offline full-root scans use a root ETag guard instead of storing individual read
 can temporarily copy the staged ciphertext. These protocol buffers are outside
 the managed file-working-memory budget; concurrent transactions multiply them.
 Offline inventories are bounded independently. Logical namespace inventory
-collection and sweep mark sets receive the caller object budget (default 100,000).
+collection and sweep mark sets receive the caller object budget (default 1,000,000).
+[Offline collection](garbage-collection.md) stores inventory rows and live
+marks in temporary SQLite databases. Allow local disk space for two full
+inventories, candidate records and per-file validation scratch space.
 Physical inventory prunes the namespace history with delimiter listing. Sweep
 candidates use an anonymous private disk spool, proportional to retired key/ETag
 bytes, with fixed-size I/O buffers and at most four deletion jobs; there is no fixed

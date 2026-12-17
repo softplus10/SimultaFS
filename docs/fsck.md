@@ -59,5 +59,5 @@ simultafs gc --prefix test/ --password-file /private/password --offline --delete
 - **Reclamation**: After `--repair` removes broken entries or clears retired
   directory pages, run `simultafs gc --offline --delete` to reclaim any
   unreferenced inodes or data packs.
-- **Inventory bound**: `--max-objects` defaults to `100,000` (matching `gc` and
+- **Inventory bound**: `--max-objects` defaults to `1,000,000` (matching `gc` and
   `snapshot`) and aborts before writing if exceeded.

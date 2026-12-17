@@ -15,7 +15,7 @@ PageRef { id:[u8;16], len:u32 }
 ```
 
 `first` is the subtree's minimum name. Height zero identifies a leaf root.
-The current policy bounds a directory to 1,000,000 entries and height to six.
+The current policy bounds a directory to 16,000,000 entries and height to six.
 This is a format/resource limit, not a benchmark claim for that scale.
 
 Each page has a `SMTFSDPG` v2 frame containing a fixed-tag Postcard enum:

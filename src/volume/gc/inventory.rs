@@ -175,3 +175,42 @@ fn default_inventory_exceeds_former_ceiling_and_spills() {
         100004
     );
 }
+
+#[test]
+#[ignore = "manual inventory benchmark, two million SQLite rows"]
+fn benchmark_million_object_recheck() {
+    use std::time::Instant;
+    let limit = crate::volume::GcOptions::default().max_objects;
+    let build = || {
+        let start = Instant::now();
+        let mut inventory = Inventory::new(limit).unwrap();
+        for i in 0..limit {
+            inventory
+                .push(ListedObject {
+                    key: format!("unit/packs/{i:032x}"),
+                    etag: format!("etag-{i}"),
+                    size: i as u64,
+                })
+                .unwrap();
+        }
+        let db = inventory.db.get_mut().unwrap();
+        let pages: i64 = db.query_row("PRAGMA page_count", [], |r| r.get(0)).unwrap();
+        let size: i64 = db.query_row("PRAGMA page_size", [], |r| r.get(0)).unwrap();
+        eprintln!(
+            "rows={limit} build={:?} database_bytes={}",
+            start.elapsed(),
+            pages * size
+        );
+        inventory
+    };
+    let first = build();
+    assert!(
+        first
+            .mark("unit/packs/00000000000000000000000000000000")
+            .is_ok()
+    );
+    let second = build();
+    let start = Instant::now();
+    first.verify(&second).unwrap();
+    eprintln!("exact recheck={:?}", start.elapsed());
+}

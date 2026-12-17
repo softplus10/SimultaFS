@@ -72,12 +72,28 @@ Unreferenced `snapshots/<32 lowercase hex>/<64 lowercase hex>` metadata is reser
 and collectible. Deleting a snapshot removes its catalog entry; physical cleanup
 can run in the online retirement pass. Reports distinguish live inodes from saved snapshot inodes.
 
-`--max-objects N` bounds inventory size (default 100,000, including ignored keys).
+`--max-objects N` bounds inventory size (default 1,000,000, including ignored keys).
 Exceeding the bound or encountering duplicate/incomplete inventory entries aborts
-before deletion. Inventories and live marks remain in memory; directory traversal
-currently uses the existing materialized listings. Large installations may need
-an explicit larger bound and sufficient memory. There is no saved deletion plan
-that could accidentally be applied after the volume resumes activity.
+before deletion. The namespace streams logical entries and physical LIST results
+into a private SQLite temporary database. Each row holds an object key,
+ETag, size and reachability bit. Repeated keys abort the scan. Snapshot
+views reuse the physical listing. The collector compares two sorted
+inventories row by row, including ETags and sizes, before reading deletion
+candidates from an anonymous spool. There is no persisted deletion plan.
+
+Allow disk space for both inventories and the candidate spool. Choose
+disk-backed temporary storage with `SQLITE_TMPDIR` and `TMPDIR` when the
+system temporary directory is memory-backed. Each inventory uses a 2 MiB
+SQLite page-cache target. File validation streams both trees and checks
+record-context fingerprints in a separate temporary database with a 1 MiB
+cache target. File keys and data payloads stay out of these databases.
+
+These cache targets cover only the temporary databases. Traversal still
+tracks inode identities, listings for individual directories and visited
+pages. Exclusive recovery also keeps pack ownership, snapshot lifetimes
+and checkpoint maps in memory. Online collection uses the volume's
+independent encrypted policy. Size memory and temporary disk space for
+the workload before increasing the object budget.
 
 ## Sizes and permissions
 

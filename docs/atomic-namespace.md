@@ -109,7 +109,7 @@ logical revision IDs and payloads, never equal bytes alone. Memo identity follow
 immutable base UUID/length and changes, while independently checking child bounds;
 a CAS rebase can reuse a prepared leaf that moves into the root position.
 Offline logical inventories
-and multi-root mark sets use the caller object budget (default 100,000).
+and multi-root mark sets use the caller object budget (default 1,000,000).
 The caller inventory budget is checked while collecting logical entries and
 physical results, rather than after a synthetic page is fully materialized.
 Physical inventory uses delimiter-aware listing to prune `namespace/` before
@@ -120,7 +120,7 @@ It then reads candidates back with fixed-size I/O buffers and at most four delet
 jobs. Listing finishes before deletion, preserving offset-based continuations.
 Spool creation/write failure aborts before namespace deletion; earlier GC phases
 may already have reclaimed other orphans. Retired-object count has no
-fixed 100,000 ceiling. Mark-memory budgets remain separately configurable.
+fixed object-count ceiling. Mark-memory budgets remain separately configurable.
 
 The per-volume immutable page cache retains up to 4,096 pages within an 8 MiB
 encoded-page budget. The immutable revision cache allows up to 4,096 entries

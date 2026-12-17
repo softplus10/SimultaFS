@@ -210,7 +210,7 @@ Postcard `Directory { entries: Vec<Entry> }`. Magic `SMTFSDIR`, version=1, stand
 16-byte prefix. `Entry { name: String, id:[u8;16], kind:u8 }`. Names are UTF-8,
 1–255 bytes, exclude `/`, NUL, `.` and `..`; entries sort strictly by name.
 At most 1,024 entries and 64 KiB encoded fit inline. Larger directories promote
-to the [directory v2 B+tree](directory-index.md), currently bounded to 1,000,000
+to the [directory v2 B+tree](directory-index.md), currently bounded to 16,000,000
 entries. Names and IDs remain encrypted in the inode or its pages. There are no
 unencrypted S3 filename manifests. Ordinary edits and same-directory rename
 copy affected paths and publish one directory inode CAS.
@@ -238,7 +238,7 @@ retention. The reservation sweep collects abandoned uploads. Late arrivals
 can require [offline collection](garbage-collection.md).
 Link counts are not a reclamation authority after partial failures.
 Sparse holes create no data objects. Large files use the [extent/version trees](file-index.md);
-logical size is bounded by i64::MAX and each tree by 1,000,000 records.
+logical size is bounded by i64::MAX and each tree by 16,000,000 records.
 [Local budgets and s3 usage](resources-and-usage.md) bound managed resources and
 report current stored bytes without a shared write counter. `statfs` reports a
 fixed virtual capacity; rollback protection, encrypted local cache, key rotation

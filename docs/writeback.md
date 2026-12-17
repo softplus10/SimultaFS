@@ -126,7 +126,7 @@ publish their complete inode body. This is per-client sequential append behavior
 cross-client atomic `O_APPEND` or same-file merge guarantee.
 
 Frequent small fsyncs create many small references. Files promote into an
-[encrypted extent tree](file-index.md), bounded to 1,000,000 extent records and the
+[encrypted extent tree](file-index.md), bounded to 16,000,000 extent records and the
 configured managed-memory budget. No minimum stored chunk size was introduced.
 
 ## Errors and retry

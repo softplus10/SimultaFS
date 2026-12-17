@@ -37,7 +37,7 @@ publication reserves at flush. Inspect policy with `inspect --verify`. To change
 run `set-gc-policy --offline` with the selected `--interval-seconds`,
 `--retention-seconds` or `--max-objects`, and remount.
 
-The default object budget is 100,000. It bounds RC pages, distinct delta
+New volumes default to 1,000,000 objects. Existing volumes keep their stored policy. It bounds RC pages, distinct delta
 keys, history, manifests and reservation scans separately. A leaf holds up
 to 128 rows. A snapshot drop scans the snapshot-only tree plus the paths
 affected by new deltas. Orphan GC walks both trees with up to eight page reads

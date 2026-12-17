@@ -16,7 +16,7 @@ It skips sparse holes, follows no symlink targets and leaves unreferenced packs
 and records outside the scan. The report's byte count is the amount of pack
 plaintext authenticated, counted once per unique record.
 
-`--max-objects` bounds the inventory for each tree (default 100,000).
+`--max-objects` bounds the inventory for each tree (default 1,000,000).
 `--max-records` bounds the number of distinct records across all trees
 (default 1,000,000). Scrub combines consecutive records in the same pack
 into one range GET, up to the local pack size target. Each record is still

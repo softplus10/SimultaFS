@@ -24,7 +24,7 @@ Value = Extent { object:[u8;16], record_offset:u32, chunk_offset:u32, chunk_len:
 PackStamp { owner:[u8;16], birth:u64 }
 ```
 
-Each tree has at most 1,000,000 records, fanout 128, height at most six, and
+Each tree has at most 16,000,000 records, fanout 128, height at most six, and
 64 KiB plaintext pages. These are format/resource bounds, not verified workload
 scale. `start..end` ranges and child spans are ordered and nonoverlapping;
 child counts and bounds must match the authenticated page. Pages use an
@@ -55,14 +55,28 @@ required chunks. Opening and stat read only the inode descriptor. Small indexed
 inline data needs no extent page. Active flat/expanded sessions retain the normal
 bounded prefetch behavior; a cold indexed read does not prefetch the whole tree.
 
-The first write/merge in a session materializes the file's extent and version
-metadata into working maps. This metadata is charged to the mount's managed
-memory budget before loading it. Publication compares the resulting records and
-batches all changed keys into COW leaf/ancestor edits through the [shared B+Tree engine](shared-btree.md). Packing targets 16 KiB and deletion can merge changed-neighbor pages within the byte/count limits. Unchanged pages are reused;
-a point edit does not upload the entire index. Writers currently read/materialize
-the complete metadata index once per cold working state; writer-side lazy maps
-and streaming GC remain future performance improvements. The configured memory
-budget can reject an index smaller than the format maximum.
+Ordinary writes to non-inline indexed files track dirty ranges and staged
+slices. At publication the writer fetches intersecting extent and version
+paths, preserves uncovered fragments and hands the changed keys to the
+[shared B+Tree engine](shared-btree.md). It uses the engine's retired page
+addresses to remove old logical keys. Metadata-only updates use the scalar
+generations in the root. Rebasing checks the modified intervals and the
+relevant EOF and attribute generations.
+
+Pack ownership is counted once per inode. A surviving slice proves continued
+membership. When a replacement could remove the final slice, the writer
+checks cached leaves and then streams other extent leaves until it finds
+all remaining references or reaches the end. This case can still read the
+whole extent tree. A wide edit or shrink can touch many pages and hit memory
+or transaction staging limits. Mapped files, explicit full preparation,
+cloning and restore can still require an expanded working copy.
+
+The frame layout is unchanged. Before exceeding one million records or
+directory entries, upgrade every reader, writer and maintenance client.
+Older clients reject larger summaries. At 16 million full 8 MiB records,
+the dense-file arithmetic limit is about 122 TiB. Fragmentation, version
+ranges, resource budgets and remote limits can reduce the usable size.
+This figure is independent of the volume's inventory scan budget.
 
 New immutable data packs and metadata revisions must upload before the namespace
 root CAS. File/inode and private-index edits publish together through that one
@@ -86,4 +100,4 @@ The 2026-11-27 run passed the full 111-test default Rust suite and six real-stor
 tests. Actual mounted validation completed 1,050 append/fsync generations and
 verified the resulting checksum before and after offline GC/remount. These runs
 used Linux 6.12 and the pinned MinIO server; the format maximum is not a benchmark
-claim for 1,000,000-record files.
+claim for 16,000,000-record files.
