@@ -4,13 +4,14 @@ CONSTANTS Limit, Fault
 \* One identity, two snapshot IDs which can pin the same generation.
 \* Changes to a snapshot consume a content generation. A pin is represented
 \* by its source generation and the generation at which it was dropped.
-VARIABLES versions, pins, floor, scan, applied, cleaned, count, refs, pending, stored
-vars == <<versions,pins,floor,scan,applied,cleaned,count,refs,pending,stored>>
+VARIABLES liveTree, pinTree, versions, pins, floor, scan, applied, cleaned, count, refs, pending, stored
+vars == <<liveTree,pinTree,versions,pins,floor,scan,applied,cleaned,count,refs,pending,stored>>
 N == Len(versions)-1
 Absent == 3
 Live(g) == versions[g+1] \in {1,2}
 ProtectedAt(a) == {p \in pins : p.drop > a /\ Live(p.src)}
 Init ==
+ /\ liveTree = FALSE /\ pinTree = FALSE
  /\ versions = <<Absent>> /\ pins = {} /\ floor = 0 /\ scan = {}
  /\ applied = 0 /\ cleaned = 0 /\ count = Absent /\ refs = 0
  /\ pending = FALSE /\ stored = FALSE
@@ -54,7 +55,9 @@ InstallG ==
              IF Fault = "Dedup" THEN Cardinality({p.src : p \in selected})
              ELSE Cardinality(selected)
            ELSE refs - (IF Fault = "DoubleDrop" THEN 2 ELSE 1)*Cardinality(released)
-    IN /\ s.base = applied /\ applied' = t /\ count' = c /\ refs' = remaining
+    IN /\ liveTree' = (Live(t) \/ (Fault = "KeepLive" /\ liveTree))
+       /\ pinTree' = (remaining > 0 /\ Fault # "LosePin")
+       /\ s.base = applied /\ applied' = t /\ count' = c /\ refs' = remaining
        /\ pending' = TRUE
  /\ UNCHANGED <<versions,pins,floor,scan,cleaned,stored>>
 FinishR ==
@@ -70,7 +73,8 @@ AckG ==
  /\ (~stored \/ count # 0 \/ refs # 0 \/ Fault = "EarlyAck")
  /\ pending' = FALSE /\ cleaned' = applied
  /\ UNCHANGED <<versions,pins,floor,scan,applied,count,refs,stored>>
-Next == Write \/ Catalog \/ BeginR \/ InstallG \/ FinishR \/ Delete \/ AckG
+Next == InstallG \/ ((Write \/ Catalog \/ BeginR \/ FinishR \/ Delete \/ AckG) /\ UNCHANGED <<liveTree,pinTree>>)
+Partition == liveTree = Live(applied) /\ pinTree = (refs > 0) /\ ~(liveTree /\ pinTree)
 Spec == Init /\ [][Next]_vars
 Exact == refs = (IF count = 0 THEN Cardinality(ProtectedAt(applied)) ELSE 0)
 Coverage == cleaned <= applied /\ applied <= floor /\ floor <= N /\ count = versions[applied+1]

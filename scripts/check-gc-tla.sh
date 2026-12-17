@@ -71,7 +71,13 @@ run_check SnapshotRC Inclusive Exact
 run_check SnapshotRC DoubleDrop Exact
 run_check SnapshotRC LateCapture Exact
 run_check SnapshotRC EarlyAck Drained
+run_check SnapshotRC KeepLive Partition
+run_check SnapshotRC LosePin Partition
 run_check SplitOrphan
 run_check SplitOrphan SkipPeerCAS Intact
 run_check SplitOrphan IgnoreEpoch Intact
 run_check SplitOrphan CloseDuringScan Intact
+run_check WalReservation
+run_check WalReservation Unpinned Replayable
+run_check WalReservation IgnoreHold Replayable
+run_check WalReservation EarlyRelease Replayable
