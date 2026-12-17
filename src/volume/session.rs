@@ -536,7 +536,9 @@ impl FileSession {
                     .filter(|_| self.size <= super::persistent_writeback::SMALL_FILE_LIMIT as u64),
             });
         }
-        self.uploads.enqueue(&self.volume, &self.base, snapshots)
+        self.uploads
+            .enqueue(&self.volume, &self.base, snapshots)
+            .await
     }
 
     async fn reserve_snapshot_memory(&mut self, len: u32) -> Result<super::resources::Memory> {

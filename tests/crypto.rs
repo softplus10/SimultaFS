@@ -135,7 +135,7 @@ fn password_header_inode_chunk_and_sharing_roundtrip_with_cow() {
                     5,
                     6,
                     [9; 16],
-                    (5 + enc::nonce_size(&suite).unwrap() + enc::TAG_SIZE) as u32,
+                    (5 + enc::nonce_size(&suite).unwrap() + enc::TAG_SIZE) as u64,
                     data(),
                 ),
             ],
@@ -425,7 +425,7 @@ fn packed_records_authenticate_nonce_position_data_id_name_and_length_for_both_s
         };
         let first = objects::seal_record(&key, &a, &suite, b"same bytes").unwrap();
         let b = RecordContext {
-            offset: first.len() as u32,
+            offset: first.len() as u64,
             ..a
         };
         let second = objects::seal_record(&key, &b, &suite, b"same bytes").unwrap();

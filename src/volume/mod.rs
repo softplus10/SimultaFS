@@ -657,7 +657,7 @@ impl Volume {
             .store
             .get_data_range(
                 &name,
-                u64::from(piece.record_offset),
+                piece.record_offset,
                 Self::data_record_len(piece, suite)?,
             )
             .await?

@@ -87,7 +87,7 @@ impl Volume {
                             }
                             return Ok(());
                         };
-                        let end = u64::from(piece.record_offset)
+                        let end = piece.record_offset
                             + u64::from(piece.chunk_len)
                             + nonce_size
                             + encryption::TAG_SIZE as u64;

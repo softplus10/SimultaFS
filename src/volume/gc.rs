@@ -203,7 +203,7 @@ impl Volume {
                                         size
                                     }
                                 };
-                                let end = u64::from(piece.record_offset)
+                                let end = piece.record_offset
                                     + u64::from(piece.chunk_len)
                                     + encryption::nonce_size(&loaded.suite)? as u64
                                     + encryption::TAG_SIZE as u64;

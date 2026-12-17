@@ -328,7 +328,24 @@ impl Volume {
                     .push(i);
             }
             let records: Vec<_> = offsets.into_values().collect();
-            for group in records.chunks(MAX_PACK_RECORDS) {
+            // A saved pack can be larger than the restore buffer. Preserve record
+            // boundaries and split the copies at the isolated writer's byte limit.
+            let mut remaining = records.as_slice();
+            while !remaining.is_empty() {
+                let mut total = 0;
+                let n = remaining
+                    .iter()
+                    .take(MAX_PACK_RECORDS)
+                    .take_while(|slices| {
+                        total += chunks.extents[slices[0]].chunk_len as usize;
+                        total <= writer.writer.pack_size
+                    })
+                    .count();
+                if n == 0 {
+                    return Err(Error::Invalid);
+                }
+                let (group, rest) = remaining.split_at(n);
+                remaining = rest;
                 let mut snapshots = Vec::with_capacity(group.len());
                 for slices in group {
                     let piece = &chunks.extents[slices[0]];

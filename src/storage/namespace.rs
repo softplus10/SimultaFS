@@ -1699,7 +1699,10 @@ async fn journal_range(
     len: usize,
 ) -> Result<Option<StoredObject>> {
     let Some(mut object) = store
-        .get(key, crate::format::data_chunk::MAX_PACK_BYTES as usize)
+        .get(
+            key,
+            crate::format::data_chunk::SMALL_PACK_WIRE_LIMIT as usize,
+        )
         .await?
     else {
         return Ok(None);
@@ -1763,6 +1766,15 @@ impl ObjectStore for NamespaceStore {
         expected: Option<&'a str>,
     ) -> BoxFuture<'a, Result<PutResult>> {
         Box::pin(self.put_one(key, bytes, expected))
+    }
+    fn put_data_file<'a>(
+        &'a self,
+        key: &'a str,
+        file: std::fs::File,
+        len: u64,
+        hash: [u8; 32],
+    ) -> BoxFuture<'a, Result<PutResult>> {
+        Box::pin(self.put_pack_file(key, file, len, hash))
     }
     fn put_data<'a>(
         &'a self,
@@ -2028,6 +2040,15 @@ impl ObjectStore for Transaction {
             }
             self.stage_put(key, bytes, expected).await
         })
+    }
+    fn put_data_file<'a>(
+        &'a self,
+        key: &'a str,
+        file: std::fs::File,
+        len: u64,
+        hash: [u8; 32],
+    ) -> BoxFuture<'a, Result<PutResult>> {
+        Box::pin(self.owner.put_pack_file(key, file, len, hash))
     }
     fn put_data<'a>(
         &'a self,
@@ -2382,6 +2403,15 @@ impl ObjectStore for Preupload {
             );
             Ok(PutResult::Applied(etag))
         })
+    }
+    fn put_data_file<'a>(
+        &'a self,
+        key: &'a str,
+        file: std::fs::File,
+        len: u64,
+        hash: [u8; 32],
+    ) -> BoxFuture<'a, Result<PutResult>> {
+        Box::pin(self.owner.put_pack_file(key, file, len, hash))
     }
     fn put_data<'a>(
         &'a self,

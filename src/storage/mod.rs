@@ -181,6 +181,25 @@ pub trait ObjectStore: Send + Sync {
         expected: Option<&'a str>,
     ) -> BoxFuture<'a, Result<PutResult, ConnectionError>>;
 
+    /// Create an immutable pack from an anonymous ciphertext file.
+    /// Backends must implement conditional completion or reject it.
+    fn put_data_file<'a>(
+        &'a self,
+        _key: &'a str,
+        _file: std::fs::File,
+        _len: u64,
+        _hash: [u8; 32],
+    ) -> BoxFuture<'a, Result<PutResult, ConnectionError>> {
+        Box::pin(async { Err("backend cannot conditionally publish large packs".into()) })
+    }
+    /// Read a large abandoned upload without collecting its body.
+    fn data_digest<'a>(
+        &'a self,
+        _key: &'a str,
+        _len: u64,
+    ) -> BoxFuture<'a, Result<Option<[u8; 32]>, ConnectionError>> {
+        Box::pin(async { Err("backend cannot verify a large pack".into()) })
+    }
     fn put_data<'a>(
         &'a self,
         key: &'a str,
@@ -208,6 +227,23 @@ pub trait ObjectStore: Send + Sync {
 }
 
 impl ObjectStore for Connection {
+    fn put_data_file<'a>(
+        &'a self,
+        key: &'a str,
+        file: std::fs::File,
+        len: u64,
+        _hash: [u8; 32],
+    ) -> BoxFuture<'a, Result<PutResult, ConnectionError>> {
+        Box::pin(self.multipart_pack(key, file, len))
+    }
+    fn data_digest<'a>(
+        &'a self,
+        key: &'a str,
+        len: u64,
+    ) -> BoxFuture<'a, Result<Option<[u8; 32]>, ConnectionError>> {
+        Box::pin(self.stream_digest(key, len))
+    }
+
     fn root_cas_conflicts_are_definitive(&self) -> bool {
         true
     }

@@ -518,7 +518,10 @@ impl NamespaceStore {
             }
             for key in chunk {
                 if let Some(object) = tx
-                    .get(key, crate::format::data_chunk::MAX_PACK_BYTES as usize)
+                    .get(
+                        key,
+                        crate::format::data_chunk::SMALL_PACK_WIRE_LIMIT as usize,
+                    )
                     .await?
                 {
                     tx.delete_checked(key, &object.etag).await?;

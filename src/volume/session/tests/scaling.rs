@@ -217,7 +217,7 @@ pub(super) async fn large(server: &Server) -> (Arc<Volume>, [u8; 16]) {
                     i * 128,
                     128,
                     object,
-                    (i * 168) as u32,
+                    i * 168,
                     inode::DataContext {
                         id: crypto::random_uuid().unwrap(),
                         key: crypto::random_array().unwrap(),
@@ -241,7 +241,7 @@ pub(super) async fn large(server: &Server) -> (Arc<Volume>, [u8; 16]) {
             filesystem_id: &v.fs_id,
             data_id: &piece.data.id,
             object_key: &name,
-            offset: (index * 168) as u32,
+            offset: (index * 168) as u64,
         };
         bytes.extend_from_slice(
             &objects::seal_record(

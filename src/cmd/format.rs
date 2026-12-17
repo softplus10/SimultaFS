@@ -18,8 +18,8 @@ pub(super) struct Args {
     #[arg(long, default_value_t = GcPolicy::DEFAULT.retention_seconds)]
     gc_retention_seconds: u64,
     /// Bound the history, marks and deletion plan for each online sweep.
-    #[arg(long, default_value_t = GcPolicy::DEFAULT.max_objects, value_parser = clap::value_parser!(u32).range(1..))]
-    gc_max_objects: u32,
+    #[arg(long, default_value_t = GcPolicy::DEFAULT.max_objects, value_parser = clap::value_parser!(u64).range(1..))]
+    gc_max_objects: u64,
 }
 
 pub(super) fn run(args: Args) -> Result<(), ConnectionError> {

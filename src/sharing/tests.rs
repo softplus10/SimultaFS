@@ -87,7 +87,7 @@ async fn http_share_limits_ranges_decrypts_and_persists_revocation() {
         filesystem_id: &fs,
         data_id: &fs,
         object_key: &name,
-        offset,
+        offset: u64::from(offset),
     };
     let plaintext = b"only these visible bytes";
     let record = objects::seal_record(&secret, &context, &suite().unwrap(), plaintext).unwrap();

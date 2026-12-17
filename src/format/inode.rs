@@ -137,7 +137,7 @@ pub struct ChunkSlice {
     pub offset: u64,
     pub len: u32,
     pub object: [u8; 16],
-    pub record_offset: u32,
+    pub record_offset: u64,
     pub chunk_offset: u32,
     pub chunk_len: u32,
     pub data: DataContext,
@@ -149,7 +149,7 @@ impl ChunkSlice {
         offset: u64,
         len: u32,
         object: [u8; 16],
-        record_offset: u32,
+        record_offset: u64,
         data: DataContext,
     ) -> Self {
         Self {
@@ -169,8 +169,8 @@ impl ChunkSlice {
             || self.data.id == [0; 16]
             || self
                 .record_offset
-                .checked_add(self.chunk_len)
-                .is_none_or(|end| u64::from(end) + 40 > super::data_chunk::MAX_PACK_BYTES)
+                .checked_add(u64::from(self.chunk_len))
+                .is_none_or(|end| end > super::data_chunk::MAX_PACK_BYTES - 40)
             || self.len == 0
             || self.chunk_len == 0
             || self.chunk_len as usize > MAX_CHUNK_PLAINTEXT

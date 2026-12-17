@@ -31,7 +31,7 @@ pub struct RestoreOptions {
 pub struct GcPolicyUpdate {
     pub interval_seconds: Option<u64>,
     pub retention_seconds: Option<u64>,
-    pub max_objects: Option<u32>,
+    pub max_objects: Option<u64>,
 }
 
 pub(super) fn select_slot(header: &Header, slot: Option<[u8; 16]>) -> Result<[u8; 16]> {

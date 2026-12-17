@@ -98,7 +98,7 @@ impl fmt::Debug for NamingConfig {
 pub struct GcPolicy {
     pub interval_seconds: u64,
     pub retention_seconds: u64,
-    pub max_objects: u32,
+    pub max_objects: u64,
 }
 impl GcPolicy {
     pub const DEFAULT: Self = Self {

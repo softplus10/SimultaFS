@@ -10,7 +10,10 @@ impl Volume {
         }
         let namespace = self.store.namespace_store().ok_or(Error::Invalid)?;
         Ok(namespace
-            .collect_orphans(delete, self.gc_policy().max_objects as usize)
+            .collect_orphans(
+                delete,
+                usize::try_from(self.gc_policy().max_objects).map_err(|_| Error::TooLarge)?,
+            )
             .await?)
     }
 }

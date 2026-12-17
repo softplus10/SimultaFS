@@ -63,7 +63,7 @@ fn file_index_pages_validate_bounds_order_types_and_canonical_frames() {
     root.height = 0;
     root.height = 3;
     root.child.end = MAX_ENTRIES;
-    root.child.count = 16_000_000;
+    root.child.count = 1 << 27;
     root.validate().unwrap();
     root.child.count = MAX_ENTRIES + 1;
     assert!(root.validate().is_err());

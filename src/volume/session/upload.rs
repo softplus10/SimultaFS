@@ -116,13 +116,21 @@ impl UploadPipeline {
         }
         Ok(())
     }
-    pub fn enqueue(
+    pub async fn enqueue(
         &mut self,
         volume: &Arc<Volume>,
         base: &Loaded,
         snapshots: Vec<RecordSnapshot>,
     ) -> Result<()> {
-        let (pieces, receipt) = volume.packs.submit(volume, base, snapshots)?;
+        let (pieces, receipt) =
+            if volume.writer.pack_size > crate::format::data_chunk::MAX_CHUNK_PLAINTEXT {
+                let volume = volume.clone();
+                let base = base.clone();
+                tokio::task::spawn_blocking(move || volume.packs.submit(&volume, &base, snapshots))
+                    .await??
+            } else {
+                volume.packs.submit(volume, base, snapshots)?
+            };
         let id = pieces[0].object;
         for piece in pieces {
             self.staged.insert(piece.offset, piece);

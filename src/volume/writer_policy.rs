@@ -1,6 +1,9 @@
 //! Local write and I/O concurrency policy; never serialized into the volume.
 use super::{Error, Result};
-use crate::format::{data_chunk::MAX_CHUNK_PLAINTEXT, inode::MAX_INLINE_SIZE};
+use crate::format::{
+    data_chunk::{MAX_CHUNK_PLAINTEXT, MAX_PACK_PLAINTEXT},
+    inode::MAX_INLINE_SIZE,
+};
 
 pub const DEFAULT_CHUNK_SIZE: usize = 8 * 1024 * 1024;
 pub const DEFAULT_PACK_SIZE: usize = 32 * 1024 * 1024;
@@ -37,9 +40,9 @@ impl WriterPolicy {
                 "pack size (--pack-size) must be at least record size (--chunk-size)".into(),
             ));
         }
-        if self.pack_size > MAX_CHUNK_PLAINTEXT {
+        if self.pack_size as u64 > MAX_PACK_PLAINTEXT {
             return Err(Error::Other(
-                "pack size (--pack-size) must not exceed 64 MiB plaintext".into(),
+                "pack size (--pack-size) must not exceed 8 GiB plaintext".into(),
             ));
         }
         Ok(())

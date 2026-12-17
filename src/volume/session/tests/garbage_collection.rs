@@ -362,7 +362,7 @@ async fn volume_gc_keeps_shared_packs_until_the_last_inode_reference_is_removed(
         let mut piece = pieces(&file.base.body)[0].clone();
         piece.lifetime = lifetime.clone();
         piece.object = id;
-        piece.record_offset = encoded.len() as u32;
+        piece.record_offset = encoded.len() as u64;
         let context = crate::format::data_chunk::RecordContext {
             filesystem_id: &v.fs_id,
             data_id: &piece.data.id,

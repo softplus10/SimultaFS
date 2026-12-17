@@ -9,7 +9,11 @@ use crate::{
     },
     storage::s3::PutResult,
 };
-use std::sync::{Arc, Mutex};
+use sha2::{Digest, Sha256};
+use std::{
+    io::Write,
+    sync::{Arc, Mutex},
+};
 use tokio::sync::watch;
 use zeroize::Zeroizing;
 
@@ -27,14 +31,61 @@ struct Record {
     suite: Algorithm,
     snapshot: RecordSnapshot,
 }
+// For large targets encrypt each record once as it arrives, dropping its
+// plaintext reservation immediately. Only a single upload part stays resident.
+struct Spill {
+    file: std::fs::File,
+    hash: Sha256,
+    disk: resources::Spool,
+    _buffer: resources::Memory,
+}
+
+impl Spill {
+    fn new(volume: &Volume) -> Result<Self> {
+        Ok(Self {
+            file: crate::storage::sweep_spool::scratch_file()?,
+            hash: Sha256::new(),
+            disk: resources::Spool::new(volume.resources.clone()),
+            _buffer: volume
+                .resources
+                .memory(crate::storage::s3::PART_BYTES as u64 + 4096)?,
+        })
+    }
+    fn append(&mut self, volume: &Volume, record: Record) -> Result<()> {
+        let piece = &record.piece;
+        let name = volume.data_name(&piece.object);
+        let context = RecordContext {
+            filesystem_id: &volume.fs_id,
+            data_id: &piece.data.id,
+            object_key: &name,
+            offset: piece.record_offset,
+        };
+        let sealed = objects::seal_record(
+            &crypto::SecretKey::from_bytes(piece.data.key),
+            &context,
+            &record.suite,
+            &record.snapshot.bytes,
+        )?;
+        self.disk.charge(
+            piece.record_offset,
+            piece.record_offset + sealed.len() as u64,
+        )?;
+        self.file.write_all(&sealed)?;
+        self.hash.update(sealed);
+        Ok(())
+    }
+}
+
 struct Pack {
     id: [u8; 16],
     inode: [u8; 16],
     lifetime: crate::format::gc::PackStamp,
     owner: Option<super::persistent_writeback::Receipt>,
     plaintext_bytes: usize,
-    encoded_bytes: u32,
+    encoded_bytes: u64,
     records: Vec<Record>,
+    count: usize,
+    spill: Option<Spill>,
     status: watch::Sender<Status>,
 }
 #[derive(Default)]
@@ -66,7 +117,7 @@ impl PackWriter {
         Ok(())
     }
     fn fits(pack: &Pack, bytes: usize, records: usize, target: usize) -> bool {
-        pack.plaintext_bytes + bytes <= target && pack.records.len() + records <= MAX_PACK_RECORDS
+        pack.plaintext_bytes + bytes <= target && pack.count + records <= MAX_PACK_RECORDS
     }
     pub fn joining(&self, bytes: usize, records: usize, target: usize) -> Option<[u8; 16]> {
         self.pending
@@ -122,47 +173,80 @@ impl PackWriter {
                 .generation_lower_bound()
                 .saturating_add(1),
         };
+        // Local journal and atomic import batches have independent small-object limits.
+        let target = if self.import.is_some() || owner.is_some() {
+            volume
+                .writer
+                .pack_size
+                .min(crate::format::data_chunk::MAX_CHUNK_PLAINTEXT)
+        } else {
+            volume.writer.pack_size
+        };
         let mut pending = self.pending.lock().unwrap();
         let previous = if pending.as_ref().is_some_and(|p| {
             p.inode != base.body.id
                 || p.owner != owner
-                || !Self::fits(p, bytes, snapshots.len(), volume.writer.pack_size)
+                || !Self::fits(p, bytes, snapshots.len(), target)
         }) {
             pending.take()
         } else {
             None
         };
-        let pack = pending.get_or_insert_with(|| Pack {
-            id: fresh_id,
-            inode: base.body.id,
-            lifetime,
-            owner,
-            plaintext_bytes: 0,
-            encoded_bytes: 0,
-            records: vec![],
-            status: watch::channel(None).0,
-        });
+        if let Some(previous) = previous {
+            Self::upload(volume.clone(), previous);
+        }
+        if pending.is_none() {
+            let spill = if target > crate::format::data_chunk::MAX_CHUNK_PLAINTEXT {
+                Some(Spill::new(volume)?)
+            } else {
+                None
+            };
+            *pending = Some(Pack {
+                spill,
+                count: 0,
+                id: fresh_id,
+                inode: base.body.id,
+                lifetime,
+                owner,
+                plaintext_bytes: 0,
+                encoded_bytes: 0,
+                records: vec![],
+                status: watch::channel(None).0,
+            });
+        }
+        let pack = pending.as_mut().unwrap();
         let mut pieces = Vec::with_capacity(snapshots.len());
         for (snapshot, data) in snapshots.into_iter().zip(contexts) {
             let len = snapshot.bytes.len() as u32;
             let mut piece = Piece::whole(snapshot.offset, len, pack.id, pack.encoded_bytes, data);
             piece.lifetime = pack.lifetime.clone();
-            pack.encoded_bytes += len + nonce_size as u32 + crypto::encryption::TAG_SIZE as u32;
+            pack.encoded_bytes +=
+                u64::from(len) + nonce_size as u64 + crypto::encryption::TAG_SIZE as u64;
             pack.plaintext_bytes += len as usize;
             pieces.push(piece.clone());
-            pack.records.push(Record {
+            let record = Record {
                 piece,
                 suite: base.suite.clone(),
                 snapshot,
-            });
+            };
+            if let Some(spill) = &mut pack.spill {
+                if let Err(error) = spill.append(volume, record) {
+                    let pack = pending.take().unwrap();
+                    let cause = error.clone_preserving_errno("spooling encrypted pack");
+                    pack.status.send_replace(Some(Err(Arc::new(error))));
+                    return Err(cause);
+                }
+            } else {
+                pack.records.push(record);
+            }
+            pack.count += 1;
         }
         let receipt = pack.status.subscribe();
-        let full = pack.plaintext_bytes == volume.writer.pack_size
-            || pack.records.len() == MAX_PACK_RECORDS;
+        let full = pack.plaintext_bytes == target || pack.count == MAX_PACK_RECORDS;
         let sealed = if full { pending.take() } else { None };
         // Register uploads before releasing the pending lock so a memory
         // waiter cannot miss a pack between sealing and registration.
-        for pack in previous.into_iter().chain(sealed) {
+        if let Some(pack) = sealed {
             Self::upload(volume.clone(), pack);
         }
         drop(pending);
@@ -211,6 +295,29 @@ impl PackWriter {
             let status = pack.status.clone();
             let result = async {
                 let name = volume.data_name(&pack.id);
+                if let Some(spill) = pack.spill {
+                    let len = pack.encoded_bytes;
+                    let result = if len <= crate::storage::s3::PART_BYTES as u64 {
+                        let file = spill.file;
+                        let bytes = tokio::task::spawn_blocking(move || {
+                            use std::os::unix::fs::FileExt;
+                            let mut bytes = vec![0; len as usize];
+                            file.read_exact_at(&mut bytes, 0)?;
+                            Ok::<_, std::io::Error>(bytes)
+                        })
+                        .await??;
+                        volume.store.put_data(&name, bytes, None).await?
+                    } else {
+                        volume
+                            .store
+                            .put_data_file(&name, spill.file, len, spill.hash.finalize().into())
+                            .await?
+                    };
+                    return match result {
+                        PutResult::Applied(_) => Ok(()),
+                        PutResult::Conflict => Err(Error::Conflict),
+                    };
+                }
                 let fs = volume.fs_id;
                 let journal_owner = pack.owner;
                 let object_id = pack.id;

@@ -538,7 +538,7 @@ impl Volume {
         self.collect_garbage_online_with_options(OnlineGcOptions {
             delete,
             retention: Duration::from_secs(policy.retention_seconds),
-            max_objects: policy.max_objects as usize,
+            max_objects: usize::try_from(policy.max_objects).map_err(|_| Error::TooLarge)?,
         })
         .await
     }
