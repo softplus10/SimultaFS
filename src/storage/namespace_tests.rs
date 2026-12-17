@@ -1722,8 +1722,10 @@ async fn losing_cas_cannot_rebase_a_pack_across_its_closed_epoch() {
     );
     let err = n.commit(&tx).await.unwrap_err();
     assert_eq!(
-        err.downcast_ref::<std::io::Error>().unwrap().raw_os_error(),
-        Some(libc::ESTALE)
+        err.downcast_ref::<UploadEpochExpired>()
+            .unwrap()
+            .closed_epoch,
+        epoch
     );
     assert_eq!(n.metrics().cas_conflicts, 1);
     assert_eq!(bytes(&n, "unit/publish").await, None);

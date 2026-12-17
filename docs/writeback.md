@@ -131,6 +131,12 @@ configured managed-memory budget. No minimum stored chunk size was introduced.
 
 ## Errors and retry
 
+The file commit loop handles a definitive upload epoch rejection before the
+writeback queue records a failure. It retains the dirty spool, stages fresh
+packs for expired ranges and retries publication within the same barrier.
+A batched commit can split into individual retries. Each session keeps its
+open packs. A replacement PUT failure follows the usual error path below.
+
 Background encryption/PUT and inode commit errors remain latched in the mount-local
 writeback queue. An fsync first reports a previously unobserved background failure;
 a subsequent explicit fsync can retry. Another close does not retry that failure.

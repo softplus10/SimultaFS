@@ -133,6 +133,19 @@ impl UploadPipeline {
         }
         Ok(())
     }
+    /// Only unpublished pieces live here. Keep all records on open packs
+    /// and the epoch-zero logical IDs assigned by local writeback.
+    pub fn discard_expired(&mut self, closed: u64) {
+        debug_assert!(self.is_idle());
+        let keep = |id: &Id| {
+            let epoch = crate::storage::namespace::pack_epoch(id);
+            epoch == 0 || epoch > closed
+        };
+        self.staged.retain(|_, piece| keep(&piece.object));
+        self.observed.retain(keep);
+        self.ready.retain(keep);
+    }
+
     pub fn reset(&mut self) {
         self.staged.clear();
         self.observed.clear();

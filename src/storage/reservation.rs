@@ -4,6 +4,19 @@ use crate::format::gc::{self, Reservation, ReservedObject};
 use sha2::{Digest, Sha256};
 use tokio::sync::oneshot;
 
+/// A definitive refusal to publish prepared objects. Only the session
+/// retaining the original edits can rebuild them under fresh addresses.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct UploadEpochExpired {
+    pub(crate) closed_epoch: u64,
+}
+impl std::fmt::Display for UploadEpochExpired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "upload epochs through {} are closed", self.closed_epoch)
+    }
+}
+impl std::error::Error for UploadEpochExpired {}
+
 #[derive(Debug)]
 pub(super) struct ReservationMismatch;
 impl std::fmt::Display for ReservationMismatch {
@@ -312,7 +325,24 @@ impl NamespaceStore {
         }
         let receipts = self.inner.reservations.grants.lock().unwrap();
         for key in &grants {
-            let earliest = *receipts.get(key).ok_or_else(stale_view)?;
+            let Some(&earliest) = receipts.get(key) else {
+                // Capacity pruning may already have removed a closed receipt.
+                // An address can prove expiry, never a successful create.
+                let closed_epoch = self
+                    .inner
+                    .known_root
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .map_or(0, |(s, _)| s.root.gc.closed_epoch);
+                if self
+                    .parse_address(key)
+                    .is_some_and(|(_, epoch, _)| epoch <= closed_epoch)
+                {
+                    return Err(UploadEpochExpired { closed_epoch }.into());
+                }
+                return Err(stale_view().into());
+            };
             // A release chain can have older dependencies than its head.
             oldest_grant = oldest_grant.min(earliest);
         }

@@ -46,9 +46,16 @@ An exclusive offline sweep closes all prior epochs before removing their logs.
 A writer that wins first is reflected in the root GC must read.
 If GC wins first, the old ETag fails. Every attempt, including a rebase, checks
 the epoch of each proposed first publication against its CAS base. Discard
-expired preparations and reserve fresh IDs for replacement uploads. Resolve an
-uncertain earlier commit before retrying. An already published positive reference
-can still be shared through the normal RC rules.
+expired preparations and reserve fresh IDs for replacement uploads. An
+already published positive reference can still be shared through the normal RC rules.
+
+For example, a file session has staged packs from epochs 7 and 8 when R
+advances to 9 and closes 7. After a definitive refusal, the session removes
+the staged pieces from 7, retains the pack from 8 and seals the uncovered
+ranges from the local spool under new addresses in 9. The commit rebuilds
+dependent metadata and validates every grant again. This also works if an
+orphan sweep already removed the old pack. The session never uses a generic
+`ESTALE` or a lost CAS reply as proof of expiry.
 
 This closes a race even when every PUT completes on time. A writer can upload,
 pause, then try to publish after GC. A separate limitation remains by design.

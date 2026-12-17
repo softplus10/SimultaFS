@@ -75,7 +75,11 @@ impl Error {
             Self::NoSpace => Self::NoSpace,
             Self::NoMemory => Self::NoMemory,
             Self::Other(source) => {
-                if let Some(code) = source
+                if let Some(expired) =
+                    source.downcast_ref::<crate::storage::namespace::UploadEpochExpired>()
+                {
+                    Self::Other((*expired).into())
+                } else if let Some(code) = source
                     .downcast_ref::<std::io::Error>()
                     .and_then(|e| e.raw_os_error())
                 {

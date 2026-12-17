@@ -611,10 +611,25 @@ impl FileSession {
         result
     }
 
+    // A failed publication still owns the dirty spool. Rebuild dependent
+    // metadata on the next attempt and let seal_gaps refill only the ranges
+    // whose physical names have expired. Never infer expiry from ESTALE.
+    fn retry_expired(&mut self, error: &Error) -> bool {
+        if let Error::Other(source) = error
+            && let Some(expired) =
+                source.downcast_ref::<crate::storage::namespace::UploadEpochExpired>()
+        {
+            self.uploads.discard_expired(expired.closed_epoch);
+            return true;
+        }
+        false
+    }
+
     async fn commit_generation(&mut self) -> Result<()> {
         for _ in 0..CAS_ATTEMPTS {
             match self.commit_once().await {
                 Ok(()) => return Ok(()),
+                Err(ref error) if self.retry_expired(error) => continue,
                 Err(Error::Conflict) if !self.recovering => self.refresh(false).await?,
                 Err(Error::ChunkMissing) if !self.recovering => self.refresh(true).await?,
                 Err(e) => return Err(e),
@@ -974,6 +989,9 @@ impl FileSession {
                 results[i] = Some(match result {
                     Ok(loaded) => sessions[i].accept_commit(loaded).await,
                     Err(Error::Conflict) => sessions[i].commit().await,
+                    Err(ref error) if sessions[i].retry_expired(error) => {
+                        sessions[i].commit().await
+                    }
                     Err(error) => Err(error),
                 });
             }
@@ -988,15 +1006,19 @@ impl FileSession {
                     drop(prepared);
                     drop(_memory);
                     for (member, &i) in indices.iter().enumerate() {
-                        results[i] = Some(if safe_to_split && failed != Some(member) {
-                            if explicit[i] {
-                                sessions[i].commit().await
+                        results[i] = Some(
+                            if sessions[i].retry_expired(&error)
+                                || (safe_to_split && failed != Some(member))
+                            {
+                                if explicit[i] {
+                                    sessions[i].commit().await
+                                } else {
+                                    sessions[i].commit_background().await
+                                }
                             } else {
-                                sessions[i].commit_background().await
-                            }
-                        } else {
-                            Err(error.clone_preserving_errno("batched writeback"))
-                        });
+                                Err(error.clone_preserving_errno("batched writeback"))
+                            },
+                        );
                     }
                 }
             }

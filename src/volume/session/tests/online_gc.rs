@@ -1108,3 +1108,82 @@ async fn retired_open_pack_waits_for_closure_before_physical_collection() {
     assert!(v.read_shared_pack(retired).await.unwrap().is_none());
     assert_eq!(data(&v, &server, id).await, vec![6; 8192]);
 }
+
+#[tokio::test]
+async fn expired_pack_is_resealed_from_spool_without_replacing_open_or_committed_packs() {
+    use crate::storage::namespace::pack_epoch;
+    for queued in [false, true] {
+        let server = Server::new();
+        let (v, mut file) = server.file_with_single_record_packs(65536).await;
+        let ns = v.store.namespace_store().unwrap();
+        let block = 65536;
+        file.write(0, &vec![1; block]).await.unwrap();
+        file.commit().await.unwrap();
+        let committed = pieces(&file.base.body)[0].object;
+        let queue = queued.then(|| {
+            let q = v.enable_commit_queue().unwrap();
+            let worker = tokio::spawn(q.clone().run());
+            (q, worker)
+        });
+        file.write(block as u64, &vec![2; block]).await.unwrap();
+        file.uploads.drain(&v).await;
+        let expired = file.uploads.staged_pieces().next().unwrap().object;
+        ns.tick_epoch().await;
+        file.write(2 * block as u64, &vec![3; block]).await.unwrap();
+        file.uploads.drain(&v).await;
+        let open = file.uploads.staged_pieces().last().unwrap().object;
+        assert_eq!((pack_epoch(&expired), pack_epoch(&open)), (1, 2));
+        let peer = ns.with_empty_caches();
+        peer.tick_epoch().await;
+        peer.collect_orphans(true, 100).await.unwrap();
+        assert!(!exists(&server, &v, &BTreeSet::from([expired])));
+        assert_eq!(server.state.pack_puts.load(Ordering::SeqCst), 3);
+        if queued {
+            file.commit_background().await.unwrap();
+            file.commit_background().await.unwrap();
+        } else {
+            file.commit().await.unwrap();
+        }
+        let ids = pieces(&file.base.body);
+        assert_eq!(ids[0].object, committed);
+        assert_eq!(pack_epoch(&ids[1].object), 3);
+        assert_eq!(ids[2].object, open);
+        assert_eq!(server.state.pack_puts.load(Ordering::SeqCst), 4);
+        let mut reader = v
+            .file(v.load(file.base.body.id).await.unwrap(), &server.cache)
+            .unwrap();
+        assert_eq!(
+            reader.read(0, 3 * block).await.unwrap(),
+            [vec![1; block], vec![2; block], vec![3; block]].concat()
+        );
+        if let Some((q, worker)) = queue {
+            q.shutdown().await;
+            worker.await.unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn expired_pack_replacement_failure_stays_latched_until_explicit_retry() {
+    let server = Server::new();
+    let (v, mut file) = server.file_with_single_record_packs(65536).await;
+    file.write(0, &vec![5; 65536]).await.unwrap();
+    file.uploads.drain(&v).await;
+    v.store.namespace_store().unwrap().close_uploads().await;
+    server.state.deny_chunks.store(true, Ordering::SeqCst);
+    assert!(file.commit_background().await.is_err());
+    server.state.deny_chunks.store(false, Ordering::SeqCst);
+    assert!(file.commit_background().await.is_err());
+    assert!(file.is_dirty());
+    assert_eq!(
+        v.load(file.base.body.id)
+            .await
+            .unwrap()
+            .body
+            .size()
+            .unwrap(),
+        0
+    );
+    file.commit().await.unwrap();
+    assert_eq!(data(&v, &server, file.base.body.id).await, vec![5; 8192]);
+}

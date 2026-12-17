@@ -93,7 +93,11 @@ See [design and request budget](design/reservation-gc.md) and the
 Open handles and frozen views do not register distributed pins. Live reads
 can retry against the current version. A detached reader or reclaimed open
 unlinked file can report `ESTALE`. A materialized mapping uses its local spool.
-An ordinary upload whose epoch has closed can also fail as stale.
+If an upload epoch closes before first publication, direct file commits and
+background writeback automatically replace only expired staged packs using
+the local spool. Open packs and already committed extents remain reusable.
+Repeated closure or concurrent conflicts can exhaust the 16-attempt file
+commit budget and return `EAGAIN`.
 See [WAL recovery](encrypted-writeback.md) for rebinding pending writes to a new epoch.
 
 A PUT arriving **after** a sweep has confirmed absence and removed the log

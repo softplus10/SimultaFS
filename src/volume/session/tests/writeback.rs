@@ -457,3 +457,54 @@ async fn busy_batch_candidates_do_not_reserve_another_inodes_fsync_slot() {
     queue.shutdown().await.unwrap();
     worker.await.unwrap();
 }
+
+#[tokio::test]
+async fn expired_pack_in_small_batch_keeps_open_sibling_and_fsync_succeeds() {
+    for queued in [false, true] {
+        let server = Server::new();
+        let (volume, mut a) = server.file_with_single_record_packs(65536).await;
+        let ns = volume.store.namespace_store().unwrap();
+        let loaded = volume
+            .create_inode([17; 16], FILE, Default::default())
+            .await
+            .unwrap();
+        let mut b = volume.file(loaded, &server.cache).unwrap();
+        a.write(0, &vec![1; 65536]).await.unwrap();
+        a.uploads.drain(&volume).await;
+        ns.tick_epoch().await;
+        b.write(0, &vec![2; 65536]).await.unwrap();
+        b.uploads.drain(&volume).await;
+        let open = b.uploads.staged_pieces().next().unwrap().object;
+        ns.tick_epoch().await;
+        assert!(a.batchable() && b.batchable());
+        let lane = queued.then(|| {
+            let q = volume.enable_commit_queue().unwrap();
+            let worker = tokio::spawn(q.clone().run());
+            (q, worker)
+        });
+        let a = Arc::new(Mutex::new(a));
+        let b = Arc::new(Mutex::new(b));
+        let (queue, worker) = start(&volume, 1);
+        queue.set_batch_policy(Duration::from_secs(5), 32).unwrap();
+        let aid = a.lock().unwrap().base.body.id;
+        let bid = b.lock().unwrap().base.body.id;
+        for (id, session) in [(aid, &a), (bid, &b)] {
+            queue.track(id, session).unwrap();
+            queue.submit(id, session).unwrap();
+        }
+        queue.sync(aid).await.unwrap();
+        queue.sync(bid).await.unwrap();
+        queue.shutdown().await.unwrap();
+        worker.await.unwrap();
+        assert_eq!(server.state.pack_puts.load(Ordering::SeqCst), 3);
+        assert_eq!(pieces(&b.lock().unwrap().base.body)[0].object, open);
+        assert_eq!(
+            crate::storage::namespace::pack_epoch(&pieces(&a.lock().unwrap().base.body)[0].object),
+            3
+        );
+        if let Some((q, worker)) = lane {
+            q.shutdown().await;
+            worker.await.unwrap();
+        }
+    }
+}

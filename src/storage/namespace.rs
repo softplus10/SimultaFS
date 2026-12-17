@@ -96,6 +96,7 @@ mod rc;
 #[path = "reservation.rs"]
 mod reservation;
 pub(crate) use rc::Checkpoint;
+pub(crate) use reservation::UploadEpochExpired;
 #[path = "orphan_gc.rs"]
 mod orphan_gc;
 pub use orphan_gc::OrphanGcReport;
@@ -1075,7 +1076,10 @@ impl NamespaceStore {
             // Check after resolving any previous uncertain outcome. Reusing a
             // prepared tree after an epoch-closing CAS is unsafe.
             if publication.oldest_grant <= snapshot.root.gc.closed_epoch {
-                return Err(stale_view().into());
+                return Err(UploadEpochExpired {
+                    closed_epoch: snapshot.root.gc.closed_epoch,
+                }
+                .into());
             }
             if transaction.snapshot.root.gc.current_epoch <= snapshot.root.gc.closed_epoch
                 || publication.newest_grant > snapshot.root.gc.current_epoch

@@ -540,3 +540,29 @@ async fn shutdown_wakes_requests_waiting_for_queue_space() {
     worker.await.unwrap();
     assert!(v.lookup(v.root, "rejected").await.unwrap().is_none());
 }
+
+#[tokio::test]
+async fn expired_pack_in_the_lane_does_not_fail_an_unrelated_create() {
+    let server = Server::new();
+    let v = formatted(&server).await;
+    let loaded = v.create(v.root, "file", FILE).await.unwrap();
+    let mut file = v.file(loaded, &server.cache).unwrap();
+    file.write(0, &vec![7; 8192]).await.unwrap();
+    let body = file.prepare_commit().await.unwrap().unwrap();
+    let q = v.enable_commit_queue().unwrap();
+    let publish = v
+        .prepare_publish(&file.base, body, Some(&file.base.etag))
+        .await
+        .unwrap();
+    let data = q.enqueue(publish).await.unwrap();
+    let other = q.enqueue(create(v.root, "next", FILE)).await.unwrap();
+    v.store.namespace_store().unwrap().close_uploads().await;
+    let worker = tokio::spawn(q.clone().run());
+    let error = CommitQueue::receive(data).await.err().unwrap();
+    assert!(file.retry_expired(&error));
+    CommitQueue::receive(other).await.unwrap();
+    file.commit_background().await.unwrap();
+    assert!(v.lookup(v.root, "next").await.unwrap().is_some());
+    assert_eq!(server.state.pack_puts.load(Ordering::SeqCst), 2);
+    finish(&q, worker).await;
+}

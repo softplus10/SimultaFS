@@ -10,6 +10,12 @@ packs use the [encrypted physical name](design/reservation-gc.md) for their
 epoch and ID. References below use UUID as shorthand for this opaque ID.
 There is no per-file data naming secret or allocation/index pair in inode v16.
 
+When an unpublished direct pack expires, the file session uses its local
+spool to seal the still-needed ranges under a fresh pack ID. The physical
+name is authenticated, so the replacement needs new ciphertext. Multiple
+slices of the old pack can be repacked together. Extents from a committed
+inode stay valid after the upload epoch closes.
+
 ## Wire layout and references
 
 ```text
