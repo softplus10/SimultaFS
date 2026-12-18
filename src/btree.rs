@@ -2,6 +2,7 @@
 //! Codecs, authenticated child checks, encryption and storage stay in adapters.
 #[cfg(test)]
 mod tests;
+mod traversal;
 use crate::{crypto, format::header::FormatError, storage::BoxFuture};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -85,6 +86,10 @@ pub(crate) trait Spec: Clone + Send + Sync + 'static {
     type Page: Send + Sync;
     fn key(entry: &Self::Entry) -> &Self::Key;
     fn first(child: &Self::Child) -> &Self::Key;
+    /// Inclusive upper bound when authenticated in the parent.
+    fn last(_child: &Self::Child) -> Option<&Self::Key> {
+        None
+    }
     fn address(child: &Self::Child) -> Address;
     fn view(page: &Self::Page) -> View<'_, Self::Entry, Self::Child>;
     fn leaf(entries: Vec<Self::Entry>) -> Self::Page;

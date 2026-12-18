@@ -37,6 +37,9 @@ impl Spec for Tree {
     fn first(c: &Child) -> &Id {
         &c.first
     }
+    fn last(c: &Child) -> Option<&Id> {
+        Some(&c.last)
+    }
     fn address(c: &Child) -> Address {
         Address {
             epoch: 0,
@@ -124,25 +127,6 @@ impl Adapter<'_> {
         cache.insert(c.id, p.clone());
         Ok(p)
     }
-    async fn find(&self, mut child: Child, key: Id) -> Result<Option<Entry>> {
-        loop {
-            if key < child.first || key > child.last {
-                return Ok(None);
-            }
-            match self.page(&child).await?.as_ref() {
-                Page::Leaf(rows) => {
-                    return Ok(rows
-                        .binary_search_by_key(&key, |r| r.pack)
-                        .ok()
-                        .map(|i| rows[i].clone()));
-                }
-                Page::Branch(children) => {
-                    let i = children.partition_point(|c| c.last < key);
-                    child = children.get(i).ok_or(Error::Invalid)?.clone();
-                }
-            }
-        }
-    }
 }
 
 impl Store<Tree> for Adapter<'_> {
@@ -155,7 +139,7 @@ impl Store<Tree> for Adapter<'_> {
         Error::TooLarge
     }
     fn conflict(&self) -> Error {
-        Error::Invalid
+        Error::Conflict
     }
     fn load<'a>(&'a self, input: &'a Input<Tree>) -> BoxFuture<'a, Result<(Arc<Page>, u8)>> {
         Box::pin(async move {
@@ -291,8 +275,13 @@ impl Delta {
         let mut before = Packs::new();
         let mut after = Packs::new();
         let mut changes = BTreeMap::new();
-        for id in self.touched() {
-            let old = adapter.find(root.clone(), id).await?;
+        let engine = Engine::<Tree, _>::new(&adapter);
+        let keys = self.touched().collect();
+        let mut rows = engine
+            .get_many(Input::child(root.clone(), root.height), &keys)
+            .await?;
+        for id in keys {
+            let old = rows.remove(&id);
             let next = self.next(id, old.as_ref())?;
             if old == next {
                 continue;
@@ -308,7 +297,6 @@ impl Delta {
         if changes.is_empty() {
             return Ok((Some(root.clone()), before, after));
         }
-        let engine = Engine::<Tree, _>::new(&adapter);
         let edit = engine
             .apply(
                 Some(Input::child(root.clone(), root.height)),
