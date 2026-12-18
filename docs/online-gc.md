@@ -145,3 +145,26 @@ and durable visibility at the endpoint acknowledging each write. Gateway
 writeback may acknowledge the local cache before remote persistence. These
 checks add no remote flush guarantee. Bucket version history and unfinished
 multipart uploads remain outside the collector.
+
+## Delta history index
+
+Mutating online GC indexes retained winning deltas by retired generation.
+Writers continue to append a single linked record. The collector walks the
+new tail back to the authenticated index head, then reads the oldest index
+leaves until the first unexpired generation. Even with skewed clocks the cut
+is contiguous. Snapshot drops in the retained suffix still pin objects, so
+the collector follows branches flagged for drops past the cut.
+
+G publishes the index root, RC roots, applied generation and deletion queue
+together. New pages are encrypted and reserved under history addresses, with
+a dedicated page frame. Replaced pages follow the usual closed-epoch queue.
+Orphan collection marks the index and still replays the winning chain for
+ownership. An exclusive census resets the index. A report-only scan never
+creates pages. The first scan and scans of an unindexed tail still pay for
+linked reads. The object limit applies to logical history coverage including
+skipped generations.
+
+Upgrade all collectors and maintenance clients before enabling this feature.
+G uses checkpoint version 2 while an index is installed. New readers accept
+version 1 and older readers reject version 2. No header or R migration is
+needed. A missing or inconsistent index page stops collection.

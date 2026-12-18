@@ -26,6 +26,7 @@ pub struct GcRoot {
     pub pinned: Option<Reference>,
     pub pending: Option<Reference>,
     pub installed: Option<Reference>,
+    pub delta: Option<DeltaChild>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct State {
@@ -180,6 +181,12 @@ impl State {
 }
 impl GcRoot {
     pub fn validate(&self) -> Result<(), FormatError> {
+        if let Some(d) = &self.delta {
+            d.validate()?;
+            if d.first != self.applied {
+                return Err(FormatError::Invalid("delta coverage"));
+            }
+        }
         if self.cleaned > self.applied
             || (self.pending.is_none() && self.cleaned != self.applied)
             || (self.applied != 0 && self.rc.is_none())
@@ -209,7 +216,94 @@ macro_rules! record {
         }
     };
 }
-record!(GcRoot, b"SMTFSGRG");
+// Version one is exactly this tuple in Postcard field order. Keep emitting
+// that version while no secondary index is installed.
+type Legacy = (
+    u64,
+    u64,
+    u64,
+    u64,
+    Option<Reference>,
+    Option<Reference>,
+    Option<Reference>,
+    Option<Reference>,
+);
+impl GcRoot {
+    pub fn encode(&self) -> Result<Vec<u8>, FormatError> {
+        if self.delta.is_some() {
+            return codec::frame(b"SMTFSGRG", 2, MAX_RECORD, self);
+        }
+        codec::frame(
+            b"SMTFSGRG",
+            1,
+            MAX_RECORD,
+            &(
+                self.cleaned_epoch,
+                self.revision,
+                self.applied,
+                self.cleaned,
+                &self.rc,
+                &self.pinned,
+                &self.pending,
+                &self.installed,
+            ),
+        )
+    }
+    pub fn decode(bytes: &[u8]) -> Result<Self, FormatError> {
+        if bytes.get(8..10) == Some(&1u16.to_le_bytes()) {
+            let legacy: Legacy = codec::unframe(b"SMTFSGRG", 1, MAX_RECORD, bytes)?;
+            let (cleaned_epoch, revision, applied, cleaned, rc, pinned, pending, installed) =
+                legacy;
+            return Ok(Self {
+                cleaned_epoch,
+                revision,
+                applied,
+                cleaned,
+                rc,
+                pinned,
+                pending,
+                installed,
+                delta: None,
+            });
+        }
+        codec::unframe(b"SMTFSGRG", 2, MAX_RECORD, bytes)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeltaChild {
+    pub first: u64,
+    pub last: u64,
+    pub height: u8,
+    pub page: Reference,
+    pub newest: Reference,
+    pub work: u64,
+    pub drops: bool,
+}
+impl DeltaChild {
+    pub(crate) fn validate(&self) -> Result<(), FormatError> {
+        self.page.validate(crate::btree::MAX_BYTES)?;
+        self.newest.validate(MAX_RECORD)?;
+        if self.first > self.last || self.last == u64::MAX || self.height > 64 {
+            return Err(FormatError::Invalid("delta bounds"));
+        }
+        Ok(())
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct DeltaRow {
+    pub generation: u64,
+    pub retired_at: u64,
+    pub record: Reference,
+    pub tree: Option<Reference>,
+    pub work: u64,
+    pub drops: bool,
+}
+#[derive(Serialize, Deserialize)]
+pub(crate) enum DeltaPage {
+    Leaf(#[serde(deserialize_with = "codec::bounded::<_, _, 128>")] Vec<DeltaRow>),
+    Branch(#[serde(deserialize_with = "codec::bounded::<_, _, 128>")] Vec<DeltaChild>),
+}
 record!(History, b"SMTFSGCH");
 record!(SharedPack, b"SMTFSGCS");
 record!(Deletions, b"SMTFSGCD");
