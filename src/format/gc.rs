@@ -31,6 +31,7 @@ pub struct GcRoot {
     pub pinned: Option<Reference>,
     pub pending: Option<Reference>,
     pub installed: Option<Reference>,
+    pub delta: Option<DeltaChild>,
     #[serde(deserialize_with = "codec::bounded::<_, _, MAX_MISMATCHED_EPOCHS>")]
     pub mismatched_epochs: Vec<u64>,
 }
@@ -204,6 +205,12 @@ impl State {
 }
 impl GcRoot {
     pub fn validate(&self) -> Result<(), FormatError> {
+        if let Some(d) = &self.delta {
+            d.validate()?;
+            if d.first != self.applied {
+                return Err(FormatError::Invalid("delta coverage"));
+            }
+        }
         if self.mismatched_epochs.len() > MAX_MISMATCHED_EPOCHS
             || self.mismatched_epochs.first() == Some(&0)
             || self
@@ -240,8 +247,8 @@ macro_rules! record {
         }
     };
 }
-// Checkpoint v1 remains byte-for-byte stable without quarantined epochs.
-// Version 2 is reserved for the independent history index.
+// The first eight Postcard fields form the original v1 checkpoint.
+// v2 appends the history index and v3 also records mismatched epochs.
 type LegacyCheckpoint = (
     u64,
     u64,
@@ -254,44 +261,79 @@ type LegacyCheckpoint = (
 );
 impl GcRoot {
     pub fn encode(&self) -> Result<Vec<u8>, FormatError> {
-        if self.mismatched_epochs.is_empty() {
-            return codec::frame(
-                b"SMTFSGRG",
-                1,
-                MAX_RECORD,
-                &(
-                    self.cleaned_epoch,
-                    self.revision,
-                    self.applied,
-                    self.cleaned,
-                    &self.rc,
-                    &self.pinned,
-                    &self.pending,
-                    &self.installed,
-                ),
-            );
+        if !self.mismatched_epochs.is_empty() {
+            return codec::frame(b"SMTFSGRG", 3, MAX_RECORD, self);
         }
-        codec::frame(b"SMTFSGRG", 3, MAX_RECORD, self)
+        let core = (
+            self.cleaned_epoch,
+            self.revision,
+            self.applied,
+            self.cleaned,
+            &self.rc,
+            &self.pinned,
+            &self.pending,
+            &self.installed,
+        );
+        if self.delta.is_some() {
+            return codec::frame(b"SMTFSGRG", 2, MAX_RECORD, &(core, &self.delta));
+        }
+        codec::frame(b"SMTFSGRG", 1, MAX_RECORD, &core)
     }
     pub fn decode(bytes: &[u8]) -> Result<Self, FormatError> {
-        if bytes.get(8..10) == Some(&1u16.to_le_bytes()) {
-            let legacy: LegacyCheckpoint = codec::unframe(b"SMTFSGRG", 1, MAX_RECORD, bytes)?;
-            let (cleaned_epoch, revision, applied, cleaned, rc, pinned, pending, installed) =
-                legacy;
-            return Ok(Self {
-                cleaned_epoch,
-                revision,
-                applied,
-                cleaned,
-                rc,
-                pinned,
-                pending,
-                installed,
-                mismatched_epochs: vec![],
-            });
-        }
-        codec::unframe(b"SMTFSGRG", 3, MAX_RECORD, bytes)
+        let (core, delta): (LegacyCheckpoint, Option<DeltaChild>) = match bytes.get(8..10) {
+            Some([1, 0]) => (codec::unframe(b"SMTFSGRG", 1, MAX_RECORD, bytes)?, None),
+            Some([2, 0]) => codec::unframe(b"SMTFSGRG", 2, MAX_RECORD, bytes)?,
+            _ => return codec::unframe(b"SMTFSGRG", 3, MAX_RECORD, bytes),
+        };
+        let (cleaned_epoch, revision, applied, cleaned, rc, pinned, pending, installed) = core;
+        Ok(Self {
+            cleaned_epoch,
+            revision,
+            applied,
+            cleaned,
+            rc,
+            pinned,
+            pending,
+            installed,
+            delta,
+            mismatched_epochs: vec![],
+        })
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeltaChild {
+    pub first: u64,
+    pub last: u64,
+    pub height: u8,
+    pub page: Reference,
+    pub newest: Reference,
+    pub work: u64,
+    pub drops: bool,
+}
+impl DeltaChild {
+    pub(crate) fn validate(&self) -> Result<(), FormatError> {
+        self.page.validate(crate::btree::MAX_BYTES)?;
+        self.newest.validate(MAX_RECORD)?;
+        if self.first > self.last || self.last == u64::MAX || self.height > 64 {
+            return Err(FormatError::Invalid("delta bounds"));
+        }
+        Ok(())
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct DeltaRow {
+    pub generation: u64,
+    pub retired_at: u64,
+    pub record: Reference,
+    pub tree: Option<Reference>,
+    pub work: u64,
+    pub drops: bool,
+}
+#[derive(Serialize, Deserialize)]
+pub(crate) enum DeltaPage {
+    Leaf(#[serde(deserialize_with = "codec::bounded::<_, _, 128>")] Vec<DeltaRow>),
+    Branch(#[serde(deserialize_with = "codec::bounded::<_, _, 128>")] Vec<DeltaChild>),
 }
 record!(History, b"SMTFSGCH");
 record!(SharedPack, b"SMTFSGCS");
@@ -458,5 +500,47 @@ impl IndexPage {
         let page: Self = codec::unframe(b"SMTFSGCI", 2, crate::btree::MAX_BYTES, bytes)?;
         page.validate()?;
         Ok(page)
+    }
+}
+
+#[test]
+fn mismatch_roundtrip_preserves_index_and_restores_v2_after_recovery() {
+    let reference = Reference {
+        attempt: None,
+        epoch: 1,
+        id: [1; 16],
+        len: 7,
+    };
+    let delta = Some(DeltaChild {
+        first: 0,
+        last: 1,
+        height: 0,
+        page: reference.clone(),
+        newest: reference,
+        work: 5,
+        drops: false,
+    });
+    let none = None::<Reference>;
+    let v2 = codec::frame(
+        b"SMTFSGRG",
+        2,
+        MAX_RECORD,
+        &(7u64, 9u64, 0u64, 0u64, &none, &none, &none, &none, &delta),
+    )
+    .unwrap();
+    let mut g = GcRoot::decode(&v2).unwrap();
+    assert_eq!(g.encode().unwrap(), v2);
+    g.mismatched_epochs = vec![2, 7];
+    g.validate().unwrap();
+    let v3 = g.encode().unwrap();
+    assert_eq!(&v3[8..10], &3u16.to_le_bytes());
+    let mut restored = GcRoot::decode(&v3).unwrap();
+    assert_eq!(restored.delta, delta);
+    assert_eq!(restored.mismatched_epochs, [2, 7]);
+    restored.mismatched_epochs.clear();
+    assert_eq!(restored.encode().unwrap(), v2);
+    for bad in [vec![0], vec![8], vec![3, 2], vec![1, 1]] {
+        restored.mismatched_epochs = bad;
+        assert!(restored.validate().is_err());
     }
 }

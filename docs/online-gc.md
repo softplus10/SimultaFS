@@ -5,7 +5,7 @@ earlier headers require a fresh format. For an existing v17 volume with
 radix RC pages, see [checkpoint conversion](#upgrading-an-existing-radix-checkpoint).
 Upgrade all clients and collectors before the first write. Namespace envelopes
 and tree pages stay at v14. A write of R upgrades its inner record from v14
-to v15. G uses v1 without exceptions and v3 when mismatches are recorded.
+to v15. G retains v1 or v2 until it needs to record mismatches in v3.
 A nondefault rotation target uses protected configuration v18 inside header
 v17. Older clients reject these new frames. Inode v16, file-index v5 and
 snapshot catalog v4 are unchanged.
@@ -173,3 +173,26 @@ and durable visibility at the endpoint acknowledging each write. Gateway
 writeback may acknowledge the local cache before remote persistence. These
 checks add no remote flush guarantee. Bucket version history and unfinished
 multipart uploads remain outside the collector.
+
+## Delta history index
+
+Mutating online GC indexes retained winning deltas by retired generation.
+Writers continue to append a single linked record. The collector walks the
+new tail back to the authenticated index head, then reads the oldest index
+leaves until the first unexpired generation. Even with skewed clocks the cut
+is contiguous. Snapshot drops in the retained suffix still pin objects, so
+the collector follows branches flagged for drops past the cut.
+
+G publishes the index root, RC roots, applied generation and deletion queue
+together. New pages are encrypted and reserved under history addresses, with
+a dedicated page frame. Replaced pages follow the usual closed-epoch queue.
+Orphan collection marks the index and still replays the winning chain for
+ownership. An exclusive census resets the index. A report-only scan never
+creates pages. The first scan and scans of an unindexed tail still pay for
+linked reads. The object limit applies to logical history coverage including
+skipped generations.
+
+Upgrade all collectors and maintenance clients before enabling this feature.
+G uses checkpoint v1 without an index and v2 with an index. When a
+mismatch is recorded G uses v3 and retains any installed index. Once the
+last exception clears, G resumes writing v1 or v2 as appropriate. A missing or inconsistent index page stops collection.

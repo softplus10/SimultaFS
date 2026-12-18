@@ -290,7 +290,7 @@ fn migrate_legacy_open_epochs_without_shortening_grace() {
         let old = RootRecord::<LegacyState> {
             generation: 7,
             tree: None,
-            recent: vec![],
+            recent: (1..=7).map(|i| (i, [i as u8; 16])).collect(),
             gc: (9, None, None, 111, 5, 8, closed, 1234),
             flock_leases: vec![],
         };

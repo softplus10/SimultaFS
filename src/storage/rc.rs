@@ -10,6 +10,7 @@ use crate::{
 
 #[derive(Default)]
 pub(crate) struct Checkpoint {
+    pub delta_additions: Vec<crate::format::gc::DeltaRow>,
     pub counts: BTreeMap<Identity, Count>,
     pub pages: BTreeSet<String>,
     pub(super) applied: u64,
@@ -413,7 +414,8 @@ impl NamespaceStore {
         limit: usize,
         candidates: Option<&BTreeMap<String, Reservation>>,
     ) -> Result<(BTreeSet<String>, BTreeSet<String>)> {
-        if self.gc_register().await?.0.pending.is_some() || root.gc.scanning.is_some() {
+        let (gc, _) = self.gc_register().await?;
+        if gc.pending.is_some() || root.gc.scanning.is_some() {
             return Err("GC root in transition".into());
         }
         let history = self.gc_history(root, limit).await?;
@@ -428,6 +430,9 @@ impl NamespaceStore {
             )
             .await?;
         let mut marked = index.pages;
+        if let Some(c) = gc.delta {
+            self.mark_delta(&c, &mut marked, limit).await?;
+        }
         for (r, h) in history {
             marked.insert(self.gc_key("history", &r));
             for head in h.releases {

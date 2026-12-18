@@ -276,6 +276,14 @@ impl NamespaceStore {
         Err("GC capture CAS budget exhausted".into())
     }
     pub(crate) async fn gc_finish_idle(&self, captured: &Root) -> Result<()> {
+        self.gc_finish_indexed(captured, &[], usize::MAX).await
+    }
+    pub(crate) async fn gc_finish_indexed(
+        &self,
+        captured: &Root,
+        additions: &[gc::DeltaRow],
+        limit: usize,
+    ) -> Result<()> {
         let Some(reference) = &captured.gc.scanning else {
             return Ok(());
         };
@@ -286,10 +294,21 @@ impl NamespaceStore {
         {
             return Ok(());
         }
+        let mut keys = BTreeSet::new();
+        gc.delta = self
+            .edit_delta(gc.delta, gc.applied, additions, &mut keys, limit)
+            .await?;
+        gc.pending = self
+            .deletion_queue(keys, &self.gc_root().await?.0.gc, limit)
+            .await?;
+        let pending = gc.pending.is_some();
         // Invalidate every outstanding proposal before reopening orphan GC.
         gc.installed = Some(reference.clone());
         if self.replace_gc(gc.clone(), Some(&etag)).await? {
             self.finish_scan(&gc).await?;
+            if pending {
+                self.gc_resume(limit).await?;
+            }
             // The scan itself was created in an open cohort. Its batch
             // remains eligible for orphan collection after closure.
         }
@@ -385,7 +404,34 @@ impl NamespaceStore {
         let (rc, pinned) = self.write_rc(index, &mut keys).await?;
         gc.rc = Some(rc);
         gc.pinned = pinned;
-        if keys.len() > index.limit {
+        gc.delta = self
+            .edit_delta(
+                gc.delta,
+                index.applied,
+                &index.delta_additions,
+                &mut keys,
+                index.limit,
+            )
+            .await?;
+        gc.pending = self.deletion_queue(keys, &active, index.limit).await?;
+        gc.applied = index.applied;
+        gc.installed = Some(scan.clone());
+        if gc.pending.is_none() {
+            gc.cleaned = gc.applied;
+        }
+        if !self.replace_gc(gc.clone(), Some(&etag)).await? {
+            return Ok(false);
+        }
+        self.finish_scan(&gc).await?;
+        Ok(true)
+    }
+    async fn deletion_queue(
+        &self,
+        keys: BTreeSet<String>,
+        active: &gc::State,
+        limit: usize,
+    ) -> Result<Option<Reference>> {
+        if keys.len() > limit {
             return Err("GC deletion queue size".into());
         }
         // Open batches have never been handed off by orphan GC. Their
@@ -413,17 +459,7 @@ impl NamespaceStore {
                 .await?,
             );
         }
-        gc.pending = pending;
-        gc.applied = index.applied;
-        gc.installed = Some(scan.clone());
-        if gc.pending.is_none() {
-            gc.cleaned = gc.applied;
-        }
-        if !self.replace_gc(gc.clone(), Some(&etag)).await? {
-            return Ok(false);
-        }
-        self.finish_scan(&gc).await?;
-        Ok(true)
+        Ok(pending)
     }
     pub(crate) async fn gc_resume(&self, limit: usize) -> Result<usize> {
         let (mut gc, etag) = self.gc_register().await?;
@@ -643,6 +679,7 @@ impl NamespaceStore {
                 gc.rc = Some(rc);
                 gc.pinned = pinned;
                 gc.pending = None;
+                gc.delta = None;
                 gc.installed = fenced.gc.scanning.clone();
                 if !self.replace_gc(gc, Some(&g_etag)).await? {
                     break;
