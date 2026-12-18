@@ -1,13 +1,16 @@
 //! Collect abandoned uploads from authenticated reservations. Only the closed
 //! epoch fences first publication. Object age alone is never a deletion proof.
 use super::*;
-use crate::format::gc::Reservation;
+use crate::format::gc::{self, Reservation};
 
 #[derive(Debug, Default)]
 pub struct OrphanGcReport {
     /// One full epoch per batch. The watermark only tracks contiguous progress.
     pub epoch: Option<u64>,
     pub more_epochs: bool,
+    pub cleaned_epoch: u64,
+    pub mismatched_epochs: Vec<u64>,
+    pub mismatch_index_full: bool,
     pub logs: usize,
     pub expired_logs: usize,
     pub adopted: usize,
@@ -23,6 +26,39 @@ pub struct OrphanGcReport {
 }
 
 impl NamespaceStore {
+    fn epoch_prefix(&self, epoch: u64) -> String {
+        format!(
+            "{}namespace/reservations/{}/",
+            self.inner.prefix,
+            self.cohort(epoch)
+        )
+    }
+
+    /// This LIST is a scheduling hint only. Concurrent uploads can overshoot
+    /// the target. Never use a partial listing to authorize a deletion.
+    async fn at_log_target(&self, epoch: u64) -> Result<bool> {
+        let prefix = self.epoch_prefix(epoch);
+        let mut left = self.target_objects;
+        let mut next: Option<String> = None;
+        loop {
+            let page = self.inner.base.list_page(&prefix, next.as_deref()).await?;
+            if page.objects.is_empty() && page.next.is_some() {
+                return Err("empty reservation listing page with continuation".into());
+            }
+            left = left.saturating_sub(page.objects.len() as u64);
+            if left == 0 {
+                return Ok(true);
+            }
+            let Some(token) = page.next else {
+                return Ok(false);
+            };
+            if token.is_empty() || next.as_ref() == Some(&token) {
+                return Err("invalid reservation continuation".into());
+            }
+            next = Some(token);
+        }
+    }
+
     /// Complete listing before deleting anything. Some gateways paginate by offset.
     async fn reservation_inventory(
         &self,
@@ -30,11 +66,7 @@ impl NamespaceStore {
         epoch: u64,
         report: &mut OrphanGcReport,
     ) -> Result<BTreeMap<String, Reservation>> {
-        let prefix = format!(
-            "{}namespace/reservations/{}/",
-            self.inner.prefix,
-            self.cohort(epoch)
-        );
+        let prefix = self.epoch_prefix(epoch);
         let mut logs = BTreeMap::new();
         let mut remaining = limit;
         let mut next: Option<String> = None;
@@ -88,13 +120,23 @@ impl NamespaceStore {
     /// the starting point so one quarantined cohort cannot hide other logs.
     async fn discover_epoch(
         &self,
-        closed: u64,
+        checkpoint: &gc::GcRoot,
         skip: Option<u64>,
         report: &mut OrphanGcReport,
     ) -> Result<Option<u64>> {
         let prefix = format!("{}namespace/reservations/", self.inner.prefix);
+        let closed = checkpoint.cleaned_epoch;
         let pivot = u64::from_le_bytes(crypto::random_array()?) % closed.max(1);
+        // Persistent mismatches must not hide late logs. Include the recorded
+        // epochs even when their last log was removed before a failed G CAS.
         let mut best = None;
+        let retry = checkpoint
+            .mismatched_epochs
+            .iter()
+            .copied()
+            .filter(|&e| Some(e) != skip)
+            .map(|e| (e <= pivot, e))
+            .min();
         let mut next: Option<String> = None;
         let mut count = 0usize;
         loop {
@@ -109,7 +151,10 @@ impl NamespaceStore {
                 let epoch = self
                     .log_epoch(&object.key)
                     .ok_or("invalid reservation address")?;
-                if epoch <= closed && Some(epoch) != skip {
+                if epoch <= closed
+                    && Some(epoch) != skip
+                    && checkpoint.mismatched_epochs.binary_search(&epoch).is_err()
+                {
                     if best.is_some_and(|(_, e)| e != epoch) {
                         report.more_epochs = true;
                     }
@@ -123,16 +168,16 @@ impl NamespaceStore {
             }
             next = Some(token);
         }
-        if best.is_none() {
+        if best.is_none() && retry.is_none() {
             report.logs = count
         }
-        Ok(best.map(|(_, epoch)| epoch))
+        Ok(best.or(retry).map(|(_, epoch)| epoch))
     }
 
     #[cfg(test)]
     pub(crate) async fn tick_epoch(&self) {
         let started = self.gc_root().await.unwrap().0.gc.epoch_started;
-        self.orphan_snapshot(started + crate::format::gc::State::EPOCH_SECONDS, true)
+        self.orphan_snapshot(started + gc::EPOCH_GRACE_SECONDS, true, false)
             .await
             .unwrap()
             .expect("no active GC");
@@ -146,7 +191,13 @@ impl NamespaceStore {
 
     /// Never modify the epoch under an active scan or pending deletion plan.
     /// A losing CAS must re-read both the winning root and its maintenance state.
-    async fn orphan_snapshot(&self, now: u64, delete: bool) -> Result<Option<Snapshot>> {
+    async fn orphan_snapshot(
+        &self,
+        now: u64,
+        delete: bool,
+        probe: bool,
+    ) -> Result<Option<Snapshot>> {
+        let mut counted = None;
         for _ in 0..ATTEMPTS {
             let current = self.snapshot("orphan_gc").await?;
             let gc = &current.root.gc;
@@ -154,7 +205,24 @@ impl NamespaceStore {
                 return Ok(None);
             }
             let mut root = current.root.clone();
-            if !delete || !root.gc.rotate_if_due(now)? {
+            if !delete {
+                return Ok(Some(current));
+            }
+            let age = now.saturating_sub(gc.epoch_started);
+            let full = if probe && (gc::EPOCH_PROBE_SECONDS..gc::EPOCH_MAX_SECONDS).contains(&age) {
+                if let Some((epoch, full)) = counted
+                    && epoch == gc.current_epoch
+                {
+                    full
+                } else {
+                    let full = self.at_log_target(gc.current_epoch).await?;
+                    counted = Some((gc.current_epoch, full));
+                    full
+                }
+            } else {
+                false
+            };
+            if !root.gc.maintain(now, full)? {
                 return Ok(Some(current));
             }
             self.replace_register(&current, &root).await?;
@@ -162,12 +230,17 @@ impl NamespaceStore {
         Err("orphan GC epoch closure retry budget exhausted".into())
     }
 
+    pub(crate) async fn probe_epoch(&self, now: u64) -> Result<()> {
+        self.orphan_snapshot(now, true, true).await?;
+        Ok(())
+    }
+
     pub(crate) async fn collect_orphans(
         &self,
         delete: bool,
         limit: usize,
     ) -> Result<OrphanGcReport> {
-        self.orphan_batch(delete, limit, None).await
+        self.orphan_batch(delete, limit, None, true).await
     }
 
     pub(crate) async fn orphan_batch(
@@ -175,29 +248,41 @@ impl NamespaceStore {
         delete: bool,
         limit: usize,
         rediscover: Option<u64>,
+        probe: bool,
     ) -> Result<OrphanGcReport> {
         if limit == 0 {
             return Err("empty reservation inventory budget".into());
         }
         let mut report = OrphanGcReport::default();
-        let Some(snapshot) = self.orphan_snapshot(online_gc::now()?, delete).await? else {
+        let Some(snapshot) = self
+            .orphan_snapshot(online_gc::now()?, delete, probe)
+            .await?
+        else {
             report.deferred = true;
             return Ok(report);
         };
         let closed_epoch = snapshot.root.gc.closed_epoch;
-        let (mut checkpoint, etag) = self.gc_register().await?;
+        let (checkpoint, etag) = self.gc_register().await?;
         if checkpoint.pending.is_some() || checkpoint.cleaned_epoch > closed_epoch {
             report.deferred = true;
+            return Ok(report);
+        }
+        report.cleaned_epoch = checkpoint.cleaned_epoch;
+        report
+            .mismatched_epochs
+            .clone_from(&checkpoint.mismatched_epochs);
+        // Background discovery cannot find late closed logs before the
+        // first closure. Keep the CLI's open-log count for diagnostics.
+        if !probe && closed_epoch == 0 {
             return Ok(report);
         }
         let first = checkpoint.cleaned_epoch + 1;
         let advancing = rediscover.is_none() && first <= closed_epoch;
         let mut epoch = if advancing {
-            // Process the oldest outstanding prefix. Only a complete, verified
-            // handoff may advance the cursor, including for an empty epoch.
+            // Sweep the oldest outstanding prefix before retrying quarantine.
             first
         } else if let Some(epoch) = self
-            .discover_epoch(closed_epoch, rediscover, &mut report)
+            .discover_epoch(&checkpoint, rediscover, &mut report)
             .await?
         {
             epoch
@@ -221,9 +306,9 @@ impl NamespaceStore {
         report.epoch = Some(epoch);
         report.expired_logs = logs.len();
         if logs.is_empty() {
-            if delete && advancing {
-                checkpoint.cleaned_epoch = epoch;
-                report.deferred = !self.replace_gc(checkpoint, Some(&etag)).await?;
+            if delete {
+                self.finish_epoch(checkpoint, &etag, epoch, &mut report)
+                    .await?;
             }
             return Ok(report);
         }
@@ -284,10 +369,7 @@ impl NamespaceStore {
         candidates.retain(|key, _| !collisions.contains(key));
         report.candidate_objects = candidates.len();
         report.candidate_logs = releasable.len();
-        if report.mismatched > 0 {
-            report.more_epochs = false;
-        }
-        if !delete || (candidates.is_empty() && releasable.is_empty()) {
+        if !delete {
             return Ok(report);
         }
         // Closed epochs fence new first publications. Ordinary commits can
@@ -295,13 +377,18 @@ impl NamespaceStore {
         // can replace the RC roots and truncate history, so retry that case.
         let current = self.snapshot("orphan_gc_verify").await?;
         let (gc, _) = self.gc_register().await?;
-        if current.root.gc.closed_epoch != closed_epoch
+        // An independent probe may close more epochs during a long sweep.
+        // The selected cohort remains fenced as long as closure is monotonic.
+        if current.root.gc.closed_epoch < closed_epoch
             || current.root.gc.scanning.is_some()
             || gc.pending.is_some()
             || gc.revision != checkpoint.revision
         {
             report.deferred = true;
             return Ok(report);
+        }
+        if advancing {
+            report.more_epochs = epoch < current.root.gc.closed_epoch;
         }
         for member in candidates.into_values() {
             self.inner.base.delete(&member.key).await?;
@@ -317,10 +404,47 @@ impl NamespaceStore {
             self.inner.base.delete(key).await?;
             report.deleted_logs += 1;
         }
-        if advancing && report.mismatched == 0 {
-            checkpoint.cleaned_epoch = epoch;
-            report.deferred = !self.replace_gc(checkpoint, Some(&etag)).await?;
-        }
+        self.finish_epoch(checkpoint, &etag, epoch, &mut report)
+            .await?;
         Ok(report)
+    }
+
+    // Quarantine in place. The original authenticated log remains the durable
+    // evidence. G publishes the exception list and progress in the same CAS.
+    async fn finish_epoch(
+        &self,
+        mut checkpoint: gc::GcRoot,
+        etag: &str,
+        epoch: u64,
+        report: &mut OrphanGcReport,
+    ) -> Result<()> {
+        checkpoint.cleaned_epoch = checkpoint.cleaned_epoch.max(epoch);
+        let exceptions = &mut checkpoint.mismatched_epochs;
+        match exceptions.binary_search(&epoch) {
+            Ok(i) if report.mismatched == 0 => {
+                exceptions.remove(i);
+            }
+            Err(i) if report.mismatched > 0 => {
+                if exceptions.len() < gc::MAX_MISMATCHED_EPOCHS {
+                    exceptions.insert(i, epoch);
+                } else {
+                    // Preserve all logs. Discovery also scans unindexed exceptions.
+                    report.mismatch_index_full = true;
+                    log::warn!("reservation mismatch index full at epoch {epoch}");
+                }
+            }
+            _ => {}
+        }
+        if checkpoint.cleaned_epoch != report.cleaned_epoch
+            || *exceptions != report.mismatched_epochs
+        {
+            if self.replace_gc(checkpoint.clone(), Some(etag)).await? {
+                report.cleaned_epoch = checkpoint.cleaned_epoch;
+                report.mismatched_epochs = checkpoint.mismatched_epochs;
+            } else {
+                report.deferred = true;
+            }
+        }
+        Ok(())
     }
 }

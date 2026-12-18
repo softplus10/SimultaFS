@@ -55,7 +55,11 @@ async fn age_uploads(c: &Connection, v: &Volume, prefix: &str, password: &[u8]) 
             .unwrap();
         let plain = namespace::open(&key, &fs, &name, &obj.bytes, true).unwrap();
         let mut root = namespace::Root::decode(&plain).unwrap();
-        root.gc.epoch_started = 0;
+        // Age allocation and all outstanding grace periods on the disposable volume.
+        for (i, t) in root.gc.retired_at.iter_mut().enumerate() {
+            *t = i as u64 * 60;
+        }
+        root.gc.epoch_started = root.gc.retired_at.last().copied().unwrap_or(0);
         root.gc.control += 1;
         let bytes = namespace::seal(
             &key,

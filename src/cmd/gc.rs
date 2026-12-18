@@ -78,6 +78,15 @@ pub(super) fn run(args: Args) -> Result<(), ConnectionError> {
         if report.more_epochs {
             println!("Additional closed epochs remain for subsequent batches.");
         }
+        if !report.mismatched_epochs.is_empty() {
+            eprintln!(
+                "Reservation mismatches through epoch {} remain in epochs {:?}",
+                report.cleaned_epoch, report.mismatched_epochs
+            );
+        }
+        if report.mismatch_index_full {
+            eprintln!("Mismatch index full. Additional logs remain discoverable by listing.");
+        }
         if report.mismatched > 0 {
             eprintln!(
                 "Skipped {} mismatched reservation members and retained their logs.",

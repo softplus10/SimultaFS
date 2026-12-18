@@ -17,30 +17,34 @@ impl Volume {
             .await?)
     }
 
-    /// Bound catch-up bursts and rediscover late uploads even with a backlog.
-    pub(super) async fn background_orphans(&self) -> Result<()> {
+    /// Bound catch-up bursts. Keep the regular GC deadline even when many
+    /// epochs are outstanding. Retry late logs outside the main cursor.
+    pub(super) async fn background_orphans(&self) -> Result<bool> {
+        let namespace = self.store.namespace_store().ok_or(Error::Invalid)?;
+        let limit = usize::try_from(self.gc_policy().max_objects).map_err(|_| Error::TooLarge)?;
         for _ in 0..8 {
-            let report = self.collect_orphans(true).await?;
+            let report = namespace.orphan_batch(true, limit, None, false).await?;
             log::debug!("background orphan GC: {report:?}");
             if report.deferred {
-                break;
+                return Ok(false);
             }
-            let Some(epoch) = report.epoch else { break };
-            if report.mismatched != 0 || epoch.is_multiple_of(16) {
-                let namespace = self.store.namespace_store().ok_or(Error::Invalid)?;
-                let limit =
-                    usize::try_from(self.gc_policy().max_objects).map_err(|_| Error::TooLarge)?;
-                let extra = namespace.orphan_batch(true, limit, Some(epoch)).await?;
+            let Some(epoch) = report.epoch else {
+                return Ok(false);
+            };
+            if epoch.is_multiple_of(16) && report.more_epochs {
+                let extra = namespace
+                    .orphan_batch(true, limit, Some(epoch), false)
+                    .await?;
                 log::debug!("background orphan rediscovery: {extra:?}");
                 if extra.deferred {
-                    break;
+                    return Ok(false);
                 }
             }
-            if !report.more_epochs {
-                break;
+            if !report.more_epochs || (report.mismatch_index_full && report.cleaned_epoch > epoch) {
+                return Ok(false);
             }
             tokio::task::yield_now().await;
         }
-        Ok(())
+        Ok(true)
     }
 }

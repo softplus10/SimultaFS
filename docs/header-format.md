@@ -34,7 +34,8 @@ ProtectedConfig {                       // encrypted, never stored in plaintext
   gc: GcPolicy,
   extensions: Vec<Extension>,
 }
-GcPolicy { interval_seconds:u64, retention_seconds:u64, max_objects:u64 }
+GcPolicy { interval_seconds:u64, retention_seconds:u64, max_objects:u64 } // v17
+// ProtectedConfig v18 appends target_objects:u64 to GcPolicy.
 NamingConfig { algorithm: Algorithm, key: [u8;32] }
 Algorithm { id: u16, parameters: Vec<u8> }
 SealedRegion { algorithm: Algorithm, nonce: Vec<u8>, ciphertext: Vec<u8> }
@@ -45,6 +46,10 @@ Ciphertext includes the AEAD tag. `parameters` encodes a Postcard tuple
 `(parameter_schema_version:u16, typed_parameters)`; it is not JSON. ID namespaces
 are separate for encryption, password KDF, and naming. See [crypto](crypto.md)
 for assigned IDs and schemas. Unknown descriptors can be parsed but never executed.
+ProtectedConfig v17 implies a rotation target of 4,000 reservation logs.
+A different positive target uses ProtectedConfig v18. The outer header
+and its authentication context stay at v17. Upgrade all clients before
+writing the new namespace root or changing the target.
 The GC interval is 0 through 2³²−1 seconds. Zero selects manual collection.
 Retention is a minimum age in seconds, and the object budget must be positive.
 Fresh volumes default to a 300-second interval, 86,400 seconds of retention and a

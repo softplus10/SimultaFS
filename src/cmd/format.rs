@@ -20,6 +20,9 @@ pub(super) struct Args {
     /// Bound the history, marks and deletion plan for each online sweep.
     #[arg(long, default_value_t = GcPolicy::DEFAULT.max_objects, value_parser = clap::value_parser!(u64).range(1..))]
     gc_max_objects: u64,
+    /// Rotate allocation near this many reservation log objects.
+    #[arg(long, default_value_t = GcPolicy::DEFAULT.target_objects, value_parser = clap::value_parser!(u64).range(1..))]
+    gc_target_objects: u64,
 }
 
 pub(super) fn run(args: Args) -> Result<(), ConnectionError> {
@@ -27,6 +30,7 @@ pub(super) fn run(args: Args) -> Result<(), ConnectionError> {
         interval_seconds: args.gc_interval_seconds,
         retention_seconds: args.gc_retention_seconds,
         max_objects: args.gc_max_objects,
+        target_objects: args.gc_target_objects,
     };
     let args = args.volume;
     let writer = args.writer_policy();

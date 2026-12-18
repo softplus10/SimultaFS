@@ -10,13 +10,18 @@ pub const MAX_ITEMS: usize = 4096;
 pub const MAX_PACK_DELTAS: usize = 24_576;
 pub const MAX_RECORD: usize = 512 * 1024;
 pub const MAX_RESERVATION: usize = 128;
+pub const EPOCH_PROBE_SECONDS: u64 = 60;
+pub const EPOCH_MAX_SECONDS: u64 = 3600;
+pub const EPOCH_GRACE_SECONDS: u64 = 7200;
+const OPEN_EPOCHS: usize = EPOCH_GRACE_SECONDS.div_ceil(EPOCH_PROBE_SECONDS) as usize;
+pub const MAX_MISMATCHED_EPOCHS: usize = 4096;
 pub const LEASE_SECONDS: u64 = 180;
 /// Supported maximum wall-clock skew. Clients stop before the remote expiry.
 pub const CLOCK_MARGIN: u64 = 30;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct GcRoot {
-    /// Last fully processed closed cohort. Late logs are still inventoried.
+    /// Contiguous sweep progress. Mismatches retain their logs for recheck.
     pub cleaned_epoch: u64,
     pub revision: u64,
     pub applied: u64,
@@ -26,6 +31,8 @@ pub struct GcRoot {
     pub pinned: Option<Reference>,
     pub pending: Option<Reference>,
     pub installed: Option<Reference>,
+    #[serde(deserialize_with = "codec::bounded::<_, _, MAX_MISMATCHED_EPOCHS>")]
+    pub mismatched_epochs: Vec<u64>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct State {
@@ -39,6 +46,9 @@ pub struct State {
     pub current_epoch: u64,
     pub closed_epoch: u64,
     pub epoch_started: u64,
+    /// Allocation ended at these timestamps for closed_epoch+1 .. current_epoch.
+    #[serde(deserialize_with = "codec::bounded::<_, _, OPEN_EPOCHS>")]
+    pub retired_at: Vec<u64>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ReservedObject {
@@ -125,6 +135,7 @@ impl Default for State {
             current_epoch: 1,
             closed_epoch: 0,
             epoch_started: 0,
+            retired_at: Vec::new(),
             control: 0,
             history: None,
             scanning: None,
@@ -134,18 +145,21 @@ impl Default for State {
     }
 }
 impl State {
-    pub const EPOCH_SECONDS: u64 = 600;
-
-    /// Rotate at most once per maintenance CAS. Never catch up by skipping
-    /// epochs: an upload could have started just before this scan.
-    pub(crate) fn rotate_if_due(&mut self, now: u64) -> Result<bool, FormatError> {
-        if now.saturating_sub(self.epoch_started) < Self::EPOCH_SECONDS {
-            return Ok(false);
+    /// Retire allocation and fence first publication independently. Even a
+    /// large clock jump gives the epoch just retired a full grace period.
+    pub(crate) fn maintain(&mut self, now: u64, full: bool) -> Result<bool, FormatError> {
+        let elapsed = now.saturating_sub(self.epoch_started);
+        let close = self
+            .retired_at
+            .partition_point(|&t| now.saturating_sub(t) >= EPOCH_GRACE_SECONDS);
+        self.closed_epoch += close as u64;
+        self.retired_at.drain(..close);
+        if elapsed >= EPOCH_MAX_SECONDS || (full && elapsed >= EPOCH_PROBE_SECONDS) {
+            self.advance_epoch(now)?;
+            self.retired_at.push(now);
+            return Ok(true);
         }
-        let previous = self.current_epoch;
-        self.advance_epoch(now)?;
-        self.closed_epoch = previous - 1;
-        Ok(true)
+        Ok(close != 0)
     }
 
     /// Exclusive offline inventory has no in-flight writers. It must close
@@ -153,6 +167,7 @@ impl State {
     pub(crate) fn close_all_epochs(&mut self, now: u64) -> Result<(), FormatError> {
         self.advance_epoch(now)?;
         self.closed_epoch = self.current_epoch - 1;
+        self.retired_at.clear();
         Ok(())
     }
 
@@ -168,7 +183,16 @@ impl State {
         if self.floor > generation
             || !(1..=u32::MAX as u64).contains(&self.current_epoch)
             || self.closed_epoch >= self.current_epoch
-            || self.current_epoch - self.closed_epoch > 2
+            || self.current_epoch - self.closed_epoch - 1 != self.retired_at.len() as u64
+            || self.retired_at.len() > OPEN_EPOCHS
+            || self
+                .retired_at
+                .last()
+                .is_some_and(|&t| t != self.epoch_started)
+            || self
+                .retired_at
+                .windows(2)
+                .any(|w| w[1].saturating_sub(w[0]) < EPOCH_PROBE_SECONDS)
         {
             return Err(FormatError::Invalid("GC floor or epoch window"));
         }
@@ -180,7 +204,14 @@ impl State {
 }
 impl GcRoot {
     pub fn validate(&self) -> Result<(), FormatError> {
-        if self.cleaned > self.applied
+        if self.mismatched_epochs.len() > MAX_MISMATCHED_EPOCHS
+            || self.mismatched_epochs.first() == Some(&0)
+            || self
+                .mismatched_epochs
+                .last()
+                .is_some_and(|&e| e > self.cleaned_epoch)
+            || self.mismatched_epochs.windows(2).any(|w| w[0] >= w[1])
+            || self.cleaned > self.applied
             || (self.pending.is_none() && self.cleaned != self.applied)
             || (self.applied != 0 && self.rc.is_none())
             || self.pinned.is_some() && (self.rc.is_none() || self.pinned == self.rc)
@@ -209,7 +240,59 @@ macro_rules! record {
         }
     };
 }
-record!(GcRoot, b"SMTFSGRG");
+// Checkpoint v1 remains byte-for-byte stable without quarantined epochs.
+// Version 2 is reserved for the independent history index.
+type LegacyCheckpoint = (
+    u64,
+    u64,
+    u64,
+    u64,
+    Option<Reference>,
+    Option<Reference>,
+    Option<Reference>,
+    Option<Reference>,
+);
+impl GcRoot {
+    pub fn encode(&self) -> Result<Vec<u8>, FormatError> {
+        if self.mismatched_epochs.is_empty() {
+            return codec::frame(
+                b"SMTFSGRG",
+                1,
+                MAX_RECORD,
+                &(
+                    self.cleaned_epoch,
+                    self.revision,
+                    self.applied,
+                    self.cleaned,
+                    &self.rc,
+                    &self.pinned,
+                    &self.pending,
+                    &self.installed,
+                ),
+            );
+        }
+        codec::frame(b"SMTFSGRG", 3, MAX_RECORD, self)
+    }
+    pub fn decode(bytes: &[u8]) -> Result<Self, FormatError> {
+        if bytes.get(8..10) == Some(&1u16.to_le_bytes()) {
+            let legacy: LegacyCheckpoint = codec::unframe(b"SMTFSGRG", 1, MAX_RECORD, bytes)?;
+            let (cleaned_epoch, revision, applied, cleaned, rc, pinned, pending, installed) =
+                legacy;
+            return Ok(Self {
+                cleaned_epoch,
+                revision,
+                applied,
+                cleaned,
+                rc,
+                pinned,
+                pending,
+                installed,
+                mismatched_epochs: vec![],
+            });
+        }
+        codec::unframe(b"SMTFSGRG", 3, MAX_RECORD, bytes)
+    }
+}
 record!(History, b"SMTFSGCH");
 record!(SharedPack, b"SMTFSGCS");
 record!(Deletions, b"SMTFSGCD");

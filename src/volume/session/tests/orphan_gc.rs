@@ -1,5 +1,6 @@
 use super::*;
 use crate::format::gc::{Reservation, ReservedObject};
+use crate::storage::ObjectStore;
 use sha2::{Digest, Sha256};
 
 use crate::storage::namespace::Kind;
@@ -234,6 +235,8 @@ async fn ordinary_commits_during_candidate_reads_do_not_starve_orphan_gc() {
             .await
             .unwrap();
     }
+    // A concurrent probe can also close a newer epoch while marking.
+    v.store.namespace_store().unwrap().tick_epoch().await;
     server.release();
     let report = sweep.await.unwrap().unwrap();
     assert!(!report.deferred);
@@ -380,4 +383,68 @@ async fn background_round_finishes_pending_used_gc_before_sweeping_orphans() {
     .unwrap();
     assert!(!exists(&server, pack) && !exists(&server, log));
     assert!(ns.gc_register().await.unwrap().0.pending.is_none());
+}
+
+#[tokio::test]
+async fn mismatch_preserves_evidence_without_blocking_subsequent_epochs() {
+    let server = Server::new();
+    let (v, _) = server.file_with_single_record_packs(65536).await;
+    let ns = v.store.namespace_store().unwrap();
+    abandoned_batch(&v, &server);
+    let (pack, _, log) = orphan_keys(&v);
+    put(&server, &pack, b"different");
+    ns.tick_epoch().await;
+    let newer = ns.new_pack_id(false).unwrap();
+    let key = ns.pack_name(newer);
+    ns.put_data(&key, vec![1], None).await.unwrap();
+    ns.close_uploads().await;
+    let preview = v.collect_orphans(false).await.unwrap();
+    assert!(preview.more_epochs);
+    assert_eq!(preview.mismatched, 1);
+    assert_eq!(ns.gc_register().await.unwrap().0.cleaned_epoch, 0);
+    let first = v.collect_orphans(true).await.unwrap();
+    assert_eq!(
+        (first.epoch, first.cleaned_epoch, first.more_epochs),
+        (Some(1), 1, true)
+    );
+    assert_eq!(first.mismatched_epochs, [1]);
+    assert!(exists(&server, &pack) && exists(&server, &log));
+    let peer = ns.with_empty_caches();
+    let next = peer.collect_orphans(true, 1000).await.unwrap();
+    assert_eq!((next.epoch, next.cleaned_epoch), (Some(2), 2));
+    assert_eq!(next.mismatched_epochs, [1]);
+    assert!(!exists(&server, &key));
+    assert!(exists(&server, &pack) && exists(&server, &log));
+    // Once the original bytes are restored, retry that epoch and clear G.
+    put(&server, &pack, b"orphan");
+    let retry = peer.collect_orphans(true, 1000).await.unwrap();
+    assert_eq!(retry.epoch, Some(1));
+    assert!(retry.mismatched_epochs.is_empty());
+    let g = ns.gc_register().await.unwrap().0;
+    assert!(g.mismatched_epochs.is_empty());
+    assert_eq!(g.cleaned_epoch, 2);
+    assert!(!exists(&server, &pack) && !exists(&server, &log));
+}
+
+#[tokio::test]
+async fn orphan_backlog_requests_another_burst_and_accepts_already_deleted_members() {
+    let server = Server::new();
+    let (v, _) = server.file_with_single_record_packs(65536).await;
+    let ns = v.store.namespace_store().unwrap();
+    let mut keys = vec![];
+    for _ in 0..10 {
+        let key = ns.pack_name(ns.new_pack_id(false).unwrap());
+        ns.put_data(&key, vec![1], None).await.unwrap();
+        keys.push(key);
+        ns.tick_epoch().await;
+    }
+    ns.tick_epoch().await;
+    // Model a completed deletion queue beating the orphan sweep.
+    server.state.objects.lock().unwrap().remove(&keys[0]);
+    assert!(v.background_orphans().await.unwrap());
+    assert_eq!(ns.gc_register().await.unwrap().0.cleaned_epoch, 8);
+    assert!(exists(&server, &keys[8]));
+    assert!(!v.background_orphans().await.unwrap());
+    assert_eq!(ns.gc_register().await.unwrap().0.cleaned_epoch, 10);
+    assert!(keys.iter().all(|key| !exists(&server, key)));
 }

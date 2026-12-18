@@ -31,16 +31,25 @@ Neither job can infer ownership from age or a successful PUT alone.
    member cannot release the entire log.
 
 R starts with `current_epoch = 1` and `closed_epoch = 0`. A new address uses
-the current epoch. A root CAS can publish a batch spanning both open epochs.
-For example, after rotation to 8 with 6 closed, uploads from 7 and 8 can
-commit together. The next rotation closes 7. Recheck the oldest dependency,
-including the tail of each release job, and the newest grant against the
-CAS base. Resolve an uncertain previous commit before enforcing closure.
+the current epoch. A root CAS can publish a batch spanning any open epochs.
+Recheck the oldest dependency, including the tail of each release job, and
+the newest grant against the CAS base. Resolve an uncertain previous commit
+before enforcing closure.
 
-When the current epoch is at least ten minutes old, the next mutating used or
-orphan scan can advance it by one and close through the previous epoch's
-predecessor. The namespace CAS sets the new start time to the sampled time.
-An overdue scan never skips the grace interval. Dry runs do not rotate.
+A separate mount task checks the current prefix every 60 seconds with LIST,
+stopping at the configured target (default 4,000 log objects). A mutating
+orphan command can also check the count. A root CAS advances allocation
+once at the target after at least 60 seconds, or after an hour regardless
+of count. A used-object scan only checks time. Losing writers reread R and G.
+There is no shared counter or extra request on the upload path.
+
+R stores allocation end times for `closed_epoch + 1 .. current_epoch`
+(exclusive upper bound). Each maintenance pass closes the oldest consecutive
+epochs that have had at least two hours of grace, including on passes that
+issue no new epoch. At most 120 timestamps are needed. A delayed pass gives
+the newly retired epoch its own full grace period. A v14 root with a previous
+open epoch uses the current epoch's start time for that retirement. Dry runs
+do not advance either boundary.
 An exclusive offline sweep closes all prior epochs before removing their logs.
 
 A writer that wins first is reflected in the root GC must read.
@@ -178,7 +187,7 @@ and publication, without promising indefinite reader lifetime.
 
 Capture R after epoch closure. Defer under a scan or pending queue. List
 reservations and authenticate the epoch group before reading any log. Before
-deletion verify that the closed epoch and GC revision are unchanged.
+deletion verify that closure has not moved backwards and the GC revision is unchanged.
 Ordinary commits can advance the namespace ETag. The epoch fence prevents
 new first publications of expired keys. Later sharing requires an existing
 positive source that was already protected at capture. An active scan or
@@ -229,19 +238,26 @@ keeps conflicting claims about one physical key together. Finish all LIST
 pages and verify collisions before issuing any DELETE. Advance G by CAS only
 after handing off the entire epoch. An empty epoch can advance too.
 
-Once caught up, a discovery pass lists reservation names, selects one closed
-cohort with a randomized starting point, then reads its complete prefix.
-Background GC also runs discovery every sixteenth processed epoch and on
-a mismatch, excluding the cohort just checked. Out-of-order cleanup never
-jumps the contiguous watermark. A delayed log can therefore be reclaimed
-after its original pass. A mismatch keeps the affected log and blocks
-watermark advancement across that cohort until resolved.
+If bytes disagree with the reservation, keep those bytes and their original
+authenticated log. A single G CAS publishes the contiguous sweep watermark
+and the sorted `mismatched_epochs` list. A successful retry removes its entry,
+including when a prior attempt deleted the last log but lost the CAS. G
+indexes up to 4,096 exceptional epochs. On overflow the CLI warns and the
+remaining logs stay discoverable by LIST.
 
-With one batch per second, a 600-second rotation and 1,000 entries per
-LIST page, a typical closing epoch costs one LIST and 600 reservation GETs,
-plus candidate checks, ownership reads and deletes. Delayed rotations can
-increase the count. The default 1,000,000-member limit must cover a single
-cohort. A sustained 1,667 members per second for ten minutes exceeds it.
+Once caught up, discovery lists reservation names at or below the watermark,
+prioritizing late logs before recorded mismatches. Background GC also runs
+discovery every sixteenth processed epoch during catch-up. Out-of-order
+rechecks never move the contiguous watermark forward. The used-object
+collector can delete closed dead members before the orphan sweep. Absence
+is safe to process. An active scan or pending deletion queue defers the sweep.
+
+At 1,000 names per LIST page the default target takes at most four full
+pages per count probe. No reservation GET is needed to count. A subsequent
+sweep of 4,000 logs takes four full LIST pages and 4,000 reservation GETs,
+plus candidate checks, ownership reads and deletes. At 128 members per log
+this is 512,000 members. Allow headroom for overshoot within the hard
+member budget (default 1,000,000 on new volumes).
 
 ### Local MinIO measurements
 

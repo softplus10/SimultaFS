@@ -3,7 +3,12 @@
 The current protocol requires header v17 and namespace v14. Volumes on
 earlier headers require a fresh format. For an existing v17 volume with
 radix RC pages, see [checkpoint conversion](#upgrading-an-existing-radix-checkpoint).
-Inode v16, file-index v5 and snapshot catalog v4 are unchanged.
+Upgrade all clients and collectors before the first write. Namespace envelopes
+and tree pages stay at v14. A write of R upgrades its inner record from v14
+to v15. G uses v1 without exceptions and v3 when mismatches are recorded.
+A nondefault rotation target uses protected configuration v18 inside header
+v17. Older clients reject these new frames. Inode v16, file-index v5 and
+snapshot catalog v4 are unchanged.
 
 ## Running the two collectors
 
@@ -23,25 +28,42 @@ simultafs gc --prefix test/ --password-file /private/password --orphans
   The CLI checks one nonempty closed epoch per call, oldest outstanding first.
   It probes up to eight consecutive prefixes to cross empty epochs. Rerun
   with `--delete` while additional epochs remain. Reports do not advance
-  progress. Background passes handle up to eight regular batches per poll
-  and check for late logs periodically. Once caught up, the collector lists
-  reservation names to rediscover late logs, even below the watermark.
-  The member limit must cover one full cohort.
+  progress. A mismatch preserves the object and its authenticated log. The
+  CLI prints the affected epochs. G tracks these separately so the next
+  batch can proceed. Once caught up, the collector lists reservation names
+  to find late logs and retries outstanding mismatches.
 
 Mounts poll every 300 seconds by default with up to 10% jitter capped at
 30 seconds. They run used-object GC first, followed by orphan GC on success.
 Only committed remote state participates. A shared last-collection timestamp
-suppresses redundant polls. Use `format --gc-interval-seconds N
---gc-retention-seconds N --gc-max-objects N` to set the encrypted policy.
-An interval of zero disables automatic collection. Default retention is 24
-hours. The upload clock is independent of the poll interval. Either collector
-can rotate the epoch when it is at least ten minutes old. A delayed scan advances
-at most one step. Newly issued IDs use `current_epoch`. A first publication
-can include uploads from any epoch in `(closed_epoch, current_epoch]`. The
-previous epoch remains open for a full interval after rotation. WAL
-publication reserves at flush. Inspect policy with `inspect --verify`. To change policy stop all mounts and collectors,
-run `set-gc-policy --offline` with the selected `--interval-seconds`,
-`--retention-seconds` or `--max-objects`, and remount.
+suppresses redundant polls. Each burst processes up to eight regular orphan
+batches. A remaining backlog schedules an orphan-only burst after 500 ms,
+keeping the next regular GC deadline. Orphan cleanup can lag behind dead
+object deletion. A later pass accepts an absent member and releases the log
+once all its members have been accounted for.
+
+Use `format --gc-interval-seconds N --gc-retention-seconds N --gc-max-objects N
+--gc-target-objects N` to set the encrypted policy. Zero interval disables
+both automatic collection and epoch probes. Default retention is 24 hours.
+Inspect policy with `inspect --verify`. To change policy stop all mounts and
+collectors, run `set-gc-policy --offline` with the selected `--interval-seconds`,
+`--retention-seconds`, `--max-objects` or `--target-objects`, and remount.
+
+Every minute a mounted collector checks the current epoch's reservation
+prefix using LIST. Allocation rotates near 4,000 log objects by default or
+when an hour has elapsed, whichever is observed first. Manual
+`gc --orphans --delete` can perform the same check. Used-object GC checks
+only the clock. Delayed maintenance advances at most one epoch per check.
+New IDs use `current_epoch`. Old uploads can still publish for two hours
+after their epoch stops allocating. Closure is independent of later rotations.
+A commit can span any epochs in `(closed_epoch, current_epoch]`. WAL
+publication reserves at flush.
+
+The target counts **logs**. One log holds up to 128 members. Concurrent
+writers, delayed checks and late uploads can exceed the target. The hard
+`--gc-max-objects` limit must cover all members of a single closed epoch.
+An oversized epoch still stops cleanup before deletion. Raise the hard
+limit offline to process existing oversized epochs.
 
 The object budget is a positive `u64`. Each collector checks that its host
 can represent the configured budget before scanning. A higher budget permits
