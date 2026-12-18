@@ -616,20 +616,19 @@ impl Volume {
     ) -> Result<GcStep> {
         let namespace = self.store.namespace_store().ok_or(Error::Invalid)?;
         let view = self.view(namespace.frozen(root.tree.clone().ok_or(Error::Invalid)?));
-        let history = namespace.gc_history(root, options.max_objects).await?;
         use gc::Identity;
-        let clock = now()?;
-        // Only consume an expired prefix, even if writer clocks run backwards.
-        let cutoff = history
-            .iter()
-            .rev()
-            .find(|(_, h)| h.retired_at.saturating_add(options.retention.as_secs()) > clock)
-            .map_or(root.generation, |(_, h)| h.generation);
-        let retained = (root.generation - cutoff) as usize;
-        let (suffix, prefix) = history.split_at(retained);
+        let window = namespace
+            .gc_window(
+                root,
+                options.max_objects,
+                now()?,
+                options.retention.as_secs(),
+            )
+            .await?;
+        let prefix = &window.prefix;
         *report = OnlineGcReport {
-            history_records: history.len(),
-            retained_roots: retained,
+            history_records: window.total,
+            retained_roots: window.total - prefix.len(),
             expired_roots: prefix.len(),
             resumed_deletions: report.resumed_deletions,
             deleted_objects: report.deleted_objects,
@@ -638,13 +637,22 @@ impl Volume {
         };
         if prefix.is_empty() {
             if options.delete {
-                namespace.gc_finish_idle(root).await?;
+                namespace
+                    .gc_finish_indexed(root, &window.additions, options.max_objects)
+                    .await?;
             }
             return Ok(GcStep::Done);
         }
         let mut index = namespace
-            .gc_fold_prefix(root, &history, cutoff, options.max_objects, false)
+            .gc_fold_prefix(
+                &window.boundary,
+                prefix,
+                window.boundary.generation,
+                options.max_objects,
+                false,
+            )
             .await?;
+        index.delta_additions = window.additions;
         let catalog = view.read_snapshot_catalog().await?;
         // Count snapshot IDs, including duplicate source generations. Retired
         // snapshots still protect their bytes until the drop itself expires.
@@ -653,11 +661,7 @@ impl Volume {
             .snapshots
             .iter()
             .map(|s| s.generation)
-            .chain(
-                suffix
-                    .iter()
-                    .flat_map(|(_, h)| h.retired_snapshots.iter().copied()),
-            )
+            .chain(window.pins)
             .collect();
         let mut drops: Vec<_> = prefix
             .iter()

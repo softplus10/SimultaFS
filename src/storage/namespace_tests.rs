@@ -2432,3 +2432,58 @@ async fn rc_pinned_child_becomes_root_without_changing_its_reservation() {
     assert!(objects.contains_key(&key));
     assert!(!objects.contains_key(&ns.gc_key("rc", &old)));
 }
+
+#[tokio::test]
+async fn delta_index_skips_retained_history_and_joins_a_new_winning_tail() {
+    let (memory, ns) = setup().await;
+    for i in 0..140 {
+        ns.put(&format!("unit/k{i}"), vec![1], None).await.unwrap();
+    }
+    let capture = ns.gc_begin().await.unwrap();
+    let window = ns.gc_window(&capture, 1000, 0, 1).await.unwrap();
+    assert_eq!(window.additions.len(), 140);
+    assert!(window.prefix.is_empty());
+    ns.gc_finish_indexed(&capture, &window.additions, 1000)
+        .await
+        .unwrap();
+    let first = ns.gc_register().await.unwrap().0.delta.unwrap();
+    assert!(first.height > 0);
+    ns.put("unit/tail", vec![2], None).await.unwrap();
+    let capture = ns.gc_begin().await.unwrap();
+    let before = memory.gets.load(Ordering::Relaxed);
+    let window = ns.gc_window(&capture, 1000, 0, 1).await.unwrap();
+    assert_eq!(window.total, 141);
+    assert_eq!(window.additions.len(), 1);
+    assert!(memory.gets.load(Ordering::Relaxed) - before <= 4);
+    assert!(ns.gc_window(&capture, 140, 0, 1).await.is_err());
+    let history = ns.gc_history(&capture, 1000).await.unwrap();
+    let mut partial = ns
+        .gc_fold_prefix(&capture, &history, 75, 1000, false)
+        .await
+        .unwrap();
+    partial.delta_additions = window.additions;
+    assert!(
+        ns.gc_install(&capture, &partial, &Default::default())
+            .await
+            .unwrap()
+    );
+    ns.gc_resume(1000).await.unwrap();
+    let remaining = ns.gc_register().await.unwrap().0.delta.unwrap();
+    assert_eq!((remaining.first, remaining.last), (75, 140));
+    let capture = ns.gc_begin().await.unwrap();
+    let all = ns.gc_window(&capture, 1000, u64::MAX, 0).await.unwrap();
+    let linked = ns.gc_history(&capture, 1000).await.unwrap();
+    assert!(
+        all.prefix
+            .iter()
+            .map(|p| &p.0)
+            .eq(linked.iter().map(|p| &p.0))
+    );
+    let index = ns.gc_fold(&capture, &all.prefix, 1000).await.unwrap();
+    assert!(
+        ns.gc_install(&capture, &index, &Default::default())
+            .await
+            .unwrap()
+    );
+    assert!(ns.gc_register().await.unwrap().0.delta.is_none());
+}

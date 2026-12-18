@@ -89,6 +89,8 @@ impl PageCache {
 mod object_name;
 pub(crate) use object_name::{Kind, pack_epoch};
 type Prepared = crate::btree::Prepared<tree::Metadata>;
+#[path = "delta_index.rs"]
+mod delta_index;
 #[path = "online_gc.rs"]
 mod online_gc;
 #[path = "rc.rs"]
