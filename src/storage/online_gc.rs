@@ -325,10 +325,25 @@ impl NamespaceStore {
         limit: usize,
     ) -> Result<Vec<(Reference, History)>> {
         let mut records = Vec::new();
+        self.gc_visit_history(root, limit, |r, h| records.push((r, h)))
+            .await?;
+        Ok(records)
+    }
+
+    /// Verify the complete chain even if the consumer only retains a window.
+    pub(crate) async fn gc_visit_history(
+        &self,
+        root: &Root,
+        limit: usize,
+        mut visit: impl FnMut(Reference, History) + Send,
+    ) -> Result<()> {
         let mut seen = BTreeSet::new();
         let (gc, _) = self.gc_register().await?;
         if gc.applied > root.gc.floor {
             return Err("GC applied beyond floor".into());
+        }
+        if root.generation.saturating_sub(gc.applied) > limit as u64 {
+            return Err("GC history limit/cycle".into());
         }
         let mut work = 0_usize;
         let mut next = root.gc.history.clone();
@@ -336,7 +351,7 @@ impl NamespaceStore {
         // The last previous pointer can name an already deleted delta.
         while upper > gc.applied {
             let reference = next.ok_or("missing GC delta suffix")?;
-            if records.len() >= limit || !seen.insert((reference.epoch, reference.id)) {
+            if !seen.insert((reference.epoch, reference.id)) {
                 return Err("GC history limit/cycle".into());
             }
             let record = History::decode(&self.get_gc("history", &reference).await?)?;
@@ -353,9 +368,9 @@ impl NamespaceStore {
             }
             upper = record.generation;
             next = record.previous.clone();
-            records.push((reference, record));
+            visit(reference, record);
         }
-        Ok(records)
+        Ok(())
     }
     pub(crate) async fn gc_install(
         &self,
@@ -425,19 +440,34 @@ impl NamespaceStore {
         self.finish_scan(&gc).await?;
         Ok(true)
     }
+    #[cfg(test)]
     pub(crate) async fn gc_resume(&self, limit: usize) -> Result<usize> {
+        Ok(self.gc_resume_batch(limit, limit).await?.0)
+    }
+
+    /// Validate the whole manifest before deleting a prefix. Only the G CAS
+    /// acknowledges progress. A crash before that point replays the same keys.
+    pub(crate) async fn gc_resume_batch(
+        &self,
+        limit: usize,
+        budget: usize,
+    ) -> Result<(usize, bool)> {
+        if budget == 0 {
+            return Err("empty deletion batch".into());
+        }
         let (mut gc, etag) = self.gc_register().await?;
         self.finish_scan(&gc).await?;
         let Some(head) = gc.pending.take() else {
-            return Ok(0);
+            return Ok((0, false));
         };
         let closed_epoch = self.gc_root().await?.0.gc.closed_epoch;
         let mut next = Some(head.clone());
-        let mut manifests = Vec::new();
+        let mut all = BTreeSet::new();
+        let mut remainder = None;
         let mut seen = BTreeSet::new();
         let mut keys = BTreeSet::new();
         while let Some(reference) = next {
-            if manifests.len() >= limit || !seen.insert((reference.epoch, reference.id)) {
+            if seen.len() >= limit || !seen.insert((reference.epoch, reference.id)) {
                 return Err("GC manifest limit/cycle".into());
             }
             let bytes = match self.get_gc("deletions", &reference).await {
@@ -446,22 +476,39 @@ impl NamespaceStore {
                     // Only the winner clears pending and frees manifest pages.
                     // A missing page in the current manifest is still fatal.
                     if self.gc_register().await?.0.pending.as_ref() != Some(&head) {
-                        return Ok(0);
+                        return Ok((0, true));
                     }
                     return Err(e);
                 }
             };
             let record = gc::Deletions::decode(&bytes)?;
-            for key in record.keys {
-                if self.retirement_epoch(&key).is_none_or(|e| e > closed_epoch)
-                    || !keys.insert(key)
-                    || keys.len() > limit
+            if record.keys.is_empty() || record.keys.len() > 256 {
+                return Err("GC invalid deletion page".into());
+            }
+            let take = record.keys.len().min(budget - keys.len());
+            for key in &record.keys {
+                if self.retirement_epoch(key).is_none_or(|e| e > closed_epoch)
+                    || !all.insert(key.clone())
+                    || all.len() > limit
                 {
                     return Err("GC invalid deletion manifest".into());
                 }
             }
+            if take > 0 {
+                keys.extend(record.keys[..take].iter().cloned());
+                gc.pending = record.next.clone();
+                if take < record.keys.len() {
+                    remainder = Some(gc::Deletions {
+                        keys: record.keys[take..].to_vec(),
+                        next: record.next.clone(),
+                    });
+                }
+            }
             next = record.next;
-            manifests.push(self.gc_key("deletions", &reference));
+        }
+        drop(all);
+        if let Some(rest) = remainder {
+            gc.pending = Some(self.put_gc("deletions", rest.encode()?).await?);
         }
         // The durable fence and manifest are installed before the first DELETE.
         // Unique immutable names cannot be republished after this fence.
@@ -477,7 +524,7 @@ impl NamespaceStore {
             // before reading G and never rebase a deletion onto a new binding.
             tx.require_unchanged_root();
             if self.gc_register().await?.0.pending.as_ref() != Some(&head) {
-                return Ok(0);
+                return Ok((0, true));
             }
             for key in chunk {
                 if let Some(object) = tx
@@ -505,15 +552,17 @@ impl NamespaceStore {
         while let Some(result) = jobs.join_next().await {
             result??;
         }
-        gc.cleaned = gc.applied;
+        let more = gc.pending.is_some();
+        if !more {
+            gc.cleaned = gc.applied;
+        }
         if !self.replace_gc(gc, Some(&etag)).await? {
-            return Ok(0);
+            return Ok((0, true));
         }
         self.gc_forget_seals(&keys).await;
         // Manifest pages can still be in the open epoch. Their reservations
         // take responsibility until that epoch has been closed by R.
-        drop(manifests);
-        Ok(keys.len())
+        Ok((keys.len(), more))
     }
     /// Remove terminal fences only after the manifest or the reservation
     /// sweep confirms physical retirement. A cleanup failure retains a small

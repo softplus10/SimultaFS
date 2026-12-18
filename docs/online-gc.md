@@ -145,3 +145,32 @@ and durable visibility at the endpoint acknowledging each write. Gateway
 writeback may acknowledge the local cache before remote persistence. These
 checks add no remote flush guarantee. Bucket version history and unfinished
 multipart uploads remain outside the collector.
+
+## Online batch budgets
+
+`gc --online` plans one batch. Pass `--delete` to apply it. The CLI accepts
+`--batch-generations`, `--batch-deletes` and `--batch-seconds`. Defaults are
+1,024 expired generations, 16,384 queued keys and 300 seconds. The library's
+`GcBatch` also sets a 32 MiB encoded history window and 64 release pages.
+These are local scheduling choices. The encrypted `--gc-max-objects` policy
+remains a hard validation limit. Invalid data, failed IO and hard-limit
+violations still fail collection.
+
+- `Complete` means no follow-up was requested by this scan.
+- `MoreWork` means run another batch. Mounts retry after 250–499 ms of
+  jitter without waiting for the regular poll. Manual callers can rerun the
+  same command. A preview is read-only and repeats the same prefix.
+- `Deferred` means repeated contention prevented completion. Retry later.
+
+A history window keeps the oldest contiguous eligible prefix, the boundary
+tree and snapshot drops from the remainder. One large generation can exceed
+the byte target to allow progress. The time target is checked at safe
+boundaries, so a slow scan or an atomic operation can overrun it. Validation
+still walks the linked history and checks the entire pending manifest. The
+byte target excludes cycle detection, snapshot pins and RC working memory.
+
+G.applied advances only when the RC roots and deletion queue are durable.
+A partial deletion batch replaces the head with the remaining suffix, copying
+at most one partly consumed manifest page. G.cleaned advances only after
+the last key. A crash before acknowledgment can repeat idempotent deletes.
+No new wire records are needed.

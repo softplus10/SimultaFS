@@ -1187,3 +1187,62 @@ async fn expired_pack_replacement_failure_stays_latched_until_explicit_retry() {
     file.commit().await.unwrap();
     assert_eq!(data(&v, &server, file.base.body.id).await, vec![5; 8192]);
 }
+
+#[tokio::test]
+async fn small_gc_batches_make_progress_without_relaxing_inventory_limits() {
+    use crate::volume::{GcBatch, GcStatus};
+    let server = Server::new();
+    let v = volume(&server).await;
+    let ns = v.store.namespace_store().unwrap();
+    let id = v.create(v.root, "batch", FILE).await.unwrap().body.id;
+    for i in 1..=4 {
+        write(&v, &server, id, i).await;
+    }
+    ns.close_uploads().await;
+    let batch = GcBatch {
+        generations: 1,
+        deletions: 1,
+        history_bytes: 1,
+        ..Default::default()
+    };
+    let original = ns.gc_register().await.unwrap().0;
+    let preview = v.collect_garbage_online_batch(false, batch).await.unwrap();
+    assert_eq!(preview.status, GcStatus::MoreWork);
+    assert_eq!(preview.expired_roots, 1);
+    assert_eq!(
+        original.revision,
+        ns.gc_register().await.unwrap().0.revision
+    );
+    assert!(
+        v.run_online_batch(
+            OnlineGcOptions {
+                max_objects: 1,
+                delete: false,
+                ..options()
+            },
+            batch
+        )
+        .await
+        .is_err()
+    );
+    let mut previous = original.applied;
+    let mut resumed = false;
+    for _ in 0..128 {
+        let report = v.collect_garbage_online_batch(true, batch).await.unwrap();
+        assert!(report.resumed_deletions + report.deleted_objects <= 1);
+        resumed |= report.resumed_deletions > 0;
+        let gc = ns.gc_register().await.unwrap().0;
+        assert!(gc.applied >= previous && gc.applied <= previous + 1);
+        previous = gc.applied;
+        if report.status == GcStatus::Complete {
+            assert!(resumed);
+            assert!(gc.pending.is_none());
+            assert_eq!(gc.cleaned, gc.applied);
+            assert_eq!(gc.applied, ns.gc_root().await.unwrap().0.generation);
+            assert_eq!(data(&v, &server, id).await, vec![4; 8192]);
+            return;
+        }
+        assert_eq!(report.status, GcStatus::MoreWork);
+    }
+    panic!("bounded online GC did not finish");
+}

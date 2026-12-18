@@ -30,19 +30,23 @@ impl Volume {
         let completed = Arc::new(AtomicU64::new(0));
         let counter = completed.clone();
         let task = tokio::spawn(async move {
+            let mut follow_up = false;
             loop {
                 // Spread simultaneous mounts over up to 10% of the interval.
                 let jitter = u32::from_le_bytes(crypto::random_array().unwrap_or_default());
                 let window = (interval.as_millis() / 10).min(30_000) as u64;
-                tokio::time::sleep(
-                    interval + Duration::from_millis(u64::from(jitter) % (window + 1)),
-                )
-                .await;
+                let delay = if follow_up {
+                    Duration::from_millis(250 + u64::from(jitter) % 250)
+                } else {
+                    interval + Duration::from_millis(u64::from(jitter) % (window + 1))
+                };
+                tokio::time::sleep(delay).await;
                 let Some(volume) = weak.upgrade() else { break };
                 let Some(namespace) = volume.store.namespace_store() else {
                     break;
                 };
-                if let Ok((root, _)) = namespace.gc_root().await
+                if !follow_up
+                    && let Ok((root, _)) = namespace.gc_root().await
                     && let Ok((gc, _)) = namespace.gc_register().await
                     && gc.pending.is_none()
                     && root.gc.scanning.is_none()
@@ -58,10 +62,19 @@ impl Volume {
                 view.commits = Arc::new(Mutex::new(None));
                 view.journal = Arc::new(Mutex::new(None));
                 drop(volume);
+                follow_up = false;
                 let result = view.collect_garbage_online(true).await;
                 match result {
                     Ok(report) => {
                         log::debug!("background online GC: {report:?}");
+                        match report.status {
+                            GcStatus::MoreWork => {
+                                follow_up = true;
+                                continue;
+                            }
+                            GcStatus::Deferred => continue,
+                            GcStatus::Complete => {}
+                        }
                         match view.collect_orphans(true).await {
                             Ok(orphans) => log::debug!("background orphan GC: {orphans:?}"),
                             Err(e) => log::warn!("background orphan GC deferred: {e}"),
