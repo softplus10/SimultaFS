@@ -251,7 +251,9 @@ impl GcRoot {
     }
     pub fn decode(bytes: &[u8]) -> Result<Self, FormatError> {
         if bytes.get(8..10) == Some(&1u16.to_le_bytes()) {
-            let (cleaned_epoch,revision,applied,cleaned,rc,pinned,pending,installed):Legacy=codec::unframe(b"SMTFSGRG",1,MAX_RECORD,bytes)?;
+            let legacy: Legacy = codec::unframe(b"SMTFSGRG", 1, MAX_RECORD, bytes)?;
+            let (cleaned_epoch, revision, applied, cleaned, rc, pinned, pending, installed) =
+                legacy;
             return Ok(Self {
                 cleaned_epoch,
                 revision,

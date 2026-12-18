@@ -267,6 +267,16 @@ impl NamespaceStore {
         keys: &mut BTreeSet<String>,
         limit: usize,
     ) -> Result<()> {
+        self.collect_delta_pages(child, keys, limit, true).await
+    }
+
+    async fn collect_delta_pages(
+        &self,
+        child: &Child,
+        keys: &mut BTreeSet<String>,
+        limit: usize,
+        verify_leaves: bool,
+    ) -> Result<()> {
         let store = Adapter(self);
         let mut cursor = Engine::new(&store).scan(Input::child(child.clone(), child.height));
         while cursor
@@ -276,7 +286,9 @@ impl NamespaceStore {
                 {
                     return Err("delta page cycle/limit".into());
                 }
-                Ok(true)
+                // A detached leaf has no descendants. Its authenticated parent
+                // (or G for a leaf root) already supplied the retirement key.
+                Ok(verify_leaves || !matches!(i.expected, Some((_, 0))))
             })
             .await?
             .is_some()
@@ -310,7 +322,8 @@ impl NamespaceStore {
                 .await?;
             keys.extend(removed.finished.retired.into_iter().map(name));
             for sub in removed.detached {
-                self.mark_delta(&sub.child, keys, limit).await?;
+                self.collect_delta_pages(&sub.child, keys, limit, false)
+                    .await?;
             }
             current = removed.finished.root.map(|r| r.child);
         }
