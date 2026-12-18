@@ -264,7 +264,7 @@ impl NamespaceStore {
             // after the collector captures its deletion inputs.
             root.gc.floor = root.generation;
             let reference = self.put_gc("scans", root.encode()?).await?;
-            root.gc.rotate_if_due(now()?)?;
+            root.gc.maintain(now()?, false)?;
             root.gc.scanning = Some(reference);
             if self
                 .replace_register(&Snapshot { root: old, etag }, &root)

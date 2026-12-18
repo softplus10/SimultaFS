@@ -94,12 +94,17 @@ fn gc_policy_is_required_and_validated_on_both_codec_paths() {
         interval_seconds: 300,
         retention_seconds: 172800,
         max_objects: 42,
+        target_objects: 11,
     };
     assert_eq!(
         ProtectedConfig::decode(&value.encode().unwrap()).unwrap(),
         value
     );
     for policy in [
+        GcPolicy {
+            target_objects: 0,
+            ..value.gc
+        },
         GcPolicy {
             max_objects: 0,
             ..value.gc
@@ -111,7 +116,9 @@ fn gc_policy_is_required_and_validated_on_both_codec_paths() {
     ] {
         value.gc = policy;
         assert!(value.encode().is_err());
-        assert!(ProtectedConfig::decode(&unchecked_frame(b"SMTFSCFG", &value)).is_err());
+        let mut bytes = unchecked_frame(b"SMTFSCFG", &value);
+        bytes[8..10].copy_from_slice(&18_u16.to_le_bytes());
+        assert!(ProtectedConfig::decode(&bytes).is_err());
     }
     assert_eq!(
         Header::decode(&golden(include_str!("fixtures/header-v11.hex"))),
@@ -522,12 +529,22 @@ fn rejects_header_v10_before_opening_larger_embedded_revisions() {
 fn gc_policy_reads_the_old_u32_wire_encoding_and_roundtrips_u64() {
     let mut policy = GcPolicy::DEFAULT;
     for old in [1_u32, 127, 128, 1_000_000, u32::MAX] {
-        let bytes =
-            postcard::to_allocvec(&(policy.interval_seconds, policy.retention_seconds, old))
-                .unwrap();
+        let mut value = config();
+        let bytes = unchecked_frame(
+            b"SMTFSCFG",
+            &(
+                value.root_inode,
+                &value.naming,
+                policy.interval_seconds,
+                policy.retention_seconds,
+                old,
+                &value.extensions,
+            ),
+        );
         policy.max_objects = old.into();
-        assert_eq!(postcard::from_bytes::<GcPolicy>(&bytes).unwrap(), policy);
-        assert_eq!(postcard::to_allocvec(&policy).unwrap(), bytes);
+        value.gc = policy;
+        assert_eq!(ProtectedConfig::decode(&bytes).unwrap(), value);
+        assert_eq!(value.encode().unwrap(), bytes);
     }
     let mut value = config();
     value.gc.max_objects = u64::MAX;

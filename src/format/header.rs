@@ -99,15 +99,18 @@ pub struct GcPolicy {
     pub interval_seconds: u64,
     pub retention_seconds: u64,
     pub max_objects: u64,
+    /// Soft target for reservation log objects under the allocating prefix.
+    pub target_objects: u64,
 }
 impl GcPolicy {
     pub const DEFAULT: Self = Self {
         interval_seconds: 300,
         retention_seconds: 86_400,
         max_objects: super::gc::DEFAULT_MAX_OBJECTS,
+        target_objects: 4000,
     };
     pub fn validate(self) -> Result<()> {
-        if self.max_objects == 0 {
+        if self.max_objects == 0 || self.target_objects == 0 {
             return Err(FormatError::Invalid("GC object budget"));
         }
         // A fixed bound keeps monotonic scheduler deadlines representable.
@@ -126,10 +129,10 @@ impl Default for GcPolicy {
 /// Plaintext to encrypt into the protected region; never upload it directly.
 /// The root inode will carry its own wrapped inode key.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ProtectedConfig {
+pub struct ConfigRecord<P> {
     pub root_inode: [u8; 16],
     pub naming: NamingConfig,
-    pub gc: GcPolicy,
+    pub gc: P,
     #[serde(deserialize_with = "bounded::<_, _, MAX_EXTENSIONS>")]
     pub extensions: Vec<Extension>,
 }
@@ -303,6 +306,7 @@ impl Header {
         )
     }
 }
+pub type ProtectedConfig = ConfigRecord<GcPolicy>;
 impl ProtectedConfig {
     fn validate(&self) -> Result<()> {
         self.naming.algorithm.validate()?;
@@ -311,11 +315,40 @@ impl ProtectedConfig {
     }
     pub fn encode(&self) -> Result<Vec<u8>> {
         self.validate()?;
-        frame(CONFIG_MAGIC, self)
+        if self.gc.target_objects == GcPolicy::DEFAULT.target_objects {
+            return frame(
+                CONFIG_MAGIC,
+                &(
+                    self.root_inode,
+                    &self.naming,
+                    self.gc.interval_seconds,
+                    self.gc.retention_seconds,
+                    self.gc.max_objects,
+                    &self.extensions,
+                ),
+            );
+        }
+        super::codec::frame(CONFIG_MAGIC, 18, MAX_SIZE, self)
     }
     /// Use only after authenticating/decrypting the protected region.
     pub fn decode(plaintext: &[u8]) -> Result<Self> {
-        let config: Self = unframe(CONFIG_MAGIC, plaintext)?;
+        let config: Self = if plaintext.get(8..10) == Some(&VERSION.to_le_bytes()) {
+            let old: ConfigRecord<(u64, u64, u64)> = unframe(CONFIG_MAGIC, plaintext)?;
+            let (interval_seconds, retention_seconds, max_objects) = old.gc;
+            Self {
+                root_inode: old.root_inode,
+                naming: old.naming,
+                gc: GcPolicy {
+                    interval_seconds,
+                    retention_seconds,
+                    max_objects,
+                    ..Default::default()
+                },
+                extensions: old.extensions,
+            }
+        } else {
+            super::codec::unframe(CONFIG_MAGIC, 18, MAX_SIZE, plaintext)?
+        };
         config.validate()?;
         Ok(config)
     }

@@ -497,7 +497,8 @@ impl Volume {
                 kdf::Purpose::Namespace,
             )?,
             header.protected.algorithm.clone(),
-        );
+        )
+        .with_epoch_target(unlocked.config.gc.target_objects);
         namespace.initialize().await?;
         let store: Arc<dyn ObjectStore> = Arc::new(namespace);
         let volume = Arc::new(Self {
@@ -577,7 +578,8 @@ impl Volume {
                 kdf::Purpose::Namespace,
             )?,
             header.protected.algorithm.clone(),
-        );
+        )
+        .with_epoch_target(unlocked.config.gc.target_objects);
 
         let store: Arc<dyn ObjectStore> = Arc::new(namespace);
         let volume = Arc::new(Self {

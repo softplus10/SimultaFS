@@ -666,6 +666,7 @@ async fn background_gc_collects_without_a_manual_command() {
         interval_seconds: 1,
         retention_seconds: 0,
         max_objects: 10_000,
+        ..Default::default()
     };
     let v = volume_with_gc_policy(&server, gc).await;
     let reopened = Volume::open(

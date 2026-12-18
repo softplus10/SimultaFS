@@ -415,6 +415,8 @@ mod tests {
             "600",
             "--gc-retention-seconds",
             "172800",
+            "--gc-target-objects",
+            "1234",
             "--gc-max-objects",
             "5000000000",
         ];
@@ -463,6 +465,7 @@ mod tests {
             vec!["--max-objects", "200000"],
             vec!["--offline"],
             vec!["--offline", "--max-objects", "0"],
+            vec!["--offline", "--target-objects", "0"],
             vec!["--offline", "--interval-seconds", "4294967296"],
         ] {
             assert!(Cli::try_parse_from(command.into_iter().chain(flags)).is_err());
@@ -476,6 +479,8 @@ mod tests {
                 "0",
                 "--retention-seconds",
                 "172800",
+                "--target-objects",
+                "1000",
             ]))
             .is_ok()
         );

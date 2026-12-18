@@ -5,6 +5,7 @@ use std::time::Duration;
 
 pub struct BackgroundGc {
     task: tokio::task::JoinHandle<()>,
+    probe: tokio::task::JoinHandle<()>,
     completed: Arc<AtomicU64>,
 }
 impl BackgroundGc {
@@ -15,6 +16,7 @@ impl BackgroundGc {
 impl Drop for BackgroundGc {
     fn drop(&mut self) {
         self.task.abort();
+        self.probe.abort();
     }
 }
 impl Volume {
@@ -27,22 +29,54 @@ impl Volume {
             return Err(Error::Invalid);
         }
         let weak = Arc::downgrade(self);
+        let mut probes = self
+            .store
+            .namespace_store()
+            .ok_or(Error::Invalid)?
+            .reservation_probes();
+        let probe = tokio::spawn(async move {
+            while probes.changed().await.is_ok() {
+                let Some(ns) = weak.upgrade().and_then(|v| v.store.namespace_store()) else {
+                    break;
+                };
+                let result: Result<()> = async {
+                    ns.probe_epoch(super::online_gc::now()?).await?;
+                    Ok(())
+                }
+                .await;
+                if let Err(e) = result {
+                    log::warn!("reservation epoch check deferred: {e}");
+                }
+            }
+        });
+        let weak = Arc::downgrade(self);
         let completed = Arc::new(AtomicU64::new(0));
         let counter = completed.clone();
         let task = tokio::spawn(async move {
+            let mut catch_up = false;
+            let mut deadline = tokio::time::Instant::now();
             loop {
-                // Spread simultaneous mounts over up to 10% of the interval.
-                let jitter = u32::from_le_bytes(crypto::random_array().unwrap_or_default());
-                let window = (interval.as_millis() / 10).min(30_000) as u64;
-                tokio::time::sleep(
-                    interval + Duration::from_millis(u64::from(jitter) % (window + 1)),
-                )
-                .await;
+                if !catch_up {
+                    let jitter = u32::from_le_bytes(crypto::random_array().unwrap_or_default());
+                    let window = (interval.as_millis() / 10).min(30_000) as u64;
+                    deadline = tokio::time::Instant::now()
+                        + interval
+                        + Duration::from_millis(u64::from(jitter) % (window + 1));
+                }
+                let wake = if catch_up {
+                    deadline.min(tokio::time::Instant::now() + Duration::from_millis(500))
+                } else {
+                    deadline
+                };
+                tokio::time::sleep_until(wake).await;
+                let orphan_only = tokio::time::Instant::now() < deadline;
+                catch_up = false;
                 let Some(volume) = weak.upgrade() else { break };
                 let Some(namespace) = volume.store.namespace_store() else {
                     break;
                 };
-                if let Ok((root, _)) = namespace.gc_root().await
+                if !orphan_only
+                    && let Ok((root, _)) = namespace.gc_root().await
                     && let Ok((gc, _)) = namespace.gc_register().await
                     && gc.pending.is_none()
                     && root.gc.scanning.is_none()
@@ -58,20 +92,28 @@ impl Volume {
                 view.commits = Arc::new(Mutex::new(None));
                 view.journal = Arc::new(Mutex::new(None));
                 drop(volume);
-                let result = view.collect_garbage_online(true).await;
-                match result {
-                    Ok(report) => {
-                        log::debug!("background online GC: {report:?}");
-                        match view.collect_orphans(true).await {
-                            Ok(orphans) => log::debug!("background orphan GC: {orphans:?}"),
-                            Err(e) => log::warn!("background orphan GC deferred: {e}"),
+                if !orphan_only {
+                    match view.collect_garbage_online(true).await {
+                        Ok(report) => log::debug!("background online GC: {report:?}"),
+                        Err(e) => {
+                            log::warn!("background online GC deferred: {e}");
+                            continue;
                         }
-                        counter.fetch_add(1, Ordering::Relaxed);
                     }
-                    Err(e) => log::warn!("background online GC deferred: {e}"),
+                }
+                match view.background_orphans().await {
+                    Ok(more) => catch_up = more,
+                    Err(e) => log::warn!("background orphan GC deferred: {e}"),
+                }
+                if !orphan_only {
+                    counter.fetch_add(1, Ordering::Relaxed);
                 }
             }
         });
-        Ok(Some(BackgroundGc { task, completed }))
+        Ok(Some(BackgroundGc {
+            task,
+            probe,
+            completed,
+        }))
     }
 }
