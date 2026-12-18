@@ -1587,6 +1587,52 @@ async fn online_gc_prepared_segment_survives_new_content_commits() {
 }
 
 #[tokio::test]
+async fn deletion_batch_validates_the_tail_and_resumes_inside_a_manifest_page() {
+    let (m, ns) = setup().await;
+    ns.put("unit/a", vec![1], None).await.unwrap();
+    let mut keys = BTreeSet::new();
+    for _ in 0..259 {
+        let reference = ns.put_gc("history", vec![1]).await.unwrap();
+        keys.insert(ns.gc_key("history", &reference));
+    }
+    ns.close_uploads().await;
+    let scan = ns.gc_begin().await.unwrap();
+    let history = ns.gc_history(&scan, 1000).await.unwrap();
+    let index = ns.gc_fold(&scan, &history, 1000).await.unwrap();
+    assert!(ns.gc_install(&scan, &index, &keys).await.unwrap());
+    let before = ns.gc_register().await.unwrap().0;
+    let head = before.pending.unwrap();
+    let manifest =
+        crate::format::gc::Deletions::decode(&ns.get_gc("deletions", &head).await.unwrap())
+            .unwrap();
+    let tail = ns.gc_key("deletions", &manifest.next.unwrap());
+    let saved = m.objects.lock().unwrap().remove(&tail).unwrap();
+    assert!(ns.gc_resume_batch(1000, 1).await.is_err());
+    assert!(
+        keys.iter()
+            .all(|k| m.objects.lock().unwrap().contains_key(k))
+    );
+    m.objects.lock().unwrap().insert(tail, saved);
+    for (count, more) in [(1, true), (255, true), (3, false)] {
+        let peer = ns.with_empty_caches();
+        assert_eq!(
+            peer.gc_resume_batch(1000, count).await.unwrap(),
+            (count, more)
+        );
+        let after = peer.gc_register().await.unwrap().0;
+        assert_eq!(after.pending.is_some(), more);
+        assert_eq!(
+            after.cleaned,
+            if more { before.cleaned } else { before.applied }
+        );
+    }
+    assert!(
+        keys.iter()
+            .all(|k| !m.objects.lock().unwrap().contains_key(k))
+    );
+}
+
+#[tokio::test]
 async fn online_gc_backoff_refresh_rechecks_the_publication_floor() {
     let (memory, ns) = setup().await;
     let tx = ns.begin().await.unwrap();
@@ -2431,50 +2477,4 @@ async fn rc_pinned_child_becomes_root_without_changing_its_reservation() {
     let objects = m.objects.lock().unwrap();
     assert!(objects.contains_key(&key));
     assert!(!objects.contains_key(&ns.gc_key("rc", &old)));
-}
-
-#[tokio::test]
-async fn deletion_batch_validates_the_tail_and_resumes_inside_a_manifest_page() {
-    let (m, ns) = setup().await;
-    ns.put("unit/a", vec![1], None).await.unwrap();
-    let mut keys = BTreeSet::new();
-    for _ in 0..259 {
-        let reference = ns.put_gc("history", vec![1]).await.unwrap();
-        keys.insert(ns.gc_key("history", &reference));
-    }
-    ns.close_uploads().await;
-    let scan = ns.gc_begin().await.unwrap();
-    let history = ns.gc_history(&scan, 1000).await.unwrap();
-    let index = ns.gc_fold(&scan, &history, 1000).await.unwrap();
-    assert!(ns.gc_install(&scan, &index, &keys).await.unwrap());
-    let before = ns.gc_register().await.unwrap().0;
-    let head = before.pending.unwrap();
-    let manifest =
-        crate::format::gc::Deletions::decode(&ns.get_gc("deletions", &head).await.unwrap())
-            .unwrap();
-    let tail = ns.gc_key("deletions", &manifest.next.unwrap());
-    let saved = m.objects.lock().unwrap().remove(&tail).unwrap();
-    assert!(ns.gc_resume_batch(1000, 1).await.is_err());
-    assert!(
-        keys.iter()
-            .all(|k| m.objects.lock().unwrap().contains_key(k))
-    );
-    m.objects.lock().unwrap().insert(tail, saved);
-    for (count, more) in [(1, true), (255, true), (3, false)] {
-        let peer = ns.with_empty_caches();
-        assert_eq!(
-            peer.gc_resume_batch(1000, count).await.unwrap(),
-            (count, more)
-        );
-        let after = peer.gc_register().await.unwrap().0;
-        assert_eq!(after.pending.is_some(), more);
-        assert_eq!(
-            after.cleaned,
-            if more { before.cleaned } else { before.applied }
-        );
-    }
-    assert!(
-        keys.iter()
-            .all(|k| !m.objects.lock().unwrap().contains_key(k))
-    );
 }

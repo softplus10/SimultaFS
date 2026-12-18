@@ -37,13 +37,13 @@ pub(super) struct Args {
     #[arg(long, conflicts_with_all = ["online", "orphans"], value_parser = clap::value_parser!(u64).range(1..))]
     max_objects: Option<u64>,
     /// Soft limit on expired generations per online batch.
-    #[arg(long, requires="online",value_parser=clap::value_parser!(u64).range(1..))]
+    #[arg(long, requires = "online", conflicts_with_all = ["offline", "orphans"], value_parser = clap::value_parser!(u64).range(1..))]
     batch_generations: Option<u64>,
     /// Maximum deletion keys acknowledged per online batch.
-    #[arg(long,requires="online",value_parser=clap::value_parser!(u64).range(1..))]
+    #[arg(long, requires = "online", conflicts_with_all = ["offline", "orphans"], value_parser = clap::value_parser!(u64).range(1..))]
     batch_deletes: Option<u64>,
     /// Soft elapsed time at safe online checkpoints, in seconds.
-    #[arg(long,requires="online",value_parser=clap::value_parser!(u64).range(1..))]
+    #[arg(long, requires = "online", conflicts_with_all = ["offline", "orphans"], value_parser = clap::value_parser!(u64).range(1..))]
     batch_seconds: Option<u64>,
 }
 

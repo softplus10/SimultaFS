@@ -66,15 +66,13 @@ impl Volume {
                 let result = view.collect_garbage_online(true).await;
                 match result {
                     Ok(report) => {
-                        log::debug!("background online GC: {report:?}");
-                        match report.status {
-                            GcStatus::MoreWork => {
-                                follow_up = true;
-                                continue;
-                            }
-                            GcStatus::Deferred => continue,
-                            GcStatus::Complete => {}
+                        follow_up = report.status == GcStatus::MoreWork;
+                        if report.status == GcStatus::Deferred {
+                            continue;
                         }
+                        // The orphan collector independently defers under a pending
+                        // manifest. Let it run between committed history windows.
+                        log::debug!("background online GC: {report:?}");
                         match view.collect_orphans(true).await {
                             Ok(orphans) => log::debug!("background orphan GC: {orphans:?}"),
                             Err(e) => log::warn!("background orphan GC deferred: {e}"),
