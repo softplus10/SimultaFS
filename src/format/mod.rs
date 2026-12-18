@@ -14,6 +14,7 @@ pub mod directory_tree;
 pub mod metadata;
 
 pub mod file_index;
+pub mod pack_index;
 pub mod snapshot;
 
 pub mod gc;

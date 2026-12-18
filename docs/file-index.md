@@ -1,4 +1,4 @@
-# File extent and last-writer indexes
+# File extent, last-writer and pack reference indexes
 
 Inode v16 uses `Indexed(FileRoot)` (enum tag 2), Inline (tag 0) and flat
 slice extents (tag 1). Header v17 requires the [clustered atomic namespace](atomic-namespace.md); directory payloads and metadata chunk v2 keep their encodings.
@@ -13,7 +13,7 @@ metadata-page size limit.
 ```
 FileRoot {
   size:u64, allocated:u64,
-  extents:Option<Root>, versions:Option<Root>,
+  extents:Option<Root>, packs:Option<PackChild>, versions:Option<Root>,
   flags:[u64;6], inline:Vec<u8>,
 }
 Root { child:Child, height:u8 }
@@ -24,7 +24,7 @@ Value = Extent { object:[u8;16], record_offset:u64, chunk_offset:u32, chunk_len:
 PackStamp { owner:[u8;16], birth:u64 }
 ```
 
-Each tree has at most 134,217,728 records, fanout 128, height at most six, and
+Each offset tree has at most 134,217,728 records, fanout 128, height at most six, and
 64 KiB plaintext pages. These are format/resource bounds, not verified workload
 scale. `start..end` ranges and child spans are ordered and nonoverlapping;
 child counts and bounds must match the authenticated page. Pages use an
@@ -63,15 +63,51 @@ addresses to remove old logical keys. Metadata-only updates use the scalar
 generations in the root. Rebasing checks the modified intervals and the
 relevant EOF and attribute generations.
 
-Pack ownership is counted once per inode. A surviving slice proves continued
-membership. When a replacement could remove the final slice, the writer
-checks cached leaves and then streams other extent leaves until it finds
-all remaining references or reaches the end. This case can still read the
-whole extent tree. A wide edit or shrink can touch many pages and hit memory
-or transaction staging limits. Mapped files, explicit full preparation,
-cloning and restore can still require an expanded working copy.
+## Pack reference index
 
-The frame layout is unchanged. Before exceeding one million records or
+A file with more than 128 extent records normally has a third private
+B+Tree. It maps a full 16-byte pack ID to a positive slice count and the
+pack lifetime (original owner and birth). The first 128 extents need no
+separate index. Once created, the tree stays until the last extent goes
+away. Inline and flat files keep their original layouts.
+
+A write subtracts the replaced extent records and adds the surviving
+fragments and new records. Cutting the middle out of one extent can leave
+two slices of the original pack. Only transitions between zero and nonzero
+change global ownership. The writer reads and copies the affected pack paths
+with the same encryption, naming, reservation and publication rules as the
+offset trees. Old pages enter the same retirement protocol. Unlink enumerates
+all private page names. Clone and restore build private indexes under the
+destination inode key.
+
+Pack pages use the `SMTFSPRF` v1 frame with up to 128 rows or children.
+The root and child descriptors carry inclusive first and last pack IDs,
+height, total slices, page ID and plaintext length. Child ranges are
+disjoint. The root's slice total must equal the extent record count.
+Full hydration and offline scans verify individual counts and lifetimes
+against the extents. Offline scans use a temporary SQLite table.
+
+### Compatibility
+
+**Upgrade every client before writing counted files.** The Postcard tag
+in the old optional extent-root position is 0 for absent, 1 for the original
+extent root, or 2 for an extent root followed by a pack root. Old readers
+reject tag 2. No header rewrite or offline conversion is needed. Read-only
+access to old files and snapshots leaves their layout intact.
+
+A data edit on an older uncounted file can read all of its extent leaves
+to seed the index. To keep promotion within the publication budget, the
+writer reserves at most half of the ordinary namespace write set for the
+initial pack tree. If the tree exceeds that allowance or its temporary
+counts cannot be reserved during a patch, the writer can continue using
+the uncounted layout and scan for membership on later edits. Existing
+counted trees can grow incrementally beyond this initial build budget.
+
+Wide edits and shrinks can still hit memory or transaction staging limits.
+Mapped files, explicit full preparation, cloning and restore can still
+require an expanded working copy.
+
+Before exceeding one million records or
 directory entries, upgrade every reader, writer and maintenance client.
 Older clients reject larger summaries. At 2²⁷ full 8 MiB records,
 the dense-file arithmetic limit is 1 PiB. Fragmentation, version
@@ -88,6 +124,14 @@ A missing page still referenced by a committed tree is an I/O error.
 Pack-reference changes and committed retirement history use the same root CAS.
 
 ## Validation
+
+With 5,000 extent records initially sharing one pack and 5,000 version
+groups, five cold sessions each overwrote the same five bytes. At
+`0a722c0`, the fixture counted 1, 40, 40, 40 and 40 payload GETs. With the
+pack tree it counted 1 on every commit. This counter excludes namespace
+traversal. The small pack index fits inside a namespace page in this test.
+Larger pack trees can require additional page reads. Reproduce the candidate
+with `cargo test --locked --lib pack_index_cold -- --nocapture`.
 
 Loopback tests construct files with 5,000 real encrypted records and 5,000
 last-writer groups, verify bounded cold read requests, page reuse on point edits,

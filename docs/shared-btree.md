@@ -1,6 +1,7 @@
 # Shared immutable B+Tree
 
-Directory names, file extents/version ranges, reference counts and the global metadata map use
+Directory names, file extents, version ranges, per-inode pack counts,
+global reference counts and the metadata map use
 `src/btree.rs` for page packing, batched path-copy edits, selective neighbor
 merges, empty-node removal and root collapse. Each tree keeps its own records,
 authenticated child summaries, codec, naming key and encryption owner.
@@ -15,7 +16,7 @@ older RC checkpoint require an [offline rebuild](online-gc.md#upgrading-an-exist
 - The wire format allows at most 128 items and 64 KiB per page. The packer
   measures each item's Postcard size and reserves 32 bytes for framing/vector
   overhead. `Spec::PACKING` selects writer sizes within those shared bounds.
-- RC and namespace pages target 128 items / 24 KiB. File-index pages retain their
+- Pack reference, RC and namespace pages target 128 items / 24 KiB. File-index pages retain their
   128-item / 16 KiB target. Directory pages target 96 items / 4,032 plaintext
   bytes, reserving 64 bytes below the namespace's
   4 KiB embedded-ciphertext limit for the owning inode's chunk encryption.

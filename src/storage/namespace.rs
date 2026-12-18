@@ -50,7 +50,7 @@ fn flock_lease(leases: &[wire::FlockLease], session: [u8; 16]) -> Option<u64> {
         .map(|index| leases[index].expires)
 }
 const MAX_READS: usize = 4096;
-const MAX_WRITES: usize = 1024;
+pub(crate) const MAX_WRITES: usize = 1024;
 const MAX_INVENTORY: usize = crate::format::gc::DEFAULT_MAX_OBJECTS as usize;
 const MAX_STAGED: usize = 32 * 1024 * 1024;
 type Result<T> = std::result::Result<T, ConnectionError>;

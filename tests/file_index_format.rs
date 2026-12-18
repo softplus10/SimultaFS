@@ -74,6 +74,7 @@ fn file_index_summaries_reject_impossible_layouts_and_old_inode_v6() {
         size: 5,
         allocated: 5,
         extents: None,
+        packs: None,
         versions: None,
         flags: [0; 6],
         inline: b"hello".to_vec(),
@@ -158,4 +159,75 @@ fn record_positions_above_four_gib_roundtrip_without_truncation() {
         *record_offset = u64::MAX;
     }
     assert!(Page::Leaf(vec![record]).encode().is_err());
+}
+
+#[test]
+fn pack_index_checks_counts_bounds_and_legacy_root_compatibility() {
+    use simultafs::format::{
+        gc::PackStamp,
+        pack_index::{Entry, Page as PackPage},
+    };
+    let row = Entry {
+        pack: [2; 16],
+        stamp: PackStamp {
+            owner: [3; 16],
+            birth: 1,
+        },
+        slices: 2,
+    };
+    let page = PackPage::Leaf(vec![row.clone()]);
+    let bytes = page.encode().unwrap();
+    let summary = page.summary([4; 16], bytes.len() as u32).unwrap();
+    assert_eq!(PackPage::decode(&bytes, &summary).unwrap(), page);
+    let mut bad = summary.clone();
+    bad.slices += 1;
+    assert!(PackPage::decode(&bytes, &bad).is_err());
+    bad = summary.clone();
+    bad.first = [1; 16];
+    assert!(PackPage::decode(&bytes, &bad).is_err());
+    assert!(
+        PackPage::Branch(vec![summary.clone(), summary.clone()])
+            .encode()
+            .is_err()
+    );
+    assert!(
+        PackPage::Leaf(vec![row.clone(), row.clone()])
+            .encode()
+            .is_err()
+    );
+    assert!(
+        PackPage::Leaf(vec![Entry { slices: 0, ..row }])
+            .encode()
+            .is_err()
+    );
+
+    // The old shape stores Option<Root> directly at the extents position.
+    type Old = (u64, u64, Option<Root>, Option<Root>, [u64; 6], Vec<u8>);
+    let legacy: Old = (
+        4096,
+        10,
+        Some(Root {
+            height: 0,
+            child: Child {
+                count: 2,
+                ..child()
+            },
+        }),
+        None,
+        [0; 6],
+        vec![],
+    );
+    let old = postcard::to_allocvec(&legacy).unwrap();
+    let mut root: FileRoot = postcard::from_bytes(&old).unwrap();
+    assert!(root.packs.is_none());
+    assert_eq!(postcard::to_allocvec(&root).unwrap(), old);
+    root.packs = Some(summary);
+    root.validate(1).unwrap();
+    let new = postcard::to_allocvec(&root).unwrap();
+    assert!(postcard::from_bytes::<Old>(&new).is_err());
+    assert_eq!(postcard::from_bytes::<FileRoot>(&new).unwrap(), root);
+    root.packs.as_mut().unwrap().slices = 3;
+    assert!(root.validate(1).is_err());
+    root.extents = None;
+    assert!(root.validate(1).is_err());
 }
