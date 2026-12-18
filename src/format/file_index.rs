@@ -89,10 +89,30 @@ pub enum Page {
     Branch(#[serde(deserialize_with = "codec::bounded::<_, _, FANOUT>")] Vec<Child>),
 }
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "WireRoot", into = "WireRoot")]
 pub struct FileRoot {
     pub size: u64,
     pub allocated: u64,
     pub extents: Option<Root>,
+    pub packs: Option<super::pack_index::Child>,
+    pub versions: Option<Root>,
+    pub flags: [u64; 6],
+    pub inline: Vec<u8>,
+}
+
+// Postcard tags 0 and 1 exactly match the previous Option<Root>. Older
+// clients reject tag 2, so they cannot silently drop the pack index.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+enum ExtentRoots {
+    Empty,
+    Extents(Root),
+    Counted(Root, super::pack_index::Child),
+}
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct WireRoot {
+    pub size: u64,
+    pub allocated: u64,
+    pub extents: ExtentRoots,
     pub versions: Option<Root>,
     /// EOF and five explicitly changed attribute-field versions.
     pub flags: [u64; 6],
@@ -102,12 +122,49 @@ pub struct FileRoot {
     )]
     pub inline: Vec<u8>,
 }
+
+impl From<WireRoot> for FileRoot {
+    fn from(w: WireRoot) -> Self {
+        let (extents, packs) = match w.extents {
+            ExtentRoots::Empty => (None, None),
+            ExtentRoots::Extents(r) => (Some(r), None),
+            ExtentRoots::Counted(r, p) => (Some(r), Some(p)),
+        };
+        Self {
+            size: w.size,
+            allocated: w.allocated,
+            extents,
+            packs,
+            versions: w.versions,
+            flags: w.flags,
+            inline: w.inline,
+        }
+    }
+}
+impl From<FileRoot> for WireRoot {
+    fn from(r: FileRoot) -> Self {
+        let extents = match (r.extents, r.packs) {
+            (None, _) => ExtentRoots::Empty,
+            (Some(root), None) => ExtentRoots::Extents(root),
+            (Some(root), Some(p)) => ExtentRoots::Counted(root, p),
+        };
+        Self {
+            size: r.size,
+            allocated: r.allocated,
+            extents,
+            versions: r.versions,
+            flags: r.flags,
+            inline: r.inline,
+        }
+    }
+}
 impl std::fmt::Debug for FileRoot {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("FileRoot")
             .field("size", &self.size)
             .field("allocated", &self.allocated)
             .field("extents", &self.extents)
+            .field("packs", &self.packs)
             .field("versions", &self.versions)
             .field("flags", &self.flags)
             .field("inline_len", &self.inline.len())
@@ -144,6 +201,12 @@ impl FileRoot {
             || self.flags.iter().any(|v| *v > generation)
         {
             return Err(FormatError::Invalid("file index summary"));
+        }
+        if let Some(packs) = &self.packs {
+            packs.validate()?;
+            if self.extents.as_ref().map(|r| r.child.count) != Some(packs.slices) {
+                return Err(FormatError::Invalid("pack index slice count"));
+            }
         }
         if let Some(root) = &self.extents {
             root.validate()?;
@@ -232,9 +295,6 @@ impl Page {
     pub fn encode(&self) -> Result<Vec<u8>> {
         self.validate()?;
         codec::frame(b"SMTFSFPG", 5, MAX_INLINE_SIZE, self)
-    }
-    pub(crate) fn encoded_len(&self) -> Result<usize> {
-        Ok(zeroize::Zeroizing::new(self.encode()?).len())
     }
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         let p: Self = codec::unframe(b"SMTFSFPG", 5, MAX_INLINE_SIZE, bytes)?;

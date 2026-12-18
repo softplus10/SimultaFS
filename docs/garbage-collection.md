@@ -84,9 +84,10 @@ candidates from an anonymous spool. There is no persisted deletion plan.
 Allow disk space for both inventories and the candidate spool. Choose
 disk-backed temporary storage with `SQLITE_TMPDIR` and `TMPDIR` when the
 system temporary directory is memory-backed. Each inventory uses a 2 MiB
-SQLite page-cache target. File validation streams both trees and checks
+SQLite page-cache target. File validation streams all file index trees and checks
 record-context fingerprints in a separate temporary database with a 1 MiB
-cache target. File keys and data payloads stay out of these databases.
+cache target. When a [pack index](file-index.md#pack-reference-index) is present,
+the same database independently checks per-pack slice counts and lifetimes. File keys and data payloads stay out of these databases.
 
 These cache targets cover only the temporary databases. Traversal still
 tracks inode identities, listings for individual directories and visited

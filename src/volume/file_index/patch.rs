@@ -25,17 +25,6 @@ fn intersects(ranges: &IntervalSet, start: u64, end: u64) -> bool {
         .is_some_and(|&(a, _)| a < end)
 }
 
-fn note(packs: &mut Packs, p: &Piece) -> Result<()> {
-    if p.lifetime.owner == [0; 16]
-        || packs
-            .insert(p.object, p.lifetime.clone())
-            .is_some_and(|s| s != p.lifetime)
-    {
-        return Err(Error::Invalid);
-    }
-    Ok(())
-}
-
 impl Patch {
     async fn select(
         &mut self,
@@ -103,68 +92,61 @@ impl Patch {
         Ok(())
     }
 
-    // RC counts inode membership, not individual slices. A pack with no
-    // surviving fragment in the edit can still occur in a distant leaf.
-    // Check cached leaves first, then stream other leaves only if necessary.
-    async fn check_remaining(
+    // Uncounted files normally fit in a single extent leaf. Older indexed
+    // files can be larger. Walk them once on the first data edit and keep
+    // only distinct pack summaries while constructing the new index.
+    async fn seed_counts(
         &mut self,
         v: &Volume,
         l: &Loaded,
-        root: &Option<Root>,
-        removed: &BTreeSet<u64>,
-    ) -> Result<()> {
-        let mut pending: BTreeSet<_> = self
-            .before
-            .keys()
-            .filter(|id| !self.after.contains_key(*id))
-            .copied()
-            .collect();
-        if pending.is_empty() {
-            return Ok(());
-        }
-        let mut check = |records: &[Record]| -> Result<bool> {
-            for r in records {
-                if let Value::Extent { object, .. } = &r.value
-                    && !removed.contains(&r.start)
-                    && pending.remove(object)
-                {
-                    let piece = r.piece()?;
-                    if self.before[object] != piece.lifetime {
-                        return Err(Error::Invalid);
-                    }
-                    note(&mut self.after, &piece)?;
-                }
-            }
-            Ok(pending.is_empty())
+        tree: Option<&Root>,
+        delta: &refs::Delta,
+    ) -> Result<(refs::Counts, bool)> {
+        let mut rows = refs::Counts::new();
+        let Some(tree) = tree else {
+            return Ok((rows, true));
         };
-        for p in self.pages.values() {
-            if let Page::Leaf(records) = p
-                && check(records)?
-            {
-                return Ok(());
-            }
-        }
-        let Some(tree) = root else { return Ok(()) };
+        let mut complete = true;
+        let start = self.memory.len();
         let mut todo = vec![(tree.child.clone(), tree.height)];
         while let Some((c, h)) = todo.pop() {
-            if h == 0 && self.pages.contains_key(&c.id) {
-                continue;
-            }
             let _memory = v.resources.work_memory(u64::from(c.len) * 8 + 1024)?;
             let page = match self.pages.get(&c.id) {
                 Some(p) => p.clone(),
                 None => v.index_page(l, &c, h, &mut BTreeMap::new()).await?,
             };
             match page {
-                Page::Branch(children) => todo.extend(children.into_iter().map(|c| (c, h - 1))),
                 Page::Leaf(records) => {
-                    if check(&records)? {
-                        break;
+                    for r in records {
+                        let p = r.piece()?;
+                        if complete
+                            && rows.len().is_multiple_of(128)
+                            && !rows.contains_key(&p.object)
+                        {
+                            // A legacy index may be too large to publish in
+                            // one CAS. Keep the original edit possible by
+                            // counting just the packs it touches in that case.
+                            match v.resources.work_memory(128 * 256) {
+                                Ok(m) if refs::promotion_fits(rows.len() + 1) => {
+                                    self.memory.push(m)
+                                }
+                                Ok(_) | Err(Error::NoMemory) => {
+                                    rows.retain(|id, _| delta.touches(id));
+                                    self.memory.truncate(start);
+                                    complete = false;
+                                }
+                                Err(e) => return Err(e),
+                            }
+                        }
+                        if complete || delta.touches(&p.object) {
+                            refs::add(&mut rows, &p)?;
+                        }
                     }
                 }
+                Page::Branch(children) => todo.extend(children.into_iter().map(|c| (c, h - 1))),
             }
         }
-        Ok(())
+        Ok((rows, complete))
     }
 
     async fn splice(&mut self, v: &Volume, l: &Loaded, body: &mut inode::InodeBody) -> Result<()> {
@@ -192,11 +174,10 @@ impl Patch {
             cut.insert(0, base.size)
         }
         let old = self.select(v, l, &root.extents, &cut).await?;
-        let mut removed = BTreeSet::new();
+        let mut delta = refs::Delta::default();
         for r in old {
             let p = r.piece()?;
-            note(&mut self.before, &p)?;
-            removed.insert(r.start);
+            refs::add(&mut delta.removed, &p)?;
             extents.insert(r.start, Change::any(None));
             root.allocated = root
                 .allocated
@@ -206,12 +187,10 @@ impl Patch {
             keep.subtract(&cut);
             for (a, b) in keep.into_vec() {
                 let slice = p.clip(a, b).ok_or(Error::Invalid)?;
-                note(&mut self.after, &slice)?;
                 root.allocated += b - a;
                 extents.insert(a, Change::any(Some(Record::extent(&slice))));
             }
         }
-        self.check_remaining(v, l, &root.extents, &removed).await?;
         let birth = v
             .store
             .namespace_store()
@@ -226,7 +205,6 @@ impl Patch {
                         owner: body.id,
                         birth,
                     };
-                    note(&mut self.after, p)?;
                     root.allocated = root
                         .allocated
                         .checked_add(u64::from(p.len))
@@ -270,6 +248,27 @@ impl Patch {
                     value: Value::Version(body.generation),
                 })),
             );
+        }
+        if !extents.is_empty() {
+            for row in extents.values().filter_map(|change| change.next.as_ref()) {
+                refs::add(&mut delta.added, &row.piece()?)?;
+            }
+            if let Some(tree) = &base.packs {
+                (root.packs, self.before, self.after) = delta
+                    .apply(v, l, tree, &mut refs::Pages::new(), &mut self.retired)
+                    .await?;
+            } else {
+                let (mut rows, complete) = self
+                    .seed_counts(v, l, base.extents.as_ref(), &delta)
+                    .await?;
+                (self.before, self.after) = delta.seed(&mut rows)?;
+                if complete
+                    && rows.values().map(|r| r.slices).sum::<u64>()
+                        > crate::format::file_index::FANOUT as u64
+                {
+                    root.packs = refs::build(v, l, rows, &mut refs::Pages::new()).await?;
+                }
+            }
         }
         self.edit(v, l, &mut root.extents, extents).await?;
         self.edit(v, l, &mut root.versions, versions).await?;

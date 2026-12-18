@@ -1048,3 +1048,230 @@ async fn export_paged_losing_view_with_less_memory_than_full_hydration() {
     fs::remove_file(output).unwrap();
     fs::remove_file(image).unwrap();
 }
+
+#[tokio::test]
+async fn pack_index_cold_rewrites_do_not_scan_unrelated_extents() {
+    let server = Server::new();
+    let (v, id) = large(&server).await;
+    let offset = 128 * 2048 + 7;
+    for i in 1..=5u8 {
+        let cold = Arc::new(v.cold_view());
+        let mut f = cold
+            .file(cold.load(id).await.unwrap(), &server.cache)
+            .unwrap();
+        let start = server.state.payload_gets.load(Ordering::SeqCst);
+        f.write(offset, &[i; 5]).await.unwrap();
+        f.commit().await.unwrap();
+        let reads = server.state.payload_gets.load(Ordering::SeqCst) - start;
+        eprintln!("cold rewrite {i}: {reads} payload GETs");
+        // 5,000 records require at least 40 leaves. Starting at the second
+        // commit, the overwritten pack has no other slice in the file.
+        assert!(reads < 15, "cold rewrite read {reads} payloads");
+        let InodeContent::Indexed(root) = &f.base.body.content else {
+            panic!()
+        };
+        assert_eq!(root.extents.as_ref().unwrap().child.count, 5002);
+        assert_eq!(root.packs.as_ref().unwrap().slices, 5002);
+    }
+    let cold = Arc::new(v.cold_view());
+    let mut f = cold
+        .file(cold.load(id).await.unwrap(), &server.cache)
+        .unwrap();
+    assert_eq!(f.read(offset, 5).await.unwrap(), [5; 5]);
+    assert_eq!(
+        f.read(128 * 4096, 3).await.unwrap(),
+        [(4096 % 251) as u8; 3]
+    );
+    let ns = cold.store.namespace_store().unwrap();
+    let root = ns.gc_root().await.unwrap().0;
+    let history = ns.gc_history(&root, 1000).await.unwrap();
+    let index = ns.gc_fold(&root, &history, 1000).await.unwrap();
+    let mut refs: Vec<_> = index
+        .counts
+        .iter()
+        .filter_map(|(key, c)| {
+            matches!(key, crate::format::gc::Identity::Pack(_)).then_some(c.refs)
+        })
+        .collect();
+    refs.sort_unstable();
+    // Four replaced patches, the original pack and the final patch.
+    assert_eq!(refs, [0, 0, 0, 0, 1, 1]);
+    drop(f);
+    cold.collect_garbage(GcOptions {
+        delete: true,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let mut reopened = cold
+        .file(cold.load(id).await.unwrap(), &server.cache)
+        .unwrap();
+    assert_eq!(reopened.read(offset, 5).await.unwrap(), [5; 5]);
+    assert_eq!(
+        cold.fsck(Default::default()).await.unwrap().issues_found(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn pack_index_upgrades_legacy_roots_and_fails_closed_on_a_missing_page() {
+    let server = Server::new();
+    let (v, id) = large(&server).await;
+    let old = v.load(id).await.unwrap();
+    let mut body = old.body.clone();
+    let InodeContent::Indexed(root) = &mut body.content else {
+        panic!()
+    };
+    let pack = root.packs.take().unwrap();
+    // Simulate a file committed before pack counts were introduced.
+    v.publish(&old, &body, Some(&old.etag)).await.unwrap();
+    v.store
+        .delete(&v.file_page_id(&old, &pack.id).unwrap())
+        .await
+        .unwrap();
+    let cold = Arc::new(v.cold_view());
+    let mut f = cold
+        .file(cold.load(id).await.unwrap(), &server.cache)
+        .unwrap();
+    assert_eq!(f.read(0, 3).await.unwrap(), [0; 3]);
+    f.write(16, b"change").await.unwrap();
+    f.commit().await.unwrap();
+    let updated = cold.load(id).await.unwrap();
+    let InodeContent::Indexed(root) = &updated.body.content else {
+        panic!()
+    };
+    let tree = root.packs.as_ref().unwrap();
+    assert_eq!(tree.slices, 5002);
+    v.store
+        .delete(&v.file_page_id(&updated, &tree.id).unwrap())
+        .await
+        .unwrap();
+    let cold = Arc::new(v.cold_view());
+    let mut f = cold
+        .file(cold.load(id).await.unwrap(), &server.cache)
+        .unwrap();
+    f.write(16, b"second").await.unwrap();
+    assert!(matches!(f.commit().await, Err(Error::ChunkMissing)));
+    assert_eq!(cold.inode_etag(id).await.unwrap(), updated.etag);
+    assert!(
+        cold.collect_garbage(GcOptions {
+            delete: true,
+            ..Default::default()
+        })
+        .await
+        .is_err()
+    );
+}
+
+#[tokio::test]
+async fn pack_index_crosses_threshold_edits_multiple_leaves_and_collapses() {
+    use crate::format::pack_index::Page;
+    let server = Server::new();
+    let (v, mut f) = server.file_with_single_record_packs(1024).await;
+    let id = f.base.body.id;
+    f.write(0, &vec![7; 128 * 1024]).await.unwrap();
+    f.commit().await.unwrap();
+    let InodeContent::Indexed(small) = v.load(id).await.unwrap().body.content else {
+        panic!()
+    };
+    assert!(small.packs.is_none());
+    f.write(128 * 1024, &vec![8; 256 * 1024]).await.unwrap();
+    f.commit().await.unwrap();
+    let before = v.load(id).await.unwrap();
+    let InodeContent::Indexed(root) = &before.body.content else {
+        panic!()
+    };
+    let tree = root.packs.as_ref().unwrap();
+    assert_eq!(tree.slices, 384);
+    let page = v.pack_page(&before, tree).await.unwrap();
+    let Page::Branch(old) = page.as_ref() else {
+        panic!()
+    };
+    assert_eq!(old.len(), 3);
+
+    let cold = Arc::new(v.cold_view());
+    let mut f = cold
+        .file(cold.load(id).await.unwrap(), &server.cache)
+        .unwrap();
+    // Keep two fragments of the first pack and insert one new pack.
+    f.write(7, b"patch").await.unwrap();
+    f.commit().await.unwrap();
+    let after = cold.load(id).await.unwrap();
+    let InodeContent::Indexed(root) = &after.body.content else {
+        panic!()
+    };
+    let tree = root.packs.as_ref().unwrap();
+    assert_eq!(tree.slices, 386);
+    let page = cold.pack_page(&after, tree).await.unwrap();
+    let Page::Branch(new) = page.as_ref() else {
+        panic!()
+    };
+    assert!(old.iter().any(|c| new.contains(c)));
+    let mut expanded = after.clone();
+    cold.hydrate_file(&mut expanded).await.unwrap();
+    f.resize(8 * 1024).unwrap();
+    f.commit().await.unwrap();
+    let mut shrunk = cold.load(id).await.unwrap();
+    let InodeContent::Indexed(root) = &shrunk.body.content else {
+        panic!()
+    };
+    assert_eq!(root.packs.as_ref().unwrap().height, 0);
+    cold.hydrate_file(&mut shrunk).await.unwrap();
+    f.resize(0).unwrap();
+    f.commit().await.unwrap();
+    let InodeContent::Indexed(empty) = cold.load(id).await.unwrap().body.content else {
+        panic!()
+    };
+    assert!(empty.packs.is_none());
+    assert!(empty.extents.is_none());
+}
+
+#[tokio::test]
+async fn pack_index_offline_scan_rejects_valid_ciphertext_with_wrong_lifetime() {
+    use crate::format::pack_index::Page;
+    let server = Server::new();
+    let (v, id) = large(&server).await;
+    let loaded = v.load(id).await.unwrap();
+    let InodeContent::Indexed(root) = &loaded.body.content else {
+        panic!()
+    };
+    let c = root.packs.as_ref().unwrap();
+    let key = v.file_page_id(&loaded, &c.id).unwrap();
+    let mut page = v.pack_page(&loaded, c).await.unwrap();
+    let Page::Leaf(rows) = Arc::make_mut(&mut page) else {
+        panic!()
+    };
+    rows[0].stamp.owner[0] ^= 1;
+    let bytes = objects::seal_chunk(
+        &loaded.key,
+        &v.fs_id,
+        &key,
+        &loaded.suite,
+        &page.encode().unwrap(),
+    )
+    .unwrap();
+    let old = v
+        .store
+        .get(&key, inode::MAX_INODE_SIZE)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        v.store.put(&key, bytes, Some(&old.etag)).await.unwrap(),
+        PutResult::Applied(_)
+    ));
+    let cold = v.cold_view();
+    let mut updated = cold.load(id).await.unwrap();
+    assert!(matches!(
+        cold.hydrate_file(&mut updated).await,
+        Err(Error::Invalid)
+    ));
+    assert!(matches!(
+        cold.collect_garbage(GcOptions {
+            delete: true,
+            ..Default::default()
+        })
+        .await,
+        Err(Error::Invalid)
+    ));
+}

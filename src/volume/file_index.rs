@@ -1,5 +1,6 @@
 //! Encrypted file-index pages and batched COW path edits.
 mod patch;
+mod refs;
 pub(super) mod scan;
 use super::{Error, Loaded, Piece, Result, Volume};
 use crate::{
@@ -19,8 +20,18 @@ use std::{
 pub(super) struct IndexState {
     pub root: FileRoot,
     pub pages: BTreeMap<[u8; 16], Page>,
+    pack_pages: refs::Pages,
     _memory: Arc<super::resources::Memory>,
 }
+impl IndexState {
+    fn ids(&self) -> impl Iterator<Item = &[u8; 16]> {
+        self.pages.keys().chain(self.pack_pages.keys())
+    }
+    fn contains(&self, id: &[u8; 16]) -> bool {
+        self.pages.contains_key(id) || self.pack_pages.contains_key(id)
+    }
+}
+
 #[derive(Clone)]
 struct FileTree;
 impl Spec for FileTree {
@@ -129,7 +140,7 @@ impl Volume {
     pub(super) fn file_page_name(&self, l: &Loaded, c: &Child) -> Result<String> {
         self.file_page_id(l, &c.id)
     }
-    fn file_page_id(&self, l: &Loaded, id: &[u8; 16]) -> Result<String> {
+    pub(super) fn file_page_id(&self, l: &Loaded, id: &[u8; 16]) -> Result<String> {
         let key = crypto::kdf::derive(&l.key, &self.fs_id, crypto::kdf::Purpose::FileIndexNaming)?;
         let naming = crate::format::header::NamingConfig {
             algorithm: crypto::naming::algorithm()?,
@@ -249,8 +260,8 @@ impl Volume {
         }
         Ok((pieces, memory))
     }
-    /// Stream only extent leaves for GC/reference accounting. Version pages are
-    /// unnecessary, and one page at a time is charged instead of 512 B/record.
+    /// Enumerate pack membership directly when present. Unlink also needs
+    /// all three sets of physical index page names.
     pub(super) async fn file_gc_summary(
         &self,
         l: &Loaded,
@@ -281,6 +292,23 @@ impl Volume {
         };
         let mut packs = std::collections::BTreeMap::new();
         let mut keys = vec![];
+        if let Some(tree) = &root.packs {
+            self.walk_pack_index(l, tree, |c, page| {
+                if names {
+                    keys.push(self.file_page_id(l, &c.id)?);
+                }
+                if let crate::format::pack_index::Page::Leaf(rows) = page.as_ref() {
+                    for row in rows {
+                        packs.insert(row.pack, row.stamp.clone());
+                    }
+                }
+                Ok(())
+            })
+            .await?;
+            if !names {
+                return Ok((packs, keys));
+            }
+        }
         let mut seen = BTreeSet::new();
         for (tree, extents) in [(&root.extents, true), (&root.versions, false)] {
             if !extents && !names {
@@ -353,6 +381,28 @@ impl Volume {
             extents: pieces,
         };
         content.validate()?;
+        let mut pack_pages = refs::Pages::new();
+        if let Some(packs) = &root.packs {
+            let mut counts = refs::Counts::new();
+            for p in &content.extents {
+                refs::add(&mut counts, p)?;
+            }
+            self.walk_pack_index(l, packs, |c, page| {
+                if let crate::format::pack_index::Page::Leaf(rows) = page.as_ref() {
+                    for row in rows {
+                        if counts.remove(&row.pack).as_ref() != Some(row) {
+                            return Err(Error::Invalid);
+                        }
+                    }
+                }
+                pack_pages.insert(c.id, page);
+                Ok(())
+            })
+            .await?;
+            if !counts.is_empty() {
+                return Err(Error::Invalid);
+            }
+        }
         let mut mutations: BTreeMap<u64, Mutation> = BTreeMap::new();
         for r in versions {
             let Value::Version(generation) = r.value else {
@@ -398,6 +448,7 @@ impl Volume {
         l.index = Some(Arc::new(IndexState {
             root,
             pages: cache,
+            pack_pages,
             _memory: memory,
         }));
         l._reader = None; // the complete private index is now in the bounded page cache
@@ -514,23 +565,9 @@ impl Volume {
                 .map(|(id, s)| (*id, s.clone()))
                 .collect();
             let retired = if let Some(old) = &l.index {
-                let keep = loaded.index.as_ref().map(|i| &i.pages);
-                old.pages
-                    .iter()
-                    .filter(|(id, _)| !keep.is_some_and(|p| p.contains_key(*id)))
-                    .map(|(id, p)| {
-                        let (first, end, count) = p.bounds();
-                        self.file_page_name(
-                            l,
-                            &Child {
-                                first,
-                                end,
-                                count,
-                                id: *id,
-                                len: p.encoded_len()? as u32,
-                            },
-                        )
-                    })
+                old.ids()
+                    .filter(|id| !loaded.index.as_ref().is_some_and(|i| i.contains(id)))
+                    .map(|id| self.file_page_id(l, id))
                     .collect::<Result<Vec<_>>>()?
             } else {
                 vec![]
@@ -659,6 +696,31 @@ impl Volume {
             .into_iter()
             .map(|p| Record::extent(&p))
             .collect::<Vec<_>>();
+        let mut pack_pages = refs::Pages::new();
+        let packs = if let Some(tree) = old.and_then(|r| r.packs.as_ref()) {
+            // Expanded sessions already hold the previous pages. Reconcile
+            // the counts by key so unrelated branches keep their IDs.
+            pack_pages = l.index.as_ref().unwrap().pack_pages.clone();
+            let mut delta = refs::Delta::default();
+            for p in super::pieces(&l.body) {
+                refs::add(&mut delta.removed, &p)?;
+            }
+            for r in &extents {
+                refs::add(&mut delta.added, &r.piece()?)?;
+            }
+            delta
+                .apply(self, l, tree, &mut pack_pages, &mut Vec::new())
+                .await?
+                .0
+        } else if extents.len() > crate::format::file_index::FANOUT {
+            let mut counts = refs::Counts::new();
+            for r in &extents {
+                refs::add(&mut counts, &r.piece()?)?;
+            }
+            refs::build(self, l, counts, &mut pack_pages).await?
+        } else {
+            None
+        };
         let allocated = extents.iter().map(|r| r.end - r.start).sum();
         let mut versions = vec![];
         let mut flags = [0; 6];
@@ -703,6 +765,7 @@ impl Volume {
                 inline.len() as u64
             },
             extents,
+            packs,
             versions,
             flags,
             inline,
@@ -726,22 +789,9 @@ impl Volume {
         let retired: Vec<_> = l
             .index
             .iter()
-            .flat_map(|i| i.pages.keys())
-            .filter(|id| !live_cache.contains_key(*id))
-            .map(|id| {
-                let p = &l.index.as_ref().unwrap().pages[id];
-                let (first, end, count) = p.bounds();
-                self.file_page_name(
-                    l,
-                    &Child {
-                        first,
-                        end,
-                        count,
-                        id: *id,
-                        len: p.encoded_len()? as u32,
-                    },
-                )
-            })
+            .flat_map(|i| i.ids())
+            .filter(|id| !live_cache.contains_key(*id) && !pack_pages.contains_key(*id))
+            .map(|id| self.file_page_id(l, id))
             .collect::<Result<_>>()?;
         let wire_memory = Arc::new(
             self.resources
@@ -765,6 +815,7 @@ impl Volume {
             index: Some(Arc::new(IndexState {
                 root,
                 pages: live_cache,
+                pack_pages,
                 _memory: memory,
             })),
             ..l.clone()
@@ -773,18 +824,8 @@ impl Volume {
     pub(super) fn index_page_names(&self, l: &Loaded) -> Result<Vec<String>> {
         let mut out = vec![];
         if let Some(i) = &l.index {
-            for (&id, p) in &i.pages {
-                let (first, end, count) = p.bounds();
-                out.push(self.file_page_name(
-                    l,
-                    &Child {
-                        first,
-                        end,
-                        count,
-                        id,
-                        len: p.encoded_len()? as u32,
-                    },
-                )?);
+            for id in i.ids() {
+                out.push(self.file_page_id(l, id)?);
             }
         }
         Ok(out)

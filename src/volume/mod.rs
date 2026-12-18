@@ -724,11 +724,14 @@ impl Volume {
             _reader: None,
         };
         if let InodeContent::Indexed(root) = &loaded.body.content {
-            let roots = [&root.extents, &root.versions]
+            let mut roots = [&root.extents, &root.versions]
                 .into_iter()
                 .flatten()
                 .map(|r| self.file_page_name(&loaded, &r.child))
                 .collect::<Result<Vec<_>>>()?;
+            if let Some(tree) = &root.packs {
+                roots.push(self.file_page_id(&loaded, &tree.id)?);
+            }
             loaded._reader = Some(
                 self.store
                     .index_reader(&roots)
