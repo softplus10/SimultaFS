@@ -23,7 +23,6 @@ fuser = { path = "vendor/fuser", default-features = false }
 libc = "0.2"
 signal-hook = "0.4"
 bytes = "1"
-futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 uuid = "1"
 axum = { version = "0.8", optional = true }
 rusqlite = { version = "0.37", features = ["bundled"] }

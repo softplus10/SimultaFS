@@ -1,9 +1,9 @@
 # Online garbage collection
 
-Header v17 and namespace v14 require fresh volumes. All clients must use the
-new protocol. Inode v16, file-index v5 and snapshot catalog v4 are unchanged.
-The GC state and the namespace AEAD version have changed. No in-place upgrade
-or changes to existing Drive volumes are included.
+The current protocol requires header v17 and namespace v14. Volumes on
+earlier headers require a fresh format. For an existing v17 volume with
+radix RC pages, see [checkpoint conversion](#upgrading-an-existing-radix-checkpoint).
+Inode v16, file-index v5 and snapshot catalog v4 are unchanged.
 
 ## Running the two collectors
 
@@ -40,11 +40,16 @@ run `set-gc-policy --offline` with the selected `--interval-seconds`,
 The object budget is a positive `u64`. Each collector checks that its host
 can represent the configured budget before scanning. A higher budget permits
 more work and can increase memory and temporary disk requirements.
-New volumes default to 1,000,000 objects. Existing volumes keep their stored policy. It bounds RC pages, distinct delta
-keys, history, manifests and reservation scans separately. A leaf holds up
+New volumes default to 1,000,000 objects. Existing volumes keep their stored
+policy. It bounds RC pages, distinct delta keys, history, manifests and
+reservation scans separately. Additional reads for insertions and neighbor
+merges use the remaining RC page budget across both trees. A leaf holds up
 to 128 rows. A snapshot drop scans the snapshot-only tree plus the paths
-affected by new deltas. Orphan GC walks both trees with up to eight page reads
-in flight. It keeps candidate and delta rows, plus reachable page keys.
+affected by new deltas. When there are closed reservations, orphan GC probes
+both roots and the ranges covering candidates, winning deltas and reserved
+RC pages with up to eight reads in flight. It retains
+candidate and delta rows plus visited page keys. A legacy RC reservation
+without a location requires a complete walk of both trees.
 Memory use also depends on leaf occupancy and key lengths. With a long
 retention window, size the budget for the unconsumed history as well as the RC tree. The online report
 counts snapshot-protected packs encountered in the loaded pages for that
@@ -52,13 +57,25 @@ pass. Use offline inspection for a full inventory.
 
 ## Rebuilding the reference counts
 
-Exclusive recovery uses a local SQLite B-tree to order rows by tree and
-identity hash. When a root exceeds one leaf, the first hash digit partitions
-its rebuild into 16 shards with up to four workers. The resulting immutable
-pages use the existing radix format. Online point edits copy affected paths with
-the same four-writer limit across changed shards. One checkpoint CAS publishes
-both roots together. The shards share the
-same publication boundary.
+Live and snapshot-only counts use the [shared B+Tree](shared-btree.md).
+Each tree orders pack IDs, inode IDs and metadata names by identity type
+and then by bytes. There is no fixed shard directory. Each branch covers
+up to 128 disjoint child ranges. A single CAS publishes both roots.
+Exclusive recovery streams the SQLite census in that order, queues at
+most four page uploads and waits for all required uploads before publication.
+See the [rebuild and orphan lookup measurements](benchmarks/rc-btree-2026-12-18.md).
+
+### Upgrading an existing radix checkpoint
+
+RC page v2 replaces radix page v1. Ordinary reservations still use v1.
+A batch containing an RC locator uses reservation v2. Upgrade all clients
+together. For a volume with an existing radix checkpoint, drain writeback
+queues and stop all clients, then follow the
+[exclusive rebuild procedure](garbage-collection.md) with the new binary.
+`gc --offline --delete` also sweeps unreferenced objects. Size the inventory
+budget and temporary storage first. Keep the volume offline until it
+completes. A read-only report leaves the old checkpoint in place.
+Online reads of v1 RC pages fail closed. Never mix old and new collectors.
 
 ## Protocol
 
@@ -93,7 +110,7 @@ same publication boundary.
    stay covered by their reservation logs. Even with retention set to zero,
    run orphan collection after closure to remove those objects.
 7. Orphan GC lists logs and reads only cohorts through `closed_epoch`. It marks the
-   live and snapshot-only trees and unconsumed suffix. It checks the
+   relevant RC paths and the unconsumed suffix with its release jobs. It checks the
    closed epoch, active scan, GC revision and pending queue. Ordinary content
    commits can continue. Mismatched members and their logs remain available
    for inspection while other candidates proceed.

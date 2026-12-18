@@ -345,3 +345,45 @@ async fn failed_preconditions_and_uploads_preserve_the_old_tree_and_noops_reuse_
     assert!(engine.finish(edit, &mut writes).await.is_err());
     assert_eq!(contents(&memory, &root), pinned);
 }
+
+#[tokio::test]
+async fn streaming_build_consumes_a_fallible_cursor_in_order() {
+    let store = Memory::default();
+    let engine = Engine::<TestTree, _>::new(&store);
+    let mut writes = vec![];
+    assert!(
+        engine
+            .build_sorted(std::iter::empty(), &mut writes)
+            .await
+            .unwrap()
+            .root
+            .is_none()
+    );
+    let source = (0..3000).map(|key| {
+        if key == 100 {
+            assert!(!store.pages.lock().unwrap().is_empty());
+        }
+        Ok(Entry {
+            key,
+            value: vec![1; 2048],
+        })
+    });
+    let root = engine
+        .build_sorted(source, &mut writes)
+        .await
+        .unwrap()
+        .root
+        .unwrap();
+    assert!(root.height >= 2);
+    assert_eq!(contents(&store, &root).len(), 3000);
+    let duplicate = entries(50)
+        .into_iter()
+        .map(Ok)
+        .chain([Ok(entries(50).pop().unwrap())]);
+    assert!(engine.build_sorted(duplicate, &mut writes).await.is_err());
+    let failed = entries(50)
+        .into_iter()
+        .map(Ok)
+        .chain([Err("cursor failed".into())]);
+    assert!(engine.build_sorted(failed, &mut writes).await.is_err());
+}
