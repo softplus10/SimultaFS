@@ -2188,11 +2188,11 @@ fn epoch_rotation_does_not_skip_grace_after_long_idle() {
         ..Default::default()
     };
     assert!(!state.rotate_if_due(99).unwrap());
-    assert!(!state.rotate_if_due(3699).unwrap());
+    assert!(!state.rotate_if_due(699).unwrap());
     assert!(state.rotate_if_due(100_000).unwrap());
     assert_eq!((state.current_epoch, state.closed_epoch), (2, 0));
-    assert!(!state.rotate_if_due(103_599).unwrap());
-    assert!(state.rotate_if_due(103_600).unwrap());
+    assert!(!state.rotate_if_due(100_599).unwrap());
+    assert!(state.rotate_if_due(100_600).unwrap());
     assert_eq!((state.current_epoch, state.closed_epoch), (3, 1));
 }
 
@@ -2431,4 +2431,49 @@ async fn rc_pinned_child_becomes_root_without_changing_its_reservation() {
     let objects = m.objects.lock().unwrap();
     assert!(objects.contains_key(&key));
     assert!(!objects.contains_key(&ns.gc_key("rc", &old)));
+}
+
+#[tokio::test]
+async fn orphan_batches_resume_by_epoch_and_rediscover_late_uploads() {
+    let (memory, ns) = setup().await;
+    let mut keys = vec![];
+    for epoch in 1..=3 {
+        let id = ns.new_pack_id(false).unwrap();
+        let pack = ns.pack_name(id);
+        ns.put_data(&pack, vec![epoch], None).await.unwrap();
+        keys.push(pack);
+        ns.tick_epoch().await;
+    }
+    ns.tick_epoch().await;
+    let late = reservation_keys(&memory)
+        .into_iter()
+        .find(|key| key.contains(&ns.cohort(1)))
+        .unwrap();
+    let saved = memory.objects.lock().unwrap()[&late].clone();
+    let preview = ns.collect_orphans(false, 1).await.unwrap();
+    assert_eq!(
+        (preview.epoch, preview.logs, preview.more_epochs),
+        (Some(1), 1, true)
+    );
+    assert_eq!(ns.gc_register().await.unwrap().0.cleaned_epoch, 0);
+    for epoch in 1..=3 {
+        let current = ns.with_empty_caches();
+        let report = current.collect_orphans(true, 1).await.unwrap();
+        assert_eq!(report.epoch, Some(epoch));
+        assert_eq!(report.more_epochs, epoch != 3);
+        assert_eq!(current.gc_register().await.unwrap().0.cleaned_epoch, epoch);
+        for (i, k) in keys.iter().enumerate() {
+            assert_eq!(
+                memory.objects.lock().unwrap().contains_key(k),
+                i >= epoch as usize
+            );
+        }
+    }
+    memory.objects.lock().unwrap().insert(late.clone(), saved);
+    let retry = ns.collect_orphans(true, 1).await.unwrap();
+    assert_eq!(
+        (retry.epoch, retry.absent, retry.deleted_logs),
+        (Some(1), 1, 1)
+    );
+    assert_eq!(ns.gc_register().await.unwrap().0.cleaned_epoch, 3);
 }

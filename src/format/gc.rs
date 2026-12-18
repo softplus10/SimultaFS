@@ -134,7 +134,7 @@ impl Default for State {
     }
 }
 impl State {
-    pub const EPOCH_SECONDS: u64 = 3600;
+    pub const EPOCH_SECONDS: u64 = 600;
 
     /// Rotate at most once per maintenance CAS. Never catch up by skipping
     /// epochs: an upload could have started just before this scan.

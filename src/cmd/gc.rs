@@ -72,6 +72,12 @@ pub(super) fn run(args: Args) -> Result<(), ConnectionError> {
             "Reservations: {} logs, {} in closed epochs",
             report.logs, report.expired_logs
         );
+        if let Some(epoch) = report.epoch {
+            println!("Selected reservation epoch {epoch}");
+        }
+        if report.more_epochs {
+            println!("Additional closed epochs remain for subsequent batches.");
+        }
         if report.mismatched > 0 {
             eprintln!(
                 "Skipped {} mismatched reservation members and retained their logs.",

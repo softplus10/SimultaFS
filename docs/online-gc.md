@@ -20,7 +20,13 @@ simultafs gc --prefix test/ --password-file /private/password --orphans
   physical LIST.
 - `--orphans` lists only `namespace/reservations/`. It can run separately from
   compaction. It defers while a used-object scan or its manifest is active.
-  An unchanged log can cover a mix of live, failed and abandoned writes.
+  The CLI checks one nonempty closed epoch per call, oldest outstanding first.
+  It probes up to eight consecutive prefixes to cross empty epochs. Rerun
+  with `--delete` while additional epochs remain. Reports do not advance
+  progress. Background passes handle up to eight regular batches per poll
+  and check for late logs periodically. Once caught up, the collector lists
+  reservation names to rediscover late logs, even below the watermark.
+  The member limit must cover one full cohort.
 
 Mounts poll every 300 seconds by default with up to 10% jitter capped at
 30 seconds. They run used-object GC first, followed by orphan GC on success.
@@ -29,7 +35,7 @@ suppresses redundant polls. Use `format --gc-interval-seconds N
 --gc-retention-seconds N --gc-max-objects N` to set the encrypted policy.
 An interval of zero disables automatic collection. Default retention is 24
 hours. The upload clock is independent of the poll interval. Either collector
-can rotate the epoch when it is at least one hour old. A delayed scan advances
+can rotate the epoch when it is at least ten minutes old. A delayed scan advances
 at most one step. Newly issued IDs use `current_epoch`. A first publication
 can include uploads from any epoch in `(closed_epoch, current_epoch]`. The
 previous epoch remains open for a full interval after rotation. WAL

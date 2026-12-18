@@ -62,9 +62,8 @@ impl Volume {
                 match result {
                     Ok(report) => {
                         log::debug!("background online GC: {report:?}");
-                        match view.collect_orphans(true).await {
-                            Ok(orphans) => log::debug!("background orphan GC: {orphans:?}"),
-                            Err(e) => log::warn!("background orphan GC deferred: {e}"),
+                        if let Err(e) = view.background_orphans().await {
+                            log::warn!("background orphan GC deferred: {e}");
                         }
                         counter.fetch_add(1, Ordering::Relaxed);
                     }

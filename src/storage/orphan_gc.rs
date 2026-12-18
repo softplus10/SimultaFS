@@ -5,6 +5,9 @@ use crate::format::gc::Reservation;
 
 #[derive(Debug, Default)]
 pub struct OrphanGcReport {
+    /// One full epoch per batch. The watermark only tracks contiguous progress.
+    pub epoch: Option<u64>,
+    pub more_epochs: bool,
     pub logs: usize,
     pub expired_logs: usize,
     pub adopted: usize,
@@ -24,10 +27,14 @@ impl NamespaceStore {
     async fn reservation_inventory(
         &self,
         limit: usize,
-        closed: u64,
+        epoch: u64,
         report: &mut OrphanGcReport,
     ) -> Result<BTreeMap<String, Reservation>> {
-        let prefix = format!("{}namespace/reservations/", self.inner.prefix);
+        let prefix = format!(
+            "{}namespace/reservations/{}/",
+            self.inner.prefix,
+            self.cohort(epoch)
+        );
         let mut logs = BTreeMap::new();
         let mut remaining = limit;
         let mut next: Option<String> = None;
@@ -36,8 +43,6 @@ impl NamespaceStore {
             if page.objects.is_empty() && page.next.is_some() {
                 return Err("empty reservation listing page with continuation".into());
             }
-            // Open cohorts only cost LIST. They do not consume the
-            // decoded member budget or require a GET to count them.
             report.logs = report
                 .logs
                 .checked_add(page.objects.len())
@@ -49,9 +54,9 @@ impl NamespaceStore {
                     if self
                         .log_epoch(&object.key)
                         .ok_or("invalid reservation address")?
-                        > closed
+                        != epoch
                     {
-                        continue;
+                        return Err("reservation outside selected epoch".into());
                     }
                     let owner = self.clone();
                     let key = object.key.clone();
@@ -77,6 +82,51 @@ impl NamespaceStore {
             next = Some(token);
         }
         Ok(logs)
+    }
+
+    /// Discover stragglers without fetching or keeping the log bodies. Rotate
+    /// the starting point so one quarantined cohort cannot hide other logs.
+    async fn discover_epoch(
+        &self,
+        closed: u64,
+        skip: Option<u64>,
+        report: &mut OrphanGcReport,
+    ) -> Result<Option<u64>> {
+        let prefix = format!("{}namespace/reservations/", self.inner.prefix);
+        let pivot = u64::from_le_bytes(crypto::random_array()?) % closed.max(1);
+        let mut best = None;
+        let mut next: Option<String> = None;
+        let mut count = 0usize;
+        loop {
+            let page = self.inner.base.list_page(&prefix, next.as_deref()).await?;
+            if page.objects.is_empty() && page.next.is_some() {
+                return Err("empty reservation listing page with continuation".into());
+            }
+            count = count
+                .checked_add(page.objects.len())
+                .ok_or("reservation log count overflow")?;
+            for object in page.objects {
+                let epoch = self
+                    .log_epoch(&object.key)
+                    .ok_or("invalid reservation address")?;
+                if epoch <= closed && Some(epoch) != skip {
+                    if best.is_some_and(|(_, e)| e != epoch) {
+                        report.more_epochs = true;
+                    }
+                    let rank = (epoch <= pivot, epoch);
+                    best = Some(best.map_or(rank, |old| rank.min(old)));
+                }
+            }
+            let Some(token) = page.next else { break };
+            if token.is_empty() || next.as_ref() == Some(&token) {
+                return Err("invalid reservation continuation".into());
+            }
+            next = Some(token);
+        }
+        if best.is_none() {
+            report.logs = count
+        }
+        Ok(best.map(|(_, epoch)| epoch))
     }
 
     #[cfg(test)]
@@ -117,6 +167,15 @@ impl NamespaceStore {
         delete: bool,
         limit: usize,
     ) -> Result<OrphanGcReport> {
+        self.orphan_batch(delete, limit, None).await
+    }
+
+    pub(crate) async fn orphan_batch(
+        &self,
+        delete: bool,
+        limit: usize,
+        rediscover: Option<u64>,
+    ) -> Result<OrphanGcReport> {
         if limit == 0 {
             return Err("empty reservation inventory budget".into());
         }
@@ -131,15 +190,39 @@ impl NamespaceStore {
             report.deferred = true;
             return Ok(report);
         }
-        // Always rediscover late logs below the watermark. An old PUT can
-        // finish after the listing that originally drained its epoch.
-        let logs = self
-            .reservation_inventory(limit, closed_epoch, &mut report)
-            .await?;
+        let first = checkpoint.cleaned_epoch + 1;
+        let advancing = rediscover.is_none() && first <= closed_epoch;
+        let mut epoch = if advancing {
+            // Process the oldest outstanding prefix. Only a complete, verified
+            // handoff may advance the cursor, including for an empty epoch.
+            first
+        } else if let Some(epoch) = self
+            .discover_epoch(closed_epoch, rediscover, &mut report)
+            .await?
+        {
+            epoch
+        } else {
+            return Ok(report);
+        };
+        // A quiet writer can leave gaps. Bound empty-prefix probes as well
+        // as decoded members, and never skip a nonempty cohort.
+        let logs = loop {
+            let logs = self
+                .reservation_inventory(limit, epoch, &mut report)
+                .await?;
+            if !advancing || !logs.is_empty() || epoch == closed_epoch || epoch - first == 7 {
+                break logs;
+            }
+            epoch += 1;
+        };
+        if advancing {
+            report.more_epochs = epoch < closed_epoch;
+        }
+        report.epoch = Some(epoch);
         report.expired_logs = logs.len();
         if logs.is_empty() {
-            if delete && checkpoint.cleaned_epoch < closed_epoch {
-                checkpoint.cleaned_epoch = closed_epoch;
+            if delete && advancing {
+                checkpoint.cleaned_epoch = epoch;
                 report.deferred = !self.replace_gc(checkpoint, Some(&etag)).await?;
             }
             return Ok(report);
@@ -157,7 +240,6 @@ impl NamespaceStore {
                 return Err(e);
             }
         };
-        let mut drained = closed_epoch;
         let mut candidates = BTreeMap::new();
         let mut retired = BTreeSet::new();
         let mut collisions = BTreeSet::new();
@@ -195,9 +277,6 @@ impl NamespaceStore {
                     }
                 }
             }
-            if keep {
-                drained = drained.min(batch.epoch - 1);
-            }
             if !keep {
                 releasable.push(key);
             }
@@ -205,6 +284,9 @@ impl NamespaceStore {
         candidates.retain(|key, _| !collisions.contains(key));
         report.candidate_objects = candidates.len();
         report.candidate_logs = releasable.len();
+        if report.mismatched > 0 {
+            report.more_epochs = false;
+        }
         if !delete || (candidates.is_empty() && releasable.is_empty()) {
             return Ok(report);
         }
@@ -235,8 +317,8 @@ impl NamespaceStore {
             self.inner.base.delete(key).await?;
             report.deleted_logs += 1;
         }
-        if drained > checkpoint.cleaned_epoch {
-            checkpoint.cleaned_epoch = drained;
+        if advancing && report.mismatched == 0 {
+            checkpoint.cleaned_epoch = epoch;
             report.deferred = !self.replace_gc(checkpoint, Some(&etag)).await?;
         }
         Ok(report)

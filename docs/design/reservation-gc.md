@@ -37,7 +37,7 @@ commit together. The next rotation closes 7. Recheck the oldest dependency,
 including the tail of each release job, and the newest grant against the
 CAS base. Resolve an uncertain previous commit before enforcing closure.
 
-When the current epoch is at least an hour old, the next mutating used or
+When the current epoch is at least ten minutes old, the next mutating used or
 orphan scan can advance it by one and close through the previous epoch's
 predecessor. The namespace CAS sets the new start time to the sampled time.
 An overdue scan never skips the grace interval. Dry runs do not rotate.
@@ -222,22 +222,26 @@ Other members can proceed. Authentication and transport errors abort the pass.
 ## Request budget
 
 For `B` actual upload batches, add `B` log PUTs and eventually `B` log DELETEs.
-Each batch adds one ordered PUT before its payloads. For `N` listed logs
-and `C` closed logs a scan costs about `ceil(N / 1000)` LISTs (at least one)
-and `C` log GETs. Both open groups are skipped before GET. The default
-1,000,000-member budget covers decoded closed members. A completed scan
-records `cleaned_epoch` in G. Late logs below this watermark remain eligible
-on subsequent passes. A watermark never authorizes a write or a deletion.
+Each batch adds one ordered PUT before its payloads. The normal scan lists
+the opaque prefix for `G.cleaned_epoch + 1` and reads only that cohort. All
+members of a reservation must belong to the same epoch as its log. This
+keeps conflicting claims about one physical key together. Finish all LIST
+pages and verify collisions before issuing any DELETE. Advance G by CAS only
+after handing off the entire epoch. An empty epoch can advance too.
 
-At one batch per second and a scan every 300 seconds, about 3,600 logs
-close at each hourly rotation. Just before a steady-state rotation there can
-be 7,200 logs across the two open epochs. After rotation, about eight LISTs
-and 3,600 log GETs are needed if the backend returns 1,000 keys per page.
-Intermediate scans still list the open groups but issue no log GETs for
-them. Add any backlog, candidate reads, RC tree and history reads and
-deletion requests. Size the member budget for a full closing epoch. For
-example, 278 members per second for an hour exceeds the 1,000,000-member
-default. These are request estimates.
+Once caught up, a discovery pass lists reservation names, selects one closed
+cohort with a randomized starting point, then reads its complete prefix.
+Background GC also runs discovery every sixteenth processed epoch and on
+a mismatch, excluding the cohort just checked. Out-of-order cleanup never
+jumps the contiguous watermark. A delayed log can therefore be reclaimed
+after its original pass. A mismatch keeps the affected log and blocks
+watermark advancement across that cohort until resolved.
+
+With one batch per second, a 600-second rotation and 1,000 entries per
+LIST page, a typical closing epoch costs one LIST and 600 reservation GETs,
+plus candidate checks, ownership reads and deletes. Delayed rotations can
+increase the count. The default 1,000,000-member limit must cover a single
+cohort. A sustained 1,667 members per second for ten minutes exceeds it.
 
 ### Local MinIO measurements
 
