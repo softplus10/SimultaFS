@@ -31,6 +31,9 @@ impl Spec for TestTree {
     fn key(entry: &Entry) -> &u64 {
         &entry.key
     }
+    fn last(c: &Child) -> Option<&u64> {
+        Some(&c.last)
+    }
     fn first(child: &Child) -> &u64 {
         &child.first
     }
@@ -386,4 +389,56 @@ async fn streaming_build_consumes_a_fallible_cursor_in_order() {
         .map(Ok)
         .chain([Err("cursor failed".into())]);
     assert!(engine.build_sorted(failed, &mut writes).await.is_err());
+}
+
+#[tokio::test]
+async fn sparse_reads_and_range_removal_do_not_fetch_a_covered_branch() {
+    let store = Memory::default();
+    let engine = Engine::<TestTree, _>::new(&store);
+    let mut writes = vec![];
+    let root = engine
+        .build(entries(5000), &mut writes)
+        .await
+        .unwrap()
+        .root
+        .unwrap();
+    let input = Input::child(root.child.clone(), root.height);
+    let page = store.load(&input).await.unwrap().0;
+    let Page::Branch(children) = page.as_ref() else {
+        panic!()
+    };
+    let middle = children[1].clone();
+    let missing = store.pages.lock().unwrap().remove(&middle.id).unwrap();
+    let keys = std::collections::BTreeSet::from([0, 10, 4999, 5000]);
+    let found = engine.get_many(input.clone(), &keys).await.unwrap();
+    assert_eq!(found.keys().copied().collect::<Vec<_>>(), vec![0, 10, 4999]);
+    assert_eq!(
+        engine.get(input.clone(), 4999).await.unwrap().unwrap().key,
+        4999
+    );
+    let mut cursor = engine.range(input, 5..27);
+    let mut keys = vec![];
+    while let Some(rows) = cursor.next_batch(|_| Ok(true)).await.unwrap() {
+        keys.extend(rows.into_iter().map(|e| e.key));
+    }
+    assert_eq!(keys, (5..27).collect::<Vec<_>>());
+    let cut = middle.first - 3..middle.last + 5;
+    let out = engine
+        .remove_range(root, cut.clone(), &mut writes)
+        .await
+        .unwrap();
+    assert!(out.detached.iter().any(|r| r.child == middle));
+    assert!(out.finished.retired.iter().all(|a| a.id != middle.id));
+    let kept = out.finished.root.unwrap();
+    assert_eq!(
+        contents(&store, &kept).into_keys().collect::<Vec<_>>(),
+        (0..5000).filter(|k| !cut.contains(k)).collect::<Vec<_>>()
+    );
+    store.pages.lock().unwrap().insert(middle.id, missing);
+    writes.clear();
+    let out = engine
+        .remove_range(kept, 0..5000, &mut writes)
+        .await
+        .unwrap();
+    assert!(out.finished.root.is_none() && out.detached.len() == 1 && writes.is_empty());
 }

@@ -187,28 +187,40 @@ impl Volume {
     ) -> Result<Vec<Record>> {
         let Some(root) = root else { return Ok(vec![]) };
         root.validate()?;
-        let mut todo = vec![(root.child.clone(), root.height)];
+        let store = FileStore {
+            volume: self,
+            loaded: l,
+            cache: tokio::sync::Mutex::new(cache),
+        };
+        let engine = Engine::<FileTree, _>::new(&store);
+        let input = Input::child(root.child.clone(), root.height);
+        // An extent starting before the lower bound can overlap it.
+        let mut cursor = match range {
+            Some((_, end)) => engine.range(input, 0..end),
+            None => engine.scan(input),
+        };
         let mut seen = BTreeSet::new();
         let mut out = Vec::new();
-        while let Some((c, h)) = todo.pop() {
-            if range.is_some_and(|(a, b)| c.end <= a || c.first >= b) {
-                continue;
-            }
-            if !seen.insert(c.id)
-                || seen.len() as u64 > root.child.count * (u64::from(root.height) + 1)
-            {
-                return Err(Error::Invalid);
-            }
-            match self.index_page(l, &c, h, cache).await? {
-                Page::Leaf(records) => out.extend(
-                    records
-                        .into_iter()
-                        .filter(|r| range.is_none_or(|(a, b)| r.end > a && r.start < b)),
-                ),
-                Page::Branch(children) => {
-                    todo.extend(children.into_iter().rev().map(|c| (c, h - 1)))
+        while let Some(records) = cursor
+            .next_batch(|input| {
+                let (c, _) = input.expected.as_ref().ok_or(Error::Invalid)?;
+                if range.is_some_and(|(a, b)| c.end <= a || c.first >= b) {
+                    return Ok(false);
                 }
-            }
+                if !seen.insert(c.id)
+                    || seen.len() as u64 > root.child.count * (u64::from(root.height) + 1)
+                {
+                    return Err(Error::Invalid);
+                }
+                Ok(true)
+            })
+            .await?
+        {
+            out.extend(
+                records
+                    .into_iter()
+                    .filter(|r| range.is_none_or(|(a, _)| r.end > a)),
+            );
         }
         if range.is_none() && out.len() as u64 != root.child.count {
             return Err(Error::Invalid);
@@ -224,38 +236,42 @@ impl Volume {
         let InodeContent::Indexed(root) = &l.body.content else {
             return Err(Error::Invalid);
         };
-        let mut todo = root
-            .extents
-            .iter()
-            .map(|r| (r.child.clone(), r.height))
-            .collect::<Vec<_>>();
+        let Some(tree) = &root.extents else {
+            return Ok((vec![], vec![]));
+        };
         let mut seen = BTreeSet::new();
         let mut cache = BTreeMap::new();
         let mut pieces = vec![];
         let mut memory = vec![];
-        while let Some((child, height)) = todo.pop() {
-            if child.end <= start || child.first >= end {
-                continue;
-            }
-            if !seen.insert(child.id) {
-                return Err(Error::Invalid);
-            }
-            memory.push(
-                self.resources
-                    .work_memory(u64::from(child.len) * 8 + 1024)?,
-            );
-            match self.index_page(l, &child, height, &mut cache).await? {
-                Page::Branch(children) => {
-                    todo.extend(children.into_iter().rev().map(|c| (c, height - 1)))
+        let store = FileStore {
+            volume: self,
+            loaded: l,
+            cache: tokio::sync::Mutex::new(&mut cache),
+        };
+        let mut cursor =
+            Engine::<FileTree, _>::new(&store).scan(Input::child(tree.child.clone(), tree.height));
+        while let Some(records) = cursor
+            .next_batch(|input| {
+                let (child, _) = input.expected.as_ref().ok_or(Error::Invalid)?;
+                if child.end <= start || child.first >= end {
+                    return Ok(false);
                 }
-                Page::Leaf(records) => {
-                    for r in records {
-                        if r.end > root.size {
-                            return Err(Error::Invalid);
-                        }
-                        pieces.push(r.piece()?);
-                    }
+                if !seen.insert(child.id) {
+                    return Err(Error::Invalid);
                 }
+                memory.push(
+                    self.resources
+                        .work_memory(u64::from(child.len) * 8 + 1024)?,
+                );
+                Ok(true)
+            })
+            .await?
+        {
+            for r in records {
+                if r.end > root.size {
+                    return Err(Error::Invalid);
+                }
+                pieces.push(r.piece()?);
             }
         }
         Ok((pieces, memory))

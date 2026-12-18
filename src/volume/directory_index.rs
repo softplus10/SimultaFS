@@ -211,20 +211,13 @@ impl Volume {
                 .find(|e| e.name == name));
         }
         let root = Root::decode(bytes)?;
-        let mut child = root.child;
-        let mut height = root.height;
-        loop {
-            match self.read_page(loaded, &child, height).await? {
-                Page::Leaf(entries) => return Ok(entries.into_iter().find(|e| e.name == name)),
-                Page::Branch(children) => {
-                    let index = children
-                        .partition_point(|c| c.first.as_str() <= name)
-                        .saturating_sub(1);
-                    child = children[index].clone();
-                    height -= 1;
-                }
-            }
-        }
+        let store = DirectoryStore {
+            volume: self,
+            loaded,
+        };
+        Engine::<DirectoryTree, _>::new(&store)
+            .get(Input::child(root.child, root.height), name.to_owned())
+            .await
     }
     async fn lookup_inner(&self, id: [u8; 16], name: &str) -> Result<Option<Entry>> {
         self.read_consistent(id, |loaded| async move {
@@ -241,27 +234,31 @@ impl Volume {
             return Ok((Directory::decode(bytes)?, vec![]));
         }
         let root = Root::decode(bytes)?;
-        let mut todo = vec![(root.child, root.height)];
+        let store = DirectoryStore {
+            volume: self,
+            loaded,
+        };
+        let mut cursor =
+            Engine::<DirectoryTree, _>::new(&store).scan(Input::child(root.child, root.height));
         let mut seen = BTreeSet::new();
         let mut entries = Vec::new();
         let mut names = Vec::new();
-        while let Some((child, height)) = todo.pop() {
-            if !seen.insert(child.page.id)
-                || seen.len() as u64 > root.entries * (u64::from(root.height) + 1)
-            {
+        while let Some(leaf) = cursor
+            .next_batch(|input| {
+                let (child, _) = input.expected.as_ref().ok_or(Error::Invalid)?;
+                if !seen.insert(child.page.id)
+                    || seen.len() as u64 > root.entries * (u64::from(root.height) + 1)
+                {
+                    return Err(Error::Invalid);
+                }
+                names.push(self.page_name(&child.page)?);
+                Ok(true)
+            })
+            .await?
+        {
+            entries.extend(leaf);
+            if entries.len() as u64 > root.entries {
                 return Err(Error::Invalid);
-            }
-            names.push(self.page_name(&child.page)?);
-            match self.read_page(loaded, &child, height).await? {
-                Page::Leaf(leaf) => {
-                    entries.extend(leaf);
-                    if entries.len() as u64 > root.entries {
-                        return Err(Error::Invalid);
-                    }
-                }
-                Page::Branch(children) => {
-                    todo.extend(children.into_iter().rev().map(|child| (child, height - 1)))
-                }
             }
         }
         if entries.len() as u64 != root.entries {
