@@ -1,4 +1,7 @@
-use simultafs::volume::WriterPolicy;
+use simultafs::{
+    format::gc::Deferral,
+    volume::{GcStatus, WriterPolicy},
+};
 use std::path::PathBuf;
 
 use clap::Args as ClapArgs;
@@ -45,6 +48,9 @@ pub(super) struct Args {
     /// Soft elapsed time at safe online checkpoints, in seconds.
     #[arg(long, requires = "online", conflicts_with_all = ["offline", "orphans"], value_parser = clap::value_parser!(u64).range(1..))]
     batch_seconds: Option<u64>,
+    /// Run online deletion batches until complete, retrying transient contention.
+    #[arg(long, requires_all = ["online", "delete"], conflicts_with_all = ["offline", "orphans"])]
+    until_complete: bool,
 }
 
 pub(super) fn run(args: Args) -> Result<(), ConnectionError> {
@@ -61,6 +67,7 @@ pub(super) fn run(args: Args) -> Result<(), ConnectionError> {
         batch_generations,
         batch_deletes,
         batch_seconds,
+        until_complete,
     } = args;
     if delete && !offline && !online && !orphans {
         return Err("--delete requires --online, --orphans or --offline".into());
@@ -84,6 +91,31 @@ pub(super) fn run(args: Args) -> Result<(), ConnectionError> {
             "Reservations: {} logs, {} in closed epochs",
             report.logs, report.expired_logs
         );
+        if let Some(epoch) = report.epoch {
+            println!("Selected reservation epoch {epoch}");
+        }
+        if report.more_epochs {
+            println!("Additional closed epochs remain for subsequent batches.");
+        }
+        if let Some(min) = report.budget_min_members {
+            eprintln!(
+                "Reservation inventory needs at least {min} members. No objects or logs were deleted."
+            );
+        }
+        for entry in &report.deferred_epochs {
+            let epoch = entry.epoch;
+            match entry.reason {
+                Deferral::Mismatch { failures, retry_at } => eprintln!(
+                    "Epoch {epoch} deferred for mismatch ({failures} failures). Retry after Unix time {retry_at}."
+                ),
+                Deferral::BudgetExceeded { min_members } => eprintln!(
+                    "Epoch {epoch} deferred until the member budget is at least {min_members}."
+                ),
+            }
+        }
+        if report.deferred_index_full {
+            eprintln!("Deferral index full. Additional logs remain discoverable by listing.");
+        }
         if report.mismatched > 0 {
             eprintln!(
                 "Skipped {} mismatched reservation members and retained their logs.",
@@ -119,28 +151,44 @@ pub(super) fn run(args: Args) -> Result<(), ConnectionError> {
         if let Some(n) = batch_seconds {
             batch.duration = std::time::Duration::from_secs(n);
         }
-        let report = runtime.block_on(volume.collect_garbage_online_batch(delete, batch))?;
-        println!("Batch status: {:?}", report.status);
-        let retention_seconds = volume.gc_policy().retention_seconds;
-        println!(
-            "Mode: online {} (retention {} seconds)",
-            if delete { "collection" } else { "report only" },
-            retention_seconds
-        );
-        println!(
-            "History: {} records, {} retained roots, {} expired roots",
-            report.history_records, report.retained_roots, report.expired_roots
-        );
-        println!(
-            "Candidates: {} metadata objects, {} packs; {} snapshot-protected packs",
-            report.candidate_metadata, report.candidate_packs, report.snapshot_protected_packs
-        );
-        println!("Pruned unlinked inodes: {}", report.unlinked_inodes_pruned);
-        println!(
-            "Deleted: {} objects; resumed: {}",
-            report.deleted_objects, report.resumed_deletions
-        );
-        return Ok(());
+        let mut deferrals = 0;
+        loop {
+            let report = runtime.block_on(volume.collect_garbage_online_batch(delete, batch))?;
+            println!("Batch status: {:?}", report.status);
+            let retention_seconds = volume.gc_policy().retention_seconds;
+            println!(
+                "Mode: online {} (retention {} seconds)",
+                if delete { "collection" } else { "report only" },
+                retention_seconds
+            );
+            println!(
+                "History: {} records, {} retained roots, {} expired roots",
+                report.history_records, report.retained_roots, report.expired_roots
+            );
+            println!(
+                "Candidates: {} metadata objects, {} packs; {} snapshot-protected packs",
+                report.candidate_metadata, report.candidate_packs, report.snapshot_protected_packs
+            );
+            println!("Pruned unlinked inodes: {}", report.unlinked_inodes_pruned);
+            println!(
+                "Deleted: {} objects; resumed: {}",
+                report.deleted_objects, report.resumed_deletions
+            );
+            if !until_complete || report.status == GcStatus::Complete {
+                return Ok(());
+            }
+            if report.status == GcStatus::Deferred {
+                if deferrals >= 8 {
+                    return Err("online GC still contended after eight retries".into());
+                }
+                if let Some(delay) = report.status.retry_delay(deferrals) {
+                    std::thread::sleep(delay);
+                }
+                deferrals += 1;
+            } else {
+                deferrals = 0;
+            }
+        }
     }
     let max_objects = max_objects
         .map(usize::try_from)
@@ -196,6 +244,22 @@ pub(super) fn run(args: Args) -> Result<(), ConnectionError> {
 #[cfg(test)]
 mod tests {
     use clap::Parser;
+
+    #[test]
+    fn until_complete_requires_mutating_online_collection() {
+        let args = ["simultafs", "gc", "--bucket", "b", "--until-complete"];
+        for flags in [
+            vec!["--online"],
+            vec!["--offline", "--delete"],
+            vec!["--orphans", "--delete"],
+        ] {
+            assert!(crate::cmd::Cli::try_parse_from(args.into_iter().chain(flags)).is_err());
+        }
+        assert!(
+            crate::cmd::Cli::try_parse_from(args.into_iter().chain(["--online", "--delete"]))
+                .is_ok()
+        );
+    }
 
     #[test]
     fn batch_options_require_online_mode_and_positive_values() {

@@ -32,6 +32,7 @@ pub struct GcPolicyUpdate {
     pub interval_seconds: Option<u64>,
     pub retention_seconds: Option<u64>,
     pub max_objects: Option<u64>,
+    pub target_objects: Option<u64>,
 }
 
 pub(super) fn select_slot(header: &Header, slot: Option<[u8; 16]>) -> Result<[u8; 16]> {
@@ -118,6 +119,7 @@ impl HeaderSession {
                 .retention_seconds
                 .unwrap_or(current.retention_seconds),
             max_objects: update.max_objects.unwrap_or(current.max_objects),
+            target_objects: update.target_objects.unwrap_or(current.target_objects),
         };
         policy.validate()?;
         unlocked.config.gc = policy;

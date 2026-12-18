@@ -587,6 +587,10 @@ impl Volume {
                     .await?;
                 report.resumed_deletions += done;
                 batch.deletions -= done;
+                if more && done == 0 {
+                    report.status = GcStatus::Deferred;
+                    return Ok(report);
+                }
                 if more || batch.deletions == 0 || start.elapsed() >= batch.duration {
                     report.status = GcStatus::MoreWork;
                     return Ok(report);
@@ -617,6 +621,10 @@ impl Volume {
                     report.deleted_objects += done;
                     batch.deletions -= done;
                     batch.generations -= report.expired_roots;
+                    if more && done == 0 {
+                        report.status = GcStatus::Deferred;
+                        return Ok(report);
+                    }
                     if more
                         || report.status == GcStatus::MoreWork
                         || (follow_up
@@ -664,15 +672,17 @@ impl Volume {
         let namespace = self.store.namespace_store().ok_or(Error::Invalid)?;
         let view = self.view(namespace.frozen(root.tree.clone().ok_or(Error::Invalid)?));
         use gc::Identity;
-        let clock = now()?;
-        let mut window = online_batch::Window::new(root);
-        namespace
-            .gc_visit_history(root, options.max_objects, |r, h| {
-                let expired = h.retired_at.saturating_add(options.retention.as_secs()) <= clock;
-                window.push(r, h, expired, *batch);
-            })
+        let window = namespace
+            .gc_window(
+                root,
+                options.max_objects,
+                now()?,
+                options.retention.as_secs(),
+                batch.generations,
+                batch.history_bytes,
+            )
             .await?;
-        let prefix = window.prefix.make_contiguous();
+        let prefix = &window.prefix;
         *report = OnlineGcReport {
             status: if window.more {
                 GcStatus::MoreWork
@@ -688,8 +698,12 @@ impl Volume {
             ..Default::default()
         };
         if prefix.is_empty() {
-            if options.delete {
-                namespace.gc_finish_idle(root).await?;
+            if options.delete
+                && namespace
+                    .gc_finish_indexed(root, &window.additions, options.max_objects)
+                    .await?
+            {
+                report.status = GcStatus::MoreWork;
             }
             return Ok(GcStep::Done);
         }
@@ -778,7 +792,9 @@ impl Volume {
                 if !done {
                     // Cursor commits survive retries. The delta containing the
                     // job stays reachable until the final page is processed.
-                    namespace.gc_finish_idle(root).await?;
+                    namespace
+                        .gc_finish_indexed(root, &window.additions, options.max_objects)
+                        .await?;
                     report.status = if batch.release_pages == 0 {
                         GcStatus::MoreWork
                     } else {
@@ -805,6 +821,10 @@ impl Volume {
         if keys.len() > options.max_objects {
             return Err(Error::TooLarge);
         }
+        index.delta_additions = window.additions;
+        index
+            .delta_additions
+            .retain(|entry| entry.generation >= window.boundary.generation);
         if namespace.gc_install(root, &index, &keys).await? {
             Ok(GcStep::Installed { follow_up })
         } else {

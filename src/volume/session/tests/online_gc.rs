@@ -666,6 +666,7 @@ async fn background_gc_collects_without_a_manual_command() {
         interval_seconds: 1,
         retention_seconds: 0,
         max_objects: 10_000,
+        ..Default::default()
     };
     let v = volume_with_gc_policy(&server, gc).await;
     let reopened = Volume::open(
@@ -1245,4 +1246,44 @@ async fn small_gc_batches_make_progress_without_relaxing_inventory_limits() {
         assert_eq!(report.status, GcStatus::MoreWork);
     }
     panic!("bounded online GC did not finish");
+}
+
+#[tokio::test]
+async fn snapshot_drop_after_an_indexed_batch_cut_keeps_the_old_pack_pinned() {
+    use crate::volume::{GcBatch, GcStatus};
+    let server = Server::new();
+    let v = volume(&server).await;
+    let ns = v.store.namespace_store().unwrap();
+    let id = v.create(v.root, "cut", FILE).await.unwrap().body.id;
+    write(&v, &server, id, 41).await;
+    let old = packs(&v, id).await;
+    let info = v
+        .create_snapshot("saved", SnapshotOptions::default())
+        .await
+        .unwrap();
+    write(&v, &server, id, 42).await;
+    let cut = ns.gc_root().await.unwrap().0.generation;
+    v.delete_snapshot(info.id, SnapshotOptions::default())
+        .await
+        .unwrap();
+    ns.close_uploads().await;
+    v.collect_garbage_online_with_options(OnlineGcOptions {
+        retention: Duration::from_secs(86400),
+        ..options()
+    })
+    .await
+    .unwrap();
+    let g = ns.gc_register().await.unwrap().0;
+    assert!(g.delta.as_ref().unwrap().drops);
+    let batch = GcBatch {
+        generations: (cut - g.applied) as usize,
+        ..Default::default()
+    };
+    let first = v.collect_garbage_online_batch(true, batch).await.unwrap();
+    assert_eq!(first.status, GcStatus::MoreWork);
+    assert_eq!(ns.gc_register().await.unwrap().0.applied, cut);
+    assert!(exists(&server, &v, &old));
+    v.collect_garbage_online(true).await.unwrap();
+    assert!(!exists(&server, &v, &old));
+    assert_eq!(data(&v, &server, id).await, vec![42; 8192]);
 }

@@ -1,11 +1,7 @@
 //! Soft budgets apply between safe commit boundaries. The configured object
 //! limit still bounds validation of the whole input.
 use super::*;
-use crate::format::{
-    gc::History,
-    namespace::{Reference, Root},
-};
-use std::{collections::VecDeque, time::Duration};
+use std::time::Duration;
 
 #[derive(Clone, Copy, Debug)]
 pub struct GcBatch {
@@ -35,54 +31,18 @@ pub enum GcStatus {
     Deferred,
 }
 
-pub(super) struct Window {
-    pub boundary: Root,
-    pub pins: Vec<u64>,
-    pub total: usize,
-    pub more: bool,
-    pub prefix: VecDeque<(Reference, History)>,
-    bytes: u64,
-}
-impl Window {
-    pub fn new(root: &Root) -> Self {
-        Self {
-            boundary: root.clone(),
-            pins: vec![],
-            total: 0,
-            more: false,
-            prefix: VecDeque::new(),
-            bytes: 0,
-        }
-    }
-
-    // Newest arrives first. Keep the oldest eligible contiguous records,
-    // retaining the tree immediately after the cut for metadata deltas.
-    fn defer(&mut self) {
-        let (r, h) = self.prefix.pop_front().expect("nonempty window");
-        self.bytes -= u64::from(r.len);
-        self.boundary.generation = h.generation;
-        self.boundary.tree = h.tree;
-        self.pins.extend(h.retired_snapshots);
-    }
-    pub fn push(&mut self, r: Reference, h: History, expired: bool, batch: GcBatch) {
-        self.total += 1;
-        self.bytes += u64::from(r.len);
-        self.prefix.push_back((r, h));
-        if !expired {
-            // A clock reversal can put an expired record after a live one.
-            while !self.prefix.is_empty() {
-                self.defer()
-            }
-            self.more = false;
-        } else {
-            // Permit a single large generation to ensure forward progress.
-            while self.prefix.len() > 1
-                && (self.prefix.len() > batch.generations || self.bytes > batch.history_bytes)
-            {
-                self.defer();
-                self.more = true;
-            }
-        }
+impl GcStatus {
+    /// Delay between automatic passes. A successful pass resets contention.
+    pub fn retry_delay(self, deferrals: u32) -> Option<Duration> {
+        let base = match self {
+            Self::Complete => return None,
+            Self::MoreWork => 250,
+            Self::Deferred => 250u64 << deferrals.min(7),
+        };
+        let jitter = u32::from_le_bytes(crypto::random_array().unwrap_or_default());
+        Some(Duration::from_millis(
+            (base + u64::from(jitter) % base).min(30_000),
+        ))
     }
 }
 
@@ -93,14 +53,45 @@ impl Volume {
         batch: GcBatch,
     ) -> Result<OnlineGcReport> {
         let policy = self.gc_policy();
-        self.run_online_batch(
-            OnlineGcOptions {
-                delete,
-                retention: Duration::from_secs(policy.retention_seconds),
-                max_objects: usize::try_from(policy.max_objects).map_err(|_| Error::TooLarge)?,
-            },
-            batch,
-        )
-        .await
+        let result = self
+            .run_online_batch(
+                OnlineGcOptions {
+                    delete,
+                    retention: Duration::from_secs(policy.retention_seconds),
+                    max_objects: usize::try_from(policy.max_objects)
+                        .map_err(|_| Error::TooLarge)?,
+                },
+                batch,
+            )
+            .await;
+        match result {
+            Err(Error::Conflict) if delete => Ok(OnlineGcReport {
+                status: GcStatus::Deferred,
+                ..Default::default()
+            }),
+            Err(Error::Other(e)) if delete && e.is::<crate::storage::namespace::GcContention>() => {
+                Ok(OnlineGcReport {
+                    status: GcStatus::Deferred,
+                    ..Default::default()
+                })
+            }
+            result => result,
+        }
     }
+}
+
+#[test]
+fn contention_retries_are_short_and_capped() {
+    assert_eq!(GcStatus::Complete.retry_delay(0), None);
+    for attempt in 0..7 {
+        let ms = GcStatus::Deferred.retry_delay(attempt).unwrap().as_millis();
+        let base = 250u128 << attempt;
+        assert!((base..(base * 2)).contains(&ms));
+    }
+    assert_eq!(
+        GcStatus::Deferred.retry_delay(u32::MAX),
+        Some(Duration::from_secs(30))
+    );
+    let ms = GcStatus::MoreWork.retry_delay(20).unwrap().as_millis();
+    assert!((250..500).contains(&ms));
 }

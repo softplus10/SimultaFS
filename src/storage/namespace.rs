@@ -89,6 +89,8 @@ impl PageCache {
 mod object_name;
 pub(crate) use object_name::{Kind, pack_epoch};
 type Prepared = crate::btree::Prepared<tree::Metadata>;
+#[path = "delta_index.rs"]
+mod delta_index;
 #[path = "online_gc.rs"]
 mod online_gc;
 #[path = "rc.rs"]
@@ -97,7 +99,7 @@ mod rc;
 mod rc_rebuild;
 #[path = "rc_tree.rs"]
 mod rc_tree;
-pub(crate) use online_gc::Census;
+pub(crate) use online_gc::{Census, GcContention};
 pub(crate) use rc_rebuild::Rebuild;
 #[path = "reservation.rs"]
 mod reservation;
@@ -159,6 +161,7 @@ struct Inner {
 }
 #[derive(Clone)]
 pub struct NamespaceStore {
+    target_objects: u64,
     inner: Arc<Inner>,
 }
 #[derive(Clone)]
@@ -284,6 +287,7 @@ impl NamespaceStore {
         suite: Algorithm,
     ) -> Self {
         Self {
+            target_objects: crate::format::header::GcPolicy::DEFAULT.target_objects,
             inner: Arc::new(Inner {
                 base,
                 prefix,
@@ -302,6 +306,10 @@ impl NamespaceStore {
             }),
         }
     }
+    pub(crate) fn with_epoch_target(mut self, target: u64) -> Self {
+        self.target_objects = target;
+        self
+    }
     /// Start offline integrity scans with cold immutable caches.
     pub fn with_empty_caches(&self) -> Self {
         Self::new(
@@ -311,6 +319,7 @@ impl NamespaceStore {
             SecretKey::from_bytes(self.inner.key.0),
             self.inner.suite.clone(),
         )
+        .with_epoch_target(self.target_objects)
     }
     #[cfg(test)]
     pub(crate) fn evict_value_cache(&self) {

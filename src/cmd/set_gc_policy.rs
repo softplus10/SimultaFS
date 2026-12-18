@@ -9,7 +9,10 @@ use simultafs::{
 };
 
 #[derive(ClapArgs)]
-#[command(group(ArgGroup::new("policy").args(["interval_seconds", "retention_seconds", "max_objects"]).required(true).multiple(true)))]
+#[command(group(ArgGroup::new("policy")
+    .args(["interval_seconds", "retention_seconds", "max_objects", "target_objects"])
+    .required(true)
+    .multiple(true)))]
 pub(super) struct Args {
     #[command(flatten)]
     key: KeyArgs,
@@ -25,6 +28,9 @@ pub(super) struct Args {
     /// Bound history, marks and the deletion plan for each online sweep.
     #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
     max_objects: Option<u64>,
+    /// Rotate allocation near this many reservation log objects.
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+    target_objects: Option<u64>,
 }
 
 pub(super) fn run(args: Args) -> Result<(), ConnectionError> {
@@ -46,14 +52,18 @@ pub(super) fn run(args: Args) -> Result<(), ConnectionError> {
                     interval_seconds: args.interval_seconds,
                     retention_seconds: args.retention_seconds,
                     max_objects: args.max_objects,
+                    target_objects: args.target_objects,
                 },
             )
             .await
             .map_err(ConnectionError::from)
     })?;
     println!(
-        "Online GC policy updated (interval {} seconds, retention {} seconds, max objects {})",
-        policy.interval_seconds, policy.retention_seconds, policy.max_objects
+        "Online GC policy updated (interval {} seconds, retention {} seconds, max objects {}, target logs {})",
+        policy.interval_seconds,
+        policy.retention_seconds,
+        policy.max_objects,
+        policy.target_objects
     );
     Ok(())
 }

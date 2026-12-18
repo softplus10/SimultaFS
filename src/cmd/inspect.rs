@@ -56,8 +56,11 @@ pub(super) fn run(args: Args) -> Result<(), ConnectionError> {
     println!("Header cipher ID: {}", h.protected.algorithm.id);
     if let Some(policy) = gc_policy {
         println!(
-            "Online GC: interval={} seconds (0 means manual), retention={} seconds, max objects={}",
-            policy.interval_seconds, policy.retention_seconds, policy.max_objects
+            "Online GC: interval={} seconds (0 means manual), retention={} seconds, max objects={}, target logs={}",
+            policy.interval_seconds,
+            policy.retention_seconds,
+            policy.max_objects,
+            policy.target_objects
         );
     }
     println!("Keyslots: {}", h.keyslots.len());

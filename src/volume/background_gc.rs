@@ -5,6 +5,7 @@ use std::time::Duration;
 
 pub struct BackgroundGc {
     task: tokio::task::JoinHandle<()>,
+    probe: tokio::task::JoinHandle<()>,
     completed: Arc<AtomicU64>,
 }
 impl BackgroundGc {
@@ -15,6 +16,7 @@ impl BackgroundGc {
 impl Drop for BackgroundGc {
     fn drop(&mut self) {
         self.task.abort();
+        self.probe.abort();
     }
 }
 impl Volume {
@@ -27,25 +29,59 @@ impl Volume {
             return Err(Error::Invalid);
         }
         let weak = Arc::downgrade(self);
+        let mut probes = self
+            .store
+            .namespace_store()
+            .ok_or(Error::Invalid)?
+            .reservation_probes();
+        let probe = tokio::spawn(async move {
+            while probes.changed().await.is_ok() {
+                let Some(ns) = weak.upgrade().and_then(|v| v.store.namespace_store()) else {
+                    break;
+                };
+                let result: Result<()> = async {
+                    ns.probe_epoch(super::online_gc::now()?).await?;
+                    Ok(())
+                }
+                .await;
+                if let Err(e) = result {
+                    log::warn!("reservation epoch check deferred: {e}");
+                }
+            }
+        });
+        let weak = Arc::downgrade(self);
         let completed = Arc::new(AtomicU64::new(0));
         let counter = completed.clone();
         let task = tokio::spawn(async move {
-            let mut follow_up = false;
+            let mut catch_up = false;
+            let mut next_online = None;
+            let mut deferrals = 0u32;
             loop {
-                // Spread simultaneous mounts over up to 10% of the interval.
-                let jitter = u32::from_le_bytes(crypto::random_array().unwrap_or_default());
-                let window = (interval.as_millis() / 10).min(30_000) as u64;
-                let delay = if follow_up {
-                    Duration::from_millis(250 + u64::from(jitter) % 250)
+                // Orphan-only bursts preserve the online deadline. Expedited
+                // retries bypass the shared last-collection suppression below.
+                let (deadline, expedited) = *next_online.get_or_insert_with(|| {
+                    let jitter = u32::from_le_bytes(crypto::random_array().unwrap_or_default());
+                    let window = (interval.as_millis() / 10).min(30_000) as u64;
+                    let delay = interval + Duration::from_millis(u64::from(jitter) % (window + 1));
+                    (tokio::time::Instant::now() + delay, false)
+                });
+                let wake = if catch_up {
+                    deadline.min(tokio::time::Instant::now() + Duration::from_millis(500))
                 } else {
-                    interval + Duration::from_millis(u64::from(jitter) % (window + 1))
+                    deadline
                 };
-                tokio::time::sleep(delay).await;
+                tokio::time::sleep_until(wake).await;
+                let orphan_only = tokio::time::Instant::now() < deadline;
+                catch_up = false;
+                if !orphan_only {
+                    next_online = None;
+                }
                 let Some(volume) = weak.upgrade() else { break };
                 let Some(namespace) = volume.store.namespace_store() else {
                     break;
                 };
-                if !follow_up
+                if !orphan_only
+                    && !expedited
                     && let Ok((root, _)) = namespace.gc_root().await
                     && let Ok((gc, _)) = namespace.gc_register().await
                     && gc.pending.is_none()
@@ -62,27 +98,39 @@ impl Volume {
                 view.commits = Arc::new(Mutex::new(None));
                 view.journal = Arc::new(Mutex::new(None));
                 drop(volume);
-                follow_up = false;
-                let result = view.collect_garbage_online(true).await;
-                match result {
-                    Ok(report) => {
-                        follow_up = report.status == GcStatus::MoreWork;
-                        if report.status == GcStatus::Deferred {
+                if !orphan_only {
+                    match view.collect_garbage_online(true).await {
+                        Ok(report) => {
+                            log::debug!("background online GC: {report:?}");
+                            next_online = report
+                                .status
+                                .retry_delay(deferrals)
+                                .map(|delay| (tokio::time::Instant::now() + delay, true));
+                            if report.status == GcStatus::Deferred {
+                                deferrals = deferrals.saturating_add(1);
+                                continue;
+                            }
+                            deferrals = 0;
+                        }
+                        Err(e) => {
+                            log::warn!("background online GC deferred: {e}");
                             continue;
                         }
-                        // The orphan collector independently defers under a pending
-                        // manifest. Let it run between committed history windows.
-                        log::debug!("background online GC: {report:?}");
-                        match view.collect_orphans(true).await {
-                            Ok(orphans) => log::debug!("background orphan GC: {orphans:?}"),
-                            Err(e) => log::warn!("background orphan GC deferred: {e}"),
-                        }
-                        counter.fetch_add(1, Ordering::Relaxed);
                     }
-                    Err(e) => log::warn!("background online GC deferred: {e}"),
+                }
+                match view.background_orphans().await {
+                    Ok(more) => catch_up = more,
+                    Err(e) => log::warn!("background orphan GC deferred: {e}"),
+                }
+                if !orphan_only {
+                    counter.fetch_add(1, Ordering::Relaxed);
                 }
             }
         });
-        Ok(Some(BackgroundGc { task, completed }))
+        Ok(Some(BackgroundGc {
+            task,
+            probe,
+            completed,
+        }))
     }
 }

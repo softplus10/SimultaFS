@@ -6,6 +6,8 @@ use super::{
 use serde::{Deserialize, Serialize};
 
 pub const VERSION: u16 = 14;
+// Only the inner root frame changes. Keep the existing envelope AAD and pages.
+const ROOT_VERSION: u16 = 15;
 pub const MAX_INLINE: usize = 4096;
 pub const MAX_PAGE: usize = 64 * 1024;
 pub const MAX_ROOT: usize = 16 * 1024;
@@ -41,12 +43,12 @@ impl Reference {
     }
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Root {
+pub struct RootRecord<G> {
     pub generation: u64,
     pub tree: Option<Reference>,
     #[serde(deserialize_with = "codec::bounded::<_, _, RECENT_COMMITS>")]
     pub recent: Vec<(u64, [u8; 16])>,
-    pub gc: super::gc::State,
+    pub gc: G,
     #[serde(deserialize_with = "codec::bounded::<_, _, MAX_FLOCK_LEASES>")]
     pub flock_leases: Vec<FlockLease>,
 }
@@ -131,12 +133,60 @@ pub fn open(
     )?;
     crate::crypto::encryption::open(&env.region, key, &aad(fs, name, &env.region)?)
 }
+pub type Root = RootRecord<super::gc::State>;
+type LegacyState = (
+    u64,
+    Option<Reference>,
+    Option<Reference>,
+    u64,
+    u64,
+    u64,
+    u64,
+    u64,
+);
 impl Root {
     pub fn encode(&self) -> Result<Vec<u8>, FormatError> {
-        codec::frame(b"SMTFSNSR", VERSION, MAX_ROOT, self)
+        codec::frame(b"SMTFSNSR", ROOT_VERSION, MAX_ROOT, self)
     }
     pub fn decode(bytes: &[u8]) -> Result<Self, FormatError> {
-        let root: Self = codec::unframe(b"SMTFSNSR", VERSION, MAX_ROOT, bytes)?;
+        let root: Self = if bytes.get(8..10) == Some(&VERSION.to_le_bytes()) {
+            let old: RootRecord<LegacyState> =
+                codec::unframe(b"SMTFSNSR", VERSION, MAX_ROOT, bytes)?;
+            let (
+                control,
+                history,
+                scanning,
+                last_collection,
+                floor,
+                current_epoch,
+                closed_epoch,
+                epoch_started,
+            ) = old.gc;
+            let retired_at = match current_epoch.checked_sub(closed_epoch) {
+                Some(1) => vec![],
+                Some(2) => vec![epoch_started],
+                _ => return Err(FormatError::Invalid("legacy epoch window")),
+            };
+            Self {
+                generation: old.generation,
+                tree: old.tree,
+                recent: old.recent,
+                flock_leases: old.flock_leases,
+                gc: super::gc::State {
+                    control,
+                    history,
+                    scanning,
+                    last_collection,
+                    floor,
+                    current_epoch,
+                    closed_epoch,
+                    epoch_started,
+                    retired_at,
+                },
+            }
+        } else {
+            codec::unframe(b"SMTFSNSR", ROOT_VERSION, MAX_ROOT, bytes)?
+        };
         root.gc.validate(root.generation)?;
         if root
             .flock_leases
@@ -232,4 +282,28 @@ impl Page {
         page.validate_context(context)?;
         Ok(page)
     }
+}
+
+#[test]
+fn migrate_legacy_open_epochs_without_shortening_grace() {
+    let legacy = |closed| {
+        let old = RootRecord::<LegacyState> {
+            generation: 7,
+            tree: None,
+            recent: (1..=7).map(|i| (i, [i as u8; 16])).collect(),
+            gc: (9, None, None, 111, 5, 8, closed, 1234),
+            flock_leases: vec![],
+        };
+        codec::frame(b"SMTFSNSR", VERSION, MAX_ROOT, &old).unwrap()
+    };
+    assert!(Root::decode(&legacy(5)).is_err());
+    assert!(Root::decode(&legacy(7)).unwrap().gc.retired_at.is_empty());
+    let old = Root::decode(&legacy(6)).unwrap();
+    let mut gc = Root::decode(&old.encode().unwrap()).unwrap().gc;
+    assert_eq!((gc.control, gc.floor, gc.last_collection), (9, 5, 111));
+    assert_eq!(gc.retired_at, [1234]);
+    gc.maintain(1234 + 7199, false).unwrap();
+    assert_eq!(gc.closed_epoch, 6);
+    gc.maintain(1234 + 7200, false).unwrap();
+    assert_eq!(gc.closed_epoch, 7);
 }
