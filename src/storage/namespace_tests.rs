@@ -2678,3 +2678,71 @@ async fn delta_index_skips_retained_history_and_joins_a_new_winning_tail() {
     );
     assert!(ns.gc_register().await.unwrap().0.delta.is_none());
 }
+
+#[tokio::test]
+async fn reservation_writes_signal_one_async_probe_without_waiting_for_list() {
+    let (memory, ns) = setup().await;
+    let mut probes = ns.reservation_probes();
+    let lists = memory.lists.load(Ordering::SeqCst);
+    assert!(!probes.has_changed().unwrap());
+    for i in 0..3 {
+        let key = ns.pack_name(ns.new_pack_id(false).unwrap());
+        ns.put_data(&key, vec![i], None).await.unwrap();
+        assert_eq!(probes.has_changed().unwrap(), i == 0);
+        probes.borrow_and_update();
+    }
+    assert_eq!(memory.lists.load(Ordering::SeqCst), lists);
+}
+
+#[tokio::test]
+async fn oversized_epoch_is_preserved_and_retried_after_budget_increase() {
+    use crate::format::gc::Deferral;
+    let (m, ns) = setup().await;
+    let mut keys = vec![];
+    for epoch in 1..=2 {
+        for _ in 0..(3 - epoch) {
+            let key = ns.pack_name(ns.new_pack_id(false).unwrap());
+            ns.put_data(&key, vec![1], None).await.unwrap();
+            keys.push(key);
+        }
+        ns.tick_epoch().await;
+    }
+    ns.tick_epoch().await;
+    let before = reservation_keys(&m);
+    let preview = ns.collect_orphans(false, 1).await.unwrap();
+    assert_eq!(preview.budget_min_members, Some(2));
+    assert!(preview.more_epochs);
+    let g = ns.gc_register().await.unwrap().0;
+    assert_eq!(g.cleaned_epoch, 0);
+    assert!(g.deferred_epochs.is_empty());
+    let first = ns.collect_orphans(true, 1).await.unwrap();
+    assert_eq!(first.cleaned_epoch, 1);
+    assert!(first.more_epochs);
+    assert_eq!(first.deleted_objects + first.deleted_logs, 0);
+    assert_eq!(reservation_keys(&m), before);
+    assert_eq!(
+        first.deferred_epochs[0].reason,
+        Deferral::BudgetExceeded { min_members: 2 }
+    );
+    let peer = ns.with_empty_caches();
+    let second = peer.collect_orphans(true, 1).await.unwrap();
+    assert_eq!(second.cleaned_epoch, 2);
+    assert_eq!(second.deleted_objects, 1);
+    assert_eq!(second.deferred_epochs, first.deferred_epochs);
+    assert!(
+        keys[..2]
+            .iter()
+            .all(|k| m.objects.lock().unwrap().contains_key(k))
+    );
+    assert!(!m.objects.lock().unwrap().contains_key(&keys[2]));
+    let waiting = peer.collect_orphans(true, 1).await.unwrap();
+    assert_eq!(waiting.epoch, None);
+    let retry = peer.collect_orphans(true, 2).await.unwrap();
+    assert_eq!(
+        (retry.epoch, retry.deleted_objects, retry.deleted_logs),
+        (Some(1), 2, 2)
+    );
+    assert_eq!(retry.cleaned_epoch, 2);
+    assert!(retry.deferred_epochs.is_empty());
+    assert!(reservation_keys(&m).is_empty());
+}

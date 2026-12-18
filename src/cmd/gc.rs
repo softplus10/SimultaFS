@@ -1,4 +1,4 @@
-use simultafs::volume::WriterPolicy;
+use simultafs::{format::gc::Deferral, volume::WriterPolicy};
 use std::path::PathBuf;
 
 use clap::Args as ClapArgs;
@@ -78,14 +78,24 @@ pub(super) fn run(args: Args) -> Result<(), ConnectionError> {
         if report.more_epochs {
             println!("Additional closed epochs remain for subsequent batches.");
         }
-        if !report.mismatched_epochs.is_empty() {
+        if let Some(min) = report.budget_min_members {
             eprintln!(
-                "Reservation mismatches through epoch {} remain in epochs {:?}",
-                report.cleaned_epoch, report.mismatched_epochs
+                "Reservation inventory needs at least {min} members. No objects or logs were deleted."
             );
         }
-        if report.mismatch_index_full {
-            eprintln!("Mismatch index full. Additional logs remain discoverable by listing.");
+        for entry in &report.deferred_epochs {
+            let epoch = entry.epoch;
+            match entry.reason {
+                Deferral::Mismatch { failures, retry_at } => eprintln!(
+                    "Epoch {epoch} deferred for mismatch ({failures} failures). Retry after Unix time {retry_at}."
+                ),
+                Deferral::BudgetExceeded { min_members } => eprintln!(
+                    "Epoch {epoch} deferred until the member budget is at least {min_members}."
+                ),
+            }
+        }
+        if report.deferred_index_full {
+            eprintln!("Deferral index full. Additional logs remain discoverable by listing.");
         }
         if report.mismatched > 0 {
             eprintln!(

@@ -1,16 +1,45 @@
 //! Collect abandoned uploads from authenticated reservations. Only the closed
 //! epoch fences first publication. Object age alone is never a deletion proof.
 use super::*;
-use crate::format::gc::{self, Reservation};
+use crate::format::gc::{self, Deferral, DeferredEpoch, Reservation};
+
+enum Inventory {
+    Complete(BTreeMap<String, Reservation>),
+    OverBudget(u64),
+}
+
+impl DeferredEpoch {
+    fn due(self, now: u64, limit: usize) -> bool {
+        match self.reason {
+            Deferral::Mismatch { retry_at, .. } => now >= retry_at,
+            Deferral::BudgetExceeded { min_members } => limit as u64 >= min_members,
+        }
+    }
+}
+
+fn mismatch_retry(previous: Option<Deferral>, now: u64) -> Deferral {
+    let failures = match previous {
+        Some(Deferral::Mismatch { failures, .. }) => failures.saturating_add(1),
+        _ => 1,
+    };
+    let factor = 2u64.saturating_pow(u32::from(failures - 1));
+    let delay = 300u64.saturating_mul(factor).min(86_400);
+    Deferral::Mismatch {
+        failures,
+        retry_at: now.saturating_add(delay),
+    }
+}
 
 #[derive(Debug, Default)]
 pub struct OrphanGcReport {
-    /// One full epoch per batch. The watermark only tracks contiguous progress.
+    /// At most one nonempty epoch per batch. Progress can include deferrals.
     pub epoch: Option<u64>,
     pub more_epochs: bool,
     pub cleaned_epoch: u64,
-    pub mismatched_epochs: Vec<u64>,
-    pub mismatch_index_full: bool,
+    pub deferred_epochs: Vec<DeferredEpoch>,
+    /// The selected inventory was incomplete. No member or log was deleted.
+    pub budget_min_members: Option<u64>,
+    pub deferred_index_full: bool,
     pub logs: usize,
     pub expired_logs: usize,
     pub adopted: usize,
@@ -65,7 +94,7 @@ impl NamespaceStore {
         limit: usize,
         epoch: u64,
         report: &mut OrphanGcReport,
-    ) -> Result<BTreeMap<String, Reservation>> {
+    ) -> Result<Inventory> {
         let prefix = self.epoch_prefix(epoch);
         let mut logs = BTreeMap::new();
         let mut remaining = limit;
@@ -99,9 +128,12 @@ impl NamespaceStore {
                 }
                 while let Some(result) = jobs.join_next().await {
                     let (key, batch) = result??;
-                    remaining = remaining
-                        .checked_sub(batch.members.len())
-                        .ok_or("reservation member limit exceeded")?;
+                    if batch.members.len() > remaining {
+                        // Drop partial inventories before any ownership checks or DELETEs.
+                        let min = (limit - remaining) as u64 + batch.members.len() as u64;
+                        return Ok(Inventory::OverBudget(min));
+                    }
+                    remaining -= batch.members.len();
                     if logs.insert(key, batch).is_some() {
                         return Err("duplicate reservation listing".into());
                     }
@@ -113,7 +145,7 @@ impl NamespaceStore {
             }
             next = Some(token);
         }
-        Ok(logs)
+        Ok(Inventory::Complete(logs))
     }
 
     /// Discover stragglers without fetching or keeping the log bodies. Rotate
@@ -122,6 +154,7 @@ impl NamespaceStore {
         &self,
         checkpoint: &gc::GcRoot,
         skip: Option<u64>,
+        limit: usize,
         report: &mut OrphanGcReport,
     ) -> Result<Option<u64>> {
         let prefix = format!("{}namespace/reservations/", self.inner.prefix);
@@ -130,13 +163,18 @@ impl NamespaceStore {
         // Persistent mismatches must not hide late logs. Include the recorded
         // epochs even when their last log was removed before a failed G CAS.
         let mut best = None;
-        let retry = checkpoint
-            .mismatched_epochs
-            .iter()
-            .copied()
-            .filter(|&e| Some(e) != skip)
-            .map(|e| (e <= pivot, e))
-            .min();
+        let now = online_gc::now()?;
+        let mut retry = None;
+        for entry in &checkpoint.deferred_epochs {
+            if Some(entry.epoch) != skip && entry.due(now, limit) {
+                report.more_epochs |= retry.is_some();
+                let rank = (entry.epoch <= pivot, entry.epoch);
+                retry = Some(retry.map_or(rank, |old| rank.min(old)));
+            }
+        }
+        if checkpoint.deferred_epochs.len() as u64 == closed && closed != 0 {
+            return Ok(retry.map(|(_, epoch)| epoch));
+        }
         let mut next: Option<String> = None;
         let mut count = 0usize;
         loop {
@@ -153,9 +191,12 @@ impl NamespaceStore {
                     .ok_or("invalid reservation address")?;
                 if epoch <= closed
                     && Some(epoch) != skip
-                    && checkpoint.mismatched_epochs.binary_search(&epoch).is_err()
+                    && checkpoint
+                        .deferred_epochs
+                        .binary_search_by_key(&epoch, |e| e.epoch)
+                        .is_err()
                 {
-                    if best.is_some_and(|(_, e)| e != epoch) {
+                    if retry.is_some() || best.is_some_and(|(_, e)| e != epoch) {
                         report.more_epochs = true;
                     }
                     let rank = (epoch <= pivot, epoch);
@@ -269,8 +310,8 @@ impl NamespaceStore {
         }
         report.cleaned_epoch = checkpoint.cleaned_epoch;
         report
-            .mismatched_epochs
-            .clone_from(&checkpoint.mismatched_epochs);
+            .deferred_epochs
+            .clone_from(&checkpoint.deferred_epochs);
         // Background discovery cannot find late closed logs before the
         // first closure. Keep the CLI's open-log count for diagnostics.
         if !probe && closed_epoch == 0 {
@@ -282,7 +323,7 @@ impl NamespaceStore {
             // Sweep the oldest outstanding prefix before retrying quarantine.
             first
         } else if let Some(epoch) = self
-            .discover_epoch(&checkpoint, rediscover, &mut report)
+            .discover_epoch(&checkpoint, rediscover, limit, &mut report)
             .await?
         {
             epoch
@@ -292,9 +333,25 @@ impl NamespaceStore {
         // A quiet writer can leave gaps. Bound empty-prefix probes as well
         // as decoded members, and never skip a nonempty cohort.
         let logs = loop {
-            let logs = self
+            let logs = match self
                 .reservation_inventory(limit, epoch, &mut report)
-                .await?;
+                .await?
+            {
+                Inventory::Complete(logs) => logs,
+                Inventory::OverBudget(min_members) => {
+                    report.epoch = Some(epoch);
+                    report.expired_logs = report.logs;
+                    report.budget_min_members = Some(min_members);
+                    if advancing {
+                        report.more_epochs = epoch < closed_epoch;
+                    }
+                    if delete {
+                        self.finish_epoch(checkpoint, &etag, epoch, &mut report)
+                            .await?;
+                    }
+                    return Ok(report);
+                }
+            };
             if !advancing || !logs.is_empty() || epoch == closed_epoch || epoch - first == 7 {
                 break logs;
             }
@@ -419,32 +476,54 @@ impl NamespaceStore {
         report: &mut OrphanGcReport,
     ) -> Result<()> {
         checkpoint.cleaned_epoch = checkpoint.cleaned_epoch.max(epoch);
-        let exceptions = &mut checkpoint.mismatched_epochs;
-        match exceptions.binary_search(&epoch) {
-            Ok(i) if report.mismatched == 0 => {
+        let exceptions = &mut checkpoint.deferred_epochs;
+        let pos = exceptions.binary_search_by_key(&epoch, |entry| entry.epoch);
+        let reason = if let Some(min_members) = report.budget_min_members {
+            Some(Deferral::BudgetExceeded { min_members })
+        } else if report.mismatched > 0 {
+            let previous = pos.ok().map(|i| exceptions[i].reason);
+            Some(mismatch_retry(previous, online_gc::now()?))
+        } else {
+            None
+        };
+        match (pos, reason) {
+            (Ok(i), None) => {
                 exceptions.remove(i);
             }
-            Err(i) if report.mismatched > 0 => {
-                if exceptions.len() < gc::MAX_MISMATCHED_EPOCHS {
-                    exceptions.insert(i, epoch);
-                } else {
-                    // Preserve all logs. Discovery also scans unindexed exceptions.
-                    report.mismatch_index_full = true;
-                    log::warn!("reservation mismatch index full at epoch {epoch}");
-                }
+            (Ok(i), Some(reason)) => exceptions[i].reason = reason,
+            (Err(i), Some(reason)) if exceptions.len() < gc::MAX_DEFERRED_EPOCHS => {
+                exceptions.insert(i, DeferredEpoch { epoch, reason });
             }
-            _ => {}
+            (Err(_), Some(_)) => {
+                // The original logs remain discoverable even if G has no room.
+                report.deferred_index_full = true;
+                log::warn!("reservation deferral index full at epoch {epoch}");
+            }
+            (Err(_), None) => {}
         }
-        if checkpoint.cleaned_epoch != report.cleaned_epoch
-            || *exceptions != report.mismatched_epochs
+        if checkpoint.cleaned_epoch != report.cleaned_epoch || *exceptions != report.deferred_epochs
         {
             if self.replace_gc(checkpoint.clone(), Some(etag)).await? {
                 report.cleaned_epoch = checkpoint.cleaned_epoch;
-                report.mismatched_epochs = checkpoint.mismatched_epochs;
+                report.deferred_epochs = checkpoint.deferred_epochs;
             } else {
                 report.deferred = true;
             }
         }
         Ok(())
+    }
+}
+
+#[test]
+fn mismatch_retry_doubles_and_caps_at_one_day() {
+    let mut previous = None;
+    for delay in [
+        300, 600, 1200, 2400, 4800, 9600, 19200, 38400, 76800, 86400, 86400,
+    ] {
+        let reason = mismatch_retry(previous, 100);
+        let entry = DeferredEpoch { epoch: 1, reason };
+        assert!(!entry.due(99 + delay, usize::MAX));
+        assert!(entry.due(100 + delay, 1));
+        previous = Some(reason);
     }
 }

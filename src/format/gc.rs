@@ -14,14 +14,28 @@ pub const EPOCH_PROBE_SECONDS: u64 = 60;
 pub const EPOCH_MAX_SECONDS: u64 = 3600;
 pub const EPOCH_GRACE_SECONDS: u64 = 7200;
 const OPEN_EPOCHS: usize = EPOCH_GRACE_SECONDS.div_ceil(EPOCH_PROBE_SECONDS) as usize;
-pub const MAX_MISMATCHED_EPOCHS: usize = 4096;
+pub const MAX_DEFERRED_EPOCHS: usize = 4096;
 pub const LEASE_SECONDS: u64 = 180;
 /// Supported maximum wall-clock skew. Clients stop before the remote expiry.
 pub const CLOCK_MARGIN: u64 = 30;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Deferral {
+    /// Retry after a bounded exponential delay. Legacy mismatches are due immediately.
+    Mismatch { failures: u8, retry_at: u64 },
+    /// Lower bound from the first reservation that did not fit.
+    BudgetExceeded { min_members: u64 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeferredEpoch {
+    pub epoch: u64,
+    pub reason: Deferral,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct GcRoot {
-    /// Contiguous sweep progress. Mismatches retain their logs for recheck.
+    /// Contiguous sweep progress. Deferred epochs retain their logs for recheck.
     pub cleaned_epoch: u64,
     pub revision: u64,
     pub applied: u64,
@@ -32,8 +46,8 @@ pub struct GcRoot {
     pub pending: Option<Reference>,
     pub installed: Option<Reference>,
     pub delta: Option<DeltaChild>,
-    #[serde(deserialize_with = "codec::bounded::<_, _, MAX_MISMATCHED_EPOCHS>")]
-    pub mismatched_epochs: Vec<u64>,
+    #[serde(deserialize_with = "codec::bounded::<_, _, MAX_DEFERRED_EPOCHS>")]
+    pub deferred_epochs: Vec<DeferredEpoch>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct State {
@@ -211,13 +225,16 @@ impl GcRoot {
                 return Err(FormatError::Invalid("delta coverage"));
             }
         }
-        if self.mismatched_epochs.len() > MAX_MISMATCHED_EPOCHS
-            || self.mismatched_epochs.first() == Some(&0)
+        if self.deferred_epochs.len() > MAX_DEFERRED_EPOCHS
+            || self.deferred_epochs.iter().any(|entry| {
+                entry.epoch == 0
+                    || entry.epoch > self.cleaned_epoch
+                    || matches!(entry.reason, Deferral::BudgetExceeded { min_members: 0 })
+            })
             || self
-                .mismatched_epochs
-                .last()
-                .is_some_and(|&e| e > self.cleaned_epoch)
-            || self.mismatched_epochs.windows(2).any(|w| w[0] >= w[1])
+                .deferred_epochs
+                .windows(2)
+                .any(|w| w[0].epoch >= w[1].epoch)
             || self.cleaned > self.applied
             || (self.pending.is_none() && self.cleaned != self.applied)
             || (self.applied != 0 && self.rc.is_none())
@@ -248,7 +265,11 @@ macro_rules! record {
     };
 }
 // The first eight Postcard fields form the original v1 checkpoint.
-// v2 appends the history index and v3 also records mismatched epochs.
+// v2 appends the history index, v3 adds mismatch IDs and v4 records retry policy.
+#[derive(Serialize, Deserialize)]
+struct LegacyMismatches(
+    #[serde(deserialize_with = "codec::bounded::<_, _, MAX_DEFERRED_EPOCHS>")] Vec<u64>,
+);
 type LegacyCheckpoint = (
     u64,
     u64,
@@ -261,8 +282,8 @@ type LegacyCheckpoint = (
 );
 impl GcRoot {
     pub fn encode(&self) -> Result<Vec<u8>, FormatError> {
-        if !self.mismatched_epochs.is_empty() {
-            return codec::frame(b"SMTFSGRG", 3, MAX_RECORD, self);
+        if !self.deferred_epochs.is_empty() {
+            return codec::frame(b"SMTFSGRG", 4, MAX_RECORD, self);
         }
         let core = (
             self.cleaned_epoch,
@@ -280,10 +301,30 @@ impl GcRoot {
         codec::frame(b"SMTFSGRG", 1, MAX_RECORD, &core)
     }
     pub fn decode(bytes: &[u8]) -> Result<Self, FormatError> {
+        let mut deferred_epochs = vec![];
         let (core, delta): (LegacyCheckpoint, Option<DeltaChild>) = match bytes.get(8..10) {
             Some([1, 0]) => (codec::unframe(b"SMTFSGRG", 1, MAX_RECORD, bytes)?, None),
             Some([2, 0]) => codec::unframe(b"SMTFSGRG", 2, MAX_RECORD, bytes)?,
-            _ => return codec::unframe(b"SMTFSGRG", 3, MAX_RECORD, bytes),
+            Some([3, 0]) => {
+                let (core, delta, legacy): (
+                    LegacyCheckpoint,
+                    Option<DeltaChild>,
+                    LegacyMismatches,
+                ) = codec::unframe(b"SMTFSGRG", 3, MAX_RECORD, bytes)?;
+                deferred_epochs = legacy
+                    .0
+                    .into_iter()
+                    .map(|epoch| DeferredEpoch {
+                        epoch,
+                        reason: Deferral::Mismatch {
+                            failures: 0,
+                            retry_at: 0,
+                        },
+                    })
+                    .collect();
+                (core, delta)
+            }
+            _ => return codec::unframe(b"SMTFSGRG", 4, MAX_RECORD, bytes),
         };
         let (cleaned_epoch, revision, applied, cleaned, rc, pinned, pending, installed) = core;
         Ok(Self {
@@ -296,7 +337,7 @@ impl GcRoot {
             pending,
             installed,
             delta,
-            mismatched_epochs: vec![],
+            deferred_epochs,
         })
     }
 }
@@ -528,19 +569,45 @@ fn mismatch_roundtrip_preserves_index_and_restores_v2_after_recovery() {
         &(7u64, 9u64, 0u64, 0u64, &none, &none, &none, &none, &delta),
     )
     .unwrap();
-    let mut g = GcRoot::decode(&v2).unwrap();
-    assert_eq!(g.encode().unwrap(), v2);
-    g.mismatched_epochs = vec![2, 7];
+    let v3 = codec::frame(
+        b"SMTFSGRG",
+        3,
+        MAX_RECORD,
+        &(
+            7u64,
+            9u64,
+            0u64,
+            0u64,
+            &none,
+            &none,
+            &none,
+            &none,
+            &delta,
+            vec![2u64, 7],
+        ),
+    )
+    .unwrap();
+    let mismatch = |epoch| DeferredEpoch {
+        epoch,
+        reason: Deferral::Mismatch {
+            failures: 0,
+            retry_at: 0,
+        },
+    };
+    let mut g = GcRoot::decode(&v3).unwrap();
     g.validate().unwrap();
-    let v3 = g.encode().unwrap();
-    assert_eq!(&v3[8..10], &3u16.to_le_bytes());
-    let mut restored = GcRoot::decode(&v3).unwrap();
+    assert_eq!(g.deferred_epochs, [mismatch(2), mismatch(7)]);
+    g.deferred_epochs[1].reason = Deferral::BudgetExceeded { min_members: 99 };
+    let v4 = g.encode().unwrap();
+    assert_eq!(&v4[8..10], &4u16.to_le_bytes());
+    let mut restored = GcRoot::decode(&v4).unwrap();
     assert_eq!(restored.delta, delta);
-    assert_eq!(restored.mismatched_epochs, [2, 7]);
-    restored.mismatched_epochs.clear();
+    assert_eq!(restored.deferred_epochs, g.deferred_epochs);
+    restored.deferred_epochs.clear();
     assert_eq!(restored.encode().unwrap(), v2);
+    assert_eq!(GcRoot::decode(&v2).unwrap().encode().unwrap(), v2);
     for bad in [vec![0], vec![8], vec![3, 2], vec![1, 1]] {
-        restored.mismatched_epochs = bad;
+        restored.deferred_epochs = bad.into_iter().map(mismatch).collect();
         assert!(restored.validate().is_err());
     }
 }

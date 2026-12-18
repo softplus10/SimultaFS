@@ -36,8 +36,11 @@ Recheck the oldest dependency, including the tail of each release job, and
 the newest grant against the CAS base. Resolve an uncertain previous commit
 before enforcing closure.
 
-A separate mount task checks the current prefix every 60 seconds with LIST,
-stopping at the configured target (default 4,000 log objects). A mutating
+After the reservation log PUT succeeds, the batch signals a mounted
+collector before releasing the payload writers. A local monotonic clock
+limits signals to one per 60 seconds. No timer issues count requests on
+idle mounts. The asynchronous LIST stops at the target (default 4,000 log
+objects). Already assigned addresses retain their original epoch. A mutating
 orphan command can also check the count. A root CAS advances allocation
 once at the target after at least 60 seconds, or after an hour regardless
 of count. A used-object scan only checks time. Losing writers reread R and G.
@@ -235,18 +238,25 @@ Each batch adds one ordered PUT before its payloads. The normal scan lists
 the opaque prefix for `G.cleaned_epoch + 1` and reads only that cohort. All
 members of a reservation must belong to the same epoch as its log. This
 keeps conflicting claims about one physical key together. Finish all LIST
-pages and verify collisions before issuing any DELETE. Advance G by CAS only
-after handing off the entire epoch. An empty epoch can advance too.
+pages and verify collisions before issuing any DELETE. A successful handoff,
+an empty epoch or a recorded deferral can advance G by CAS.
 
-If bytes disagree with the reservation, keep those bytes and their original
-authenticated log. A single G CAS publishes the contiguous sweep watermark
-and the sorted `mismatched_epochs` list. A successful retry removes its entry,
+If bytes disagree with a reservation, keep those bytes and their original
+authenticated log. Retry after five minutes and double the delay on each
+subsequent mismatch, up to one day. If a reservation exceeds the remaining
+member budget, discard the partial inventory before ownership checks or
+deletion. Save the count observed through the first overflowing log. Skip
+that epoch until the budget covers this lower bound.
+
+One G CAS publishes the contiguous watermark and the sorted
+`deferred_epochs` list, including the retry condition for each entry.
+The list survives a restart. A successful retry removes its entry,
 including when a prior attempt deleted the last log but lost the CAS. G
 indexes up to 4,096 exceptional epochs. On overflow the CLI warns and the
-remaining logs stay discoverable by LIST.
+remaining logs stay discoverable by LIST without a persisted delay.
 
 Once caught up, discovery lists reservation names at or below the watermark,
-prioritizing late logs before recorded mismatches. Background GC also runs
+prioritizing late logs before eligible deferred epochs. Background GC also runs
 discovery every sixteenth processed epoch during catch-up. Out-of-order
 rechecks never move the contiguous watermark forward. The used-object
 collector can delete closed dead members before the orphan sweep. Absence

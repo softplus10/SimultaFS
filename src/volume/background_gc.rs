@@ -29,10 +29,13 @@ impl Volume {
             return Err(Error::Invalid);
         }
         let weak = Arc::downgrade(self);
+        let mut probes = self
+            .store
+            .namespace_store()
+            .ok_or(Error::Invalid)?
+            .reservation_probes();
         let probe = tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(Duration::from_secs(crate::format::gc::EPOCH_PROBE_SECONDS))
-                    .await;
+            while probes.changed().await.is_ok() {
                 let Some(ns) = weak.upgrade().and_then(|v| v.store.namespace_store()) else {
                     break;
                 };

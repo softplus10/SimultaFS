@@ -40,7 +40,7 @@ impl Volume {
                     return Ok(false);
                 }
             }
-            if !report.more_epochs || (report.mismatch_index_full && report.cleaned_epoch > epoch) {
+            if !report.more_epochs || (report.deferred_index_full && report.cleaned_epoch > epoch) {
                 return Ok(false);
             }
             tokio::task::yield_now().await;

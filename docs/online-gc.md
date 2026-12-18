@@ -5,7 +5,8 @@ earlier headers require a fresh format. For an existing v17 volume with
 radix RC pages, see [checkpoint conversion](#upgrading-an-existing-radix-checkpoint).
 Upgrade all clients and collectors before the first write. Namespace envelopes
 and tree pages stay at v14. A write of R upgrades its inner record from v14
-to v15. G retains v1 or v2 until it needs to record mismatches in v3.
+to v15. G retains v1 or v2 until it records deferred epochs in v4.
+Readers also accept the previous draft's v3 mismatch list.
 A nondefault rotation target uses protected configuration v18 inside header
 v17. Older clients reject these new frames. Inode v16, file-index v5 and
 snapshot catalog v4 are unchanged.
@@ -28,10 +29,12 @@ simultafs gc --prefix test/ --password-file /private/password --orphans
   The CLI checks one nonempty closed epoch per call, oldest outstanding first.
   It probes up to eight consecutive prefixes to cross empty epochs. Rerun
   with `--delete` while additional epochs remain. Reports do not advance
-  progress. A mismatch preserves the object and its authenticated log. The
-  CLI prints the affected epochs. G tracks these separately so the next
-  batch can proceed. Once caught up, the collector lists reservation names
-  to find late logs and retries outstanding mismatches.
+  progress. G records deferred epochs alongside the watermark so the next
+  batch can proceed. The CLI shows the retry time or required budget.
+  A mismatch preserves the affected object and its authenticated log.
+  The first retry is due after five minutes. Subsequent mismatches double
+  the delay up to 24 hours. Discovery can still LIST names for late logs
+  but skips the deferred cohort's log bodies and RC checks until due.
 
 Mounts poll every 300 seconds by default with up to 10% jitter capped at
 30 seconds. They run used-object GC first, followed by orphan GC on success.
@@ -49,8 +52,11 @@ Inspect policy with `inspect --verify`. To change policy stop all mounts and
 collectors, run `set-gc-policy --offline` with the selected `--interval-seconds`,
 `--retention-seconds`, `--max-objects` or `--target-objects`, and remount.
 
-Every minute a mounted collector checks the current epoch's reservation
-prefix using LIST. Allocation rotates near 4,000 log objects by default or
+A successful reservation batch signals the mounted collector to check the
+current prefix using LIST, at most once per 60 seconds per mount. The
+uploader continues immediately. Without new reservations there is no
+count timer. Regular GC still handles time-based rotation and closure.
+Allocation rotates near 4,000 log objects by default or
 when an hour has elapsed, whichever is observed first. Manual
 `gc --orphans --delete` can perform the same check. Used-object GC checks
 only the clock. Delayed maintenance advances at most one epoch per check.
@@ -60,10 +66,14 @@ A commit can span any epochs in `(closed_epoch, current_epoch]`. WAL
 publication reserves at flush.
 
 The target counts **logs**. One log holds up to 128 members. Concurrent
-writers, delayed checks and late uploads can exceed the target. The hard
-`--gc-max-objects` limit must cover all members of a single closed epoch.
-An oversized epoch still stops cleanup before deletion. Raise the hard
-limit offline to process existing oversized epochs.
+writers, delayed checks and late uploads can exceed the target. If a
+closed epoch exceeds the reservation member limit (`--gc-max-objects`),
+the collector discards its partial inventory and preserves all members
+and logs. With `--delete` it records the minimum observed member count,
+advances the watermark and leaves later epochs eligible for collection.
+Raise the budget with `set-gc-policy --offline --max-objects N` to retry.
+The reported count is a lower bound. A retry may reveal more members.
+Authentication errors and independent history and RC limits still stop a scan.
 
 The object budget is a positive `u64`. Each collector checks that its host
 can represent the configured budget before scanning. A higher budget permits
@@ -193,6 +203,7 @@ linked reads. The object limit applies to logical history coverage including
 skipped generations.
 
 Upgrade all collectors and maintenance clients before enabling this feature.
-G uses checkpoint v1 without an index and v2 with an index. When a
-mismatch is recorded G uses v3 and retains any installed index. Once the
-last exception clears, G resumes writing v1 or v2 as appropriate. A missing or inconsistent index page stops collection.
+G uses checkpoint v1 without an index and v2 with an index. Deferred
+epochs use v4 and retain any installed index. A v3 mismatch is eligible
+for immediate recheck on upgrade. Once the last exception clears, G resumes
+writing v1 or v2. A missing or inconsistent index page stops collection.

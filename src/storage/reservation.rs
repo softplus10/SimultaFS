@@ -2,7 +2,8 @@
 use super::*;
 use crate::format::gc::{self, Reservation, ReservedObject};
 use sha2::{Digest, Sha256};
-use tokio::sync::oneshot;
+use std::time::{Duration, Instant};
+use tokio::sync::{oneshot, watch};
 
 /// A definitive refusal to publish prepared objects. Only the session
 /// retaining the original edits can rebuild them under fresh addresses.
@@ -35,12 +36,33 @@ type Batch = Vec<(ReservedObject, Ack)>;
 #[derive(Default)]
 pub(super) struct Reservations {
     pending: Mutex<Batch>,
+    probe: watch::Sender<Option<Instant>>,
     // These grants bridge the gap between upload and the transaction which
     // first publishes the object. The durable log is independently collectible.
     grants: Mutex<BTreeMap<String, u64>>,
 }
 
+impl Reservations {
+    fn request_probe(&self, now: Instant) {
+        if !self.probe.is_closed() {
+            self.probe.send_if_modified(|last| {
+                if last.is_some_and(|t| {
+                    now.saturating_duration_since(t) < Duration::from_secs(gc::EPOCH_PROBE_SECONDS)
+                }) {
+                    return false;
+                }
+                *last = Some(now);
+                true
+            });
+        }
+    }
+}
+
 impl NamespaceStore {
+    pub(crate) fn reservation_probes(&self) -> watch::Receiver<Option<Instant>> {
+        self.inner.reservations.probe.subscribe()
+    }
+
     fn validate_member(&self, member: &ReservedObject) -> Result<u64> {
         let (kind, epoch, _) = self
             .parse_address(&member.key)
@@ -146,6 +168,9 @@ impl NamespaceStore {
             let bytes = self.seal_gc(&key, &plain)?;
             // Direct create-only write. The log itself is never reserved.
             if let PutResult::Applied(_) = self.inner.base.put_immutable(&key, bytes).await? {
+                // Signal before either normal or import payloads are released.
+                // Already assigned addresses keep their original epoch.
+                self.inner.reservations.request_probe(Instant::now());
                 return Ok(epoch);
             }
         }
@@ -465,4 +490,19 @@ impl NamespaceStore {
         // A failed atomic import has no session which can reuse partial receipts.
         self.record_grants(completed, epoch)
     }
+}
+
+#[test]
+fn probe_throttle_needs_a_new_write_after_each_interval() {
+    let state = Reservations::default();
+    let t = Instant::now();
+    state.request_probe(t);
+    let mut receiver = state.probe.subscribe();
+    assert!(!receiver.has_changed().unwrap());
+    state.request_probe(t);
+    assert_eq!(*receiver.borrow_and_update(), Some(t));
+    state.request_probe(t + Duration::from_secs(59));
+    assert!(!receiver.has_changed().unwrap());
+    state.request_probe(t + Duration::from_secs(60));
+    assert!(receiver.has_changed().unwrap());
 }
