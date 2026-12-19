@@ -54,15 +54,17 @@ impl Volume {
         let counter = completed.clone();
         let task = tokio::spawn(async move {
             let mut catch_up = false;
-            let mut deadline = tokio::time::Instant::now();
+            let mut next_online = None;
+            let mut deferrals = 0u32;
             loop {
-                if !catch_up {
+                // Orphan-only bursts preserve the online deadline. Expedited
+                // retries bypass the shared last-collection suppression below.
+                let (deadline, expedited) = *next_online.get_or_insert_with(|| {
                     let jitter = u32::from_le_bytes(crypto::random_array().unwrap_or_default());
                     let window = (interval.as_millis() / 10).min(30_000) as u64;
-                    deadline = tokio::time::Instant::now()
-                        + interval
-                        + Duration::from_millis(u64::from(jitter) % (window + 1));
-                }
+                    let delay = interval + Duration::from_millis(u64::from(jitter) % (window + 1));
+                    (tokio::time::Instant::now() + delay, false)
+                });
                 let wake = if catch_up {
                     deadline.min(tokio::time::Instant::now() + Duration::from_millis(500))
                 } else {
@@ -71,11 +73,15 @@ impl Volume {
                 tokio::time::sleep_until(wake).await;
                 let orphan_only = tokio::time::Instant::now() < deadline;
                 catch_up = false;
+                if !orphan_only {
+                    next_online = None;
+                }
                 let Some(volume) = weak.upgrade() else { break };
                 let Some(namespace) = volume.store.namespace_store() else {
                     break;
                 };
                 if !orphan_only
+                    && !expedited
                     && let Ok((root, _)) = namespace.gc_root().await
                     && let Ok((gc, _)) = namespace.gc_register().await
                     && gc.pending.is_none()
@@ -94,7 +100,18 @@ impl Volume {
                 drop(volume);
                 if !orphan_only {
                     match view.collect_garbage_online(true).await {
-                        Ok(report) => log::debug!("background online GC: {report:?}"),
+                        Ok(report) => {
+                            log::debug!("background online GC: {report:?}");
+                            next_online = report
+                                .status
+                                .retry_delay(deferrals)
+                                .map(|delay| (tokio::time::Instant::now() + delay, true));
+                            if report.status == GcStatus::Deferred {
+                                deferrals = deferrals.saturating_add(1);
+                                continue;
+                            }
+                            deferrals = 0;
+                        }
                         Err(e) => {
                             log::warn!("background online GC deferred: {e}");
                             continue;

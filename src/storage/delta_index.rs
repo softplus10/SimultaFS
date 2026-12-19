@@ -166,7 +166,42 @@ pub(crate) struct Window {
     pub pins: Vec<u64>,
     pub boundary: Root,
     pub total: usize,
+    /// All newly discovered rows. A partial release can checkpoint these
+    /// before it is safe to advance applied.
     pub additions: Vec<Row>,
+    pub more: bool,
+}
+
+struct Cut {
+    clock: u64,
+    retention: u64,
+    generations: usize,
+    bytes: u64,
+    open: bool,
+}
+
+impl Cut {
+    // The first excluded row supplies the exact post-cut tree. Keep walking
+    // only drop-bearing subtrees for the pins protecting the selected prefix.
+    fn take(&mut self, window: &mut Window, e: &Row) -> bool {
+        if !self.open {
+            return false;
+        }
+        let expired = e.retired_at.saturating_add(self.retention) <= self.clock;
+        let len = u64::from(e.record.len);
+        if expired
+            && window.prefix.len() < self.generations
+            && (window.prefix.is_empty() || len <= self.bytes)
+        {
+            self.bytes = self.bytes.saturating_sub(len);
+            return true;
+        }
+        self.open = false;
+        window.more = expired;
+        window.boundary.generation = e.generation;
+        window.boundary.tree = e.tree.clone();
+        false
+    }
 }
 
 impl NamespaceStore {
@@ -176,6 +211,8 @@ impl NamespaceStore {
         limit: usize,
         clock: u64,
         retention: u64,
+        generations: usize,
+        history_bytes: u64,
     ) -> Result<Window> {
         let (gc, _) = self.gc_register().await?;
         let start = gc.applied;
@@ -189,19 +226,29 @@ impl NamespaceStore {
             return Err("GC history work limit".into());
         }
         let mut next = root.gc.history.clone();
+        // Walk the unindexed suffix once, newest first. Retain compact index
+        // rows and pins, plus at most one batch of the oldest record bodies.
         let mut tail = Vec::new();
+        let mut bodies = VecDeque::new();
+        let mut bytes = 0u64;
         for generation in (end..root.generation).rev() {
             let r = next.ok_or("missing delta suffix")?;
             let h = History::decode(&self.get_gc("history", &r).await?)?;
             if h.generation != generation {
                 return Err("delta generation order".into());
             }
-            work = work.checked_add(row(&r, &h).work).ok_or("delta overflow")?;
+            let entry = row(&r, &h);
+            work = work.checked_add(entry.work).ok_or("delta overflow")?;
             if work > limit as u64 {
                 return Err("GC history work limit".into());
             }
             next = h.previous.clone();
-            tail.push((r, h));
+            tail.push((entry, h.retired_snapshots.clone()));
+            bytes += u64::from(r.len);
+            bodies.push_front((r, h));
+            while bodies.len() > 1 && (bodies.len() > generations || bytes > history_bytes) {
+                bytes -= u64::from(bodies.pop_back().unwrap().0.len);
+            }
         }
         let mut window = Window {
             prefix: vec![],
@@ -209,8 +256,15 @@ impl NamespaceStore {
             boundary: root.clone(),
             total: (root.generation - start) as usize,
             additions: vec![],
+            more: false,
         };
-        let mut expired = true;
+        let mut cut = Cut {
+            clock,
+            retention,
+            generations,
+            bytes: history_bytes,
+            open: true,
+        };
         if let Some(c) = gc.delta {
             if next.as_ref() != Some(&c.newest) {
                 return Err("delta index disconnected".into());
@@ -221,21 +275,17 @@ impl NamespaceStore {
             // After the first live generation only snapshot drops can affect
             // the RC fold. Their paths are flagged all the way to the root.
             while let Some(batch) = cursor
-                .next_batch(|i| Ok(expired || i.expected.as_ref().is_some_and(|(c, _)| c.drops)))
+                .next_batch(|i| Ok(cut.open || i.expected.as_ref().is_some_and(|(c, _)| c.drops)))
                 .await?
             {
                 for e in batch {
-                    if expired && e.retired_at.saturating_add(retention) > clock {
-                        expired = false;
-                        window.boundary.generation = e.generation;
-                        window.boundary.tree = e.tree.clone();
-                    }
-                    if expired || e.drops {
+                    let selected = cut.take(&mut window, &e);
+                    if selected || e.drops {
                         let h = History::decode(&self.get_gc("history", &e.record).await?)?;
                         if row(&e.record, &h) != e {
                             return Err("indexed history mismatch".into());
                         }
-                        if expired {
+                        if selected {
                             window.prefix.push((e.record, h))
                         } else {
                             window.pins.extend(h.retired_snapshots)
@@ -244,18 +294,14 @@ impl NamespaceStore {
                 }
             }
         }
-        for (r, h) in tail.into_iter().rev() {
-            if expired && h.retired_at.saturating_add(retention) > clock {
-                expired = false;
-                window.boundary.generation = h.generation;
-                window.boundary.tree = h.tree.clone();
-            }
-            if expired {
-                window.prefix.push((r, h))
+        for (entry, drops) in tail.into_iter().rev() {
+            if cut.take(&mut window, &entry) {
+                let body = bodies.pop_front().ok_or("missing history window")?;
+                window.prefix.push(body);
             } else {
-                window.additions.push(row(&r, &h));
-                window.pins.extend(h.retired_snapshots);
+                window.pins.extend(drops);
             }
+            window.additions.push(entry);
         }
         window.prefix.reverse();
         Ok(window)

@@ -31,6 +31,7 @@ impl Default for OnlineGcOptions {
 }
 #[derive(Default, Debug)]
 pub struct OnlineGcReport {
+    pub status: GcStatus,
     pub history_records: usize,
     pub retained_roots: usize,
     pub expired_roots: usize,
@@ -534,18 +535,32 @@ impl Volume {
     /// Collect committed retirements. The independent reservation sweep
     /// handles uploads that never reached a content root.
     pub async fn collect_garbage_online(&self, delete: bool) -> Result<OnlineGcReport> {
-        let policy = self.gc_policy();
-        self.collect_garbage_online_with_options(OnlineGcOptions {
-            delete,
-            retention: Duration::from_secs(policy.retention_seconds),
-            max_objects: usize::try_from(policy.max_objects).map_err(|_| Error::TooLarge)?,
-        })
-        .await
+        self.collect_garbage_online_batch(delete, GcBatch::default())
+            .await
     }
+
+    #[cfg(test)]
     pub(super) async fn collect_garbage_online_with_options(
         &self,
         options: OnlineGcOptions,
     ) -> Result<OnlineGcReport> {
+        self.run_online_batch(options, GcBatch::default()).await
+    }
+
+    pub(super) async fn run_online_batch(
+        &self,
+        options: OnlineGcOptions,
+        mut batch: GcBatch,
+    ) -> Result<OnlineGcReport> {
+        let start = std::time::Instant::now();
+        if batch.generations == 0
+            || batch.history_bytes == 0
+            || batch.deletions == 0
+            || batch.release_pages == 0
+            || batch.duration.is_zero()
+        {
+            return Err(Error::Invalid);
+        }
         let namespace = self.store.namespace_store().ok_or(Error::Invalid)?;
         if options.max_objects == 0
             || options.retention.subsec_nanos() != 0
@@ -567,7 +582,19 @@ impl Volume {
                         "GC has an unfinished deletion manifest; rerun with --delete".into(),
                     ));
                 }
-                report.resumed_deletions += namespace.gc_resume(options.max_objects).await?;
+                let (done, more) = namespace
+                    .gc_resume_batch(options.max_objects, batch.deletions)
+                    .await?;
+                report.resumed_deletions += done;
+                batch.deletions -= done;
+                if more && done == 0 {
+                    report.status = GcStatus::Deferred;
+                    return Ok(report);
+                }
+                if more || batch.deletions == 0 || start.elapsed() >= batch.duration {
+                    report.status = GcStatus::MoreWork;
+                    return Ok(report);
+                }
                 continue;
             }
             // gc_begin can return an uncaptured R while a queue is pending.
@@ -575,13 +602,40 @@ impl Volume {
             if options.delete && root.gc.scanning.is_none() {
                 continue;
             }
-            let step = self.plan_collection(options, &root, &mut report).await;
+            let step = self
+                .plan_collection(options, &root, &mut report, &mut batch)
+                .await;
             match step {
                 Ok(GcStep::Done) => return Ok(report),
                 Ok(GcStep::Retry) => continue,
                 Ok(GcStep::Installed { follow_up }) => {
-                    report.deleted_objects += namespace.gc_resume(options.max_objects).await?;
-                    // Our cleanup can add new deaths to the active history.
+                    // The queue and fold are durable. A slow planning round
+                    // can yield here without starting any physical deletes.
+                    if start.elapsed() >= batch.duration {
+                        report.status = GcStatus::MoreWork;
+                        return Ok(report);
+                    }
+                    let (done, more) = namespace
+                        .gc_resume_batch(options.max_objects, batch.deletions)
+                        .await?;
+                    report.deleted_objects += done;
+                    batch.deletions -= done;
+                    batch.generations -= report.expired_roots;
+                    if more && done == 0 {
+                        report.status = GcStatus::Deferred;
+                        return Ok(report);
+                    }
+                    if more
+                        || report.status == GcStatus::MoreWork
+                        || (follow_up
+                            && (batch.generations == 0
+                                || batch.deletions == 0
+                                || batch.release_pages == 0
+                                || start.elapsed() >= batch.duration))
+                    {
+                        report.status = GcStatus::MoreWork;
+                        return Ok(report);
+                    }
                     if !follow_up {
                         return Ok(report);
                     }
@@ -597,15 +651,15 @@ impl Volume {
                 }
             }
         }
-        if report.deleted_objects > 0
+        report.status = if report.deleted_objects > 0
             || report.unlinked_inodes_pruned > 0
             || report.resumed_deletions > 0
         {
-            return Ok(report);
-        }
-        Err(Error::Other(
-            "online GC planning conflicted repeatedly; no unrecorded deletion was issued".into(),
-        ))
+            GcStatus::MoreWork
+        } else {
+            GcStatus::Deferred
+        };
+        Ok(report)
     }
 
     async fn plan_collection(
@@ -613,6 +667,7 @@ impl Volume {
         options: OnlineGcOptions,
         root: &Root,
         report: &mut OnlineGcReport,
+        batch: &mut GcBatch,
     ) -> Result<GcStep> {
         let namespace = self.store.namespace_store().ok_or(Error::Invalid)?;
         let view = self.view(namespace.frozen(root.tree.clone().ok_or(Error::Invalid)?));
@@ -623,10 +678,17 @@ impl Volume {
                 options.max_objects,
                 now()?,
                 options.retention.as_secs(),
+                batch.generations,
+                batch.history_bytes,
             )
             .await?;
         let prefix = &window.prefix;
         *report = OnlineGcReport {
+            status: if window.more {
+                GcStatus::MoreWork
+            } else {
+                GcStatus::Complete
+            },
             history_records: window.total,
             retained_roots: window.total - prefix.len(),
             expired_roots: prefix.len(),
@@ -636,10 +698,12 @@ impl Volume {
             ..Default::default()
         };
         if prefix.is_empty() {
-            if options.delete {
-                namespace
+            if options.delete
+                && namespace
                     .gc_finish_indexed(root, &window.additions, options.max_objects)
-                    .await?;
+                    .await?
+            {
+                report.status = GcStatus::MoreWork;
             }
             return Ok(GcStep::Done);
         }
@@ -652,7 +716,6 @@ impl Volume {
                 false,
             )
             .await?;
-        index.delta_additions = window.additions;
         let catalog = view.read_snapshot_catalog().await?;
         // Count snapshot IDs, including duplicate source generations. Retired
         // snapshots still protect their bytes until the drop itself expires.
@@ -717,25 +780,32 @@ impl Volume {
             return Ok(GcStep::Done);
         }
         let scan = root.gc.scanning.as_ref().ok_or(Error::Invalid)?;
-        let mut budget = 64;
+        let initial = batch.release_pages;
         let mut prune = Vec::new();
         for (r, h) in prefix.iter().rev() {
             keys.insert(namespace.gc_key("history", r));
             prune.extend_from_slice(&h.unlinked);
             for head in &h.releases {
                 let (done, retired) = self
-                    .process_release_job(head, h.generation + 1, &mut budget, scan)
+                    .process_release_job(head, h.generation + 1, &mut batch.release_pages, scan)
                     .await?;
                 if !done {
                     // Cursor commits survive retries. The delta containing the
                     // job stays reachable until the final page is processed.
-                    namespace.gc_finish_idle(root).await?;
-                    return Ok(GcStep::Retry);
+                    namespace
+                        .gc_finish_indexed(root, &window.additions, options.max_objects)
+                        .await?;
+                    report.status = if batch.release_pages == 0 {
+                        GcStatus::MoreWork
+                    } else {
+                        GcStatus::Deferred
+                    };
+                    return Ok(GcStep::Done);
                 }
                 keys.extend(retired);
             }
         }
-        let mut follow_up = budget < 64;
+        let mut follow_up = batch.release_pages < initial;
         for event in &prune {
             if self.prune_unlinked_online(&view, event, scan).await? {
                 report.unlinked_inodes_pruned += 1;
@@ -751,6 +821,10 @@ impl Volume {
         if keys.len() > options.max_objects {
             return Err(Error::TooLarge);
         }
+        index.delta_additions = window.additions;
+        index
+            .delta_additions
+            .retain(|entry| entry.generation >= window.boundary.generation);
         if namespace.gc_install(root, &index, &keys).await? {
             Ok(GcStep::Installed { follow_up })
         } else {

@@ -149,10 +149,11 @@ mod file_index;
 pub mod flock;
 mod fsck;
 mod gc;
+mod online_batch;
 mod online_gc;
+pub use online_batch::{GcBatch, GcStatus};
 mod orphan_gc;
 pub use crate::storage::namespace::OrphanGcReport;
-#[cfg(test)]
 use online_gc::OnlineGcOptions;
 pub use online_gc::OnlineGcReport;
 pub mod resources;

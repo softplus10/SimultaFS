@@ -2026,3 +2026,67 @@ async fn multipart_pack_rejects_collisions_and_invalid_scratch_data() {
     assert_eq!(c.data_digest(&key, 3).await.unwrap(), Some(expected));
     assert!(c.data_digest(&key, 4).await.is_err());
 }
+
+#[tokio::test]
+#[ignore = "requires a disposable real S3/MinIO bucket"]
+async fn online_gc_cli_drains_one_generation_and_one_key_at_a_time() {
+    use std::{io::Write, os::unix::fs::OpenOptionsExt, process::Command};
+    let c = connection();
+    let prefix = prefix();
+    let v = format_online_gc_volume(
+        c.clone(),
+        prefix.clone(),
+        b"batch",
+        WriterPolicy::default(),
+        0,
+    )
+    .await;
+    for i in 0..4 {
+        v.create(v.root, &format!("file{i}"), inode::FILE)
+            .await
+            .unwrap();
+    }
+    age_uploads(&c, &v, &prefix, b"batch").await;
+    let path = std::env::temp_dir().join(format!("simultafs-{}", prefix.trim_end_matches('/')));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+        .unwrap();
+    file.write_all(b"batch").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_simultafs"))
+        .args([
+            "gc",
+            "--prefix",
+            &prefix,
+            "--online",
+            "--delete",
+            "--until-complete",
+            "--batch-generations",
+            "1",
+            "--batch-deletes",
+            "1",
+            "--password-file",
+        ])
+        .arg(&path)
+        .output();
+    std::fs::remove_file(path).unwrap();
+    let output = output.unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8(output.stdout).unwrap();
+    let statuses: Vec<_> = text
+        .lines()
+        .filter_map(|line| line.strip_prefix("Batch status: "))
+        .collect();
+    assert!(statuses.contains(&"MoreWork"), "{text}");
+    assert_eq!(statuses.last(), Some(&"Complete"));
+    assert_eq!(
+        v.collect_garbage_online(false).await.unwrap().expired_roots,
+        0
+    );
+}

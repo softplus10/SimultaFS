@@ -93,6 +93,55 @@ retention window, size the budget for the unconsumed history as well as the RC t
 counts snapshot-protected packs encountered in the loaded pages for that
 pass. Use offline inspection for a full inventory.
 
+## Online batch budgets
+
+`gc --online` plans one batch. Add `--delete` to apply it. A single batch
+prints its status and can exit successfully with work remaining. For cron
+or a manual drain, run
+
+```sh
+simultafs gc --prefix test/ --password-file /private/password --online --delete --until-complete
+```
+
+The CLI accepts `--batch-generations`, `--batch-deletes` and `--batch-seconds`.
+Defaults are 1,024 expired generations, 16,384 deletion keys and 300 seconds.
+The library's `GcBatch` also sets a 32 MiB encoded history window and 64
+release pages. These are local scheduling choices. The encrypted
+`--gc-max-objects` policy remains a hard validation limit for online GC.
+Invalid data, failed IO and hard-limit violations still fail collection.
+
+- `Complete` means this scan requested no follow-up. Retention still applies.
+- `MoreWork` requests another batch. Mounts wait 250–499 ms and skip the
+  regular poll delay. The drain command immediately starts its next batch.
+  A preview is read-only and repeats the same prefix.
+- `Deferred` indicates contention. Mounts and the drain command start with
+  250–499 ms of jittered backoff and double the range up to 30 seconds.
+  The command exits unsuccessfully after eight consecutive retries without
+  progress. Hard errors stop the command immediately.
+
+A history window keeps the oldest contiguous eligible prefix, the boundary
+tree and snapshot drops from the remainder. One large generation can exceed
+the byte target to allow progress. The time target is checked at safe
+boundaries. A slow scan or atomic operation can overrun it. The first scan
+still walks the unindexed tail and stores compact index rows. Following
+batches read the selected generations, the first excluded row's index path
+and branches containing snapshot drops. The byte target excludes index
+summaries, snapshot pins and RC working memory.
+
+G.applied advances only when the RC roots and deletion queue are durable.
+The first batch validates the entire immutable queue before deleting any
+key. A partial acknowledgement publishes a new encrypted deletion page
+(v2) containing the remaining key count, the unconsumed part of the head
+and its link to the verified v1 suffix. Even after a restart, subsequent
+batches check the count against the hard limit and read only the pages they
+consume plus at most one page at the boundary. A missing or damaged page
+fails when read. G.cleaned advances only after the final key. A crash before
+acknowledgement can repeat idempotent deletes.
+
+Upgrade all collectors before using partial deletion batches. New collectors
+accept v1 queues. Older collectors cannot resume a v2 head. The volume
+header, namespace root and G format stay unchanged.
+
 ## Rebuilding the reference counts
 
 Live and snapshot-only counts use the [shared B+Tree](shared-btree.md).
@@ -189,7 +238,7 @@ multipart uploads remain outside the collector.
 Mutating online GC indexes retained winning deltas by retired generation.
 Writers continue to append a single linked record. The collector walks the
 new tail back to the authenticated index head, then reads the oldest index
-leaves until the first unexpired generation. Even with skewed clocks the cut
+leaves until the batch cutoff or the first unexpired generation. Even with skewed clocks the cut
 is contiguous. Snapshot drops in the retained suffix still pin objects, so
 the collector follows branches flagged for drops past the cut.
 

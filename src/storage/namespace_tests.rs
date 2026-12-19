@@ -1596,6 +1596,63 @@ async fn online_gc_prepared_segment_survives_new_content_commits() {
 }
 
 #[tokio::test]
+async fn deletion_batch_validates_the_tail_and_resumes_inside_a_manifest_page() {
+    let (m, ns) = setup().await;
+    ns.put("unit/a", vec![1], None).await.unwrap();
+    let mut keys = BTreeSet::new();
+    for _ in 0..259 {
+        let reference = ns.put_gc("history", vec![1]).await.unwrap();
+        keys.insert(ns.gc_key("history", &reference));
+    }
+    ns.close_uploads().await;
+    let scan = ns.gc_begin().await.unwrap();
+    let history = ns.gc_history(&scan, 1000).await.unwrap();
+    let index = ns.gc_fold(&scan, &history, 1000).await.unwrap();
+    assert!(ns.gc_install(&scan, &index, &keys).await.unwrap());
+    let before = ns.gc_register().await.unwrap().0;
+    let head = before.pending.unwrap();
+    let manifest =
+        crate::format::gc::Deletions::decode(&ns.get_gc("deletions", &head).await.unwrap())
+            .unwrap();
+    let tail = ns.gc_key("deletions", &manifest.next.unwrap());
+    let saved = m.objects.lock().unwrap().remove(&tail).unwrap();
+    assert!(ns.gc_resume_batch(1000, 1).await.is_err());
+    assert!(
+        keys.iter()
+            .all(|k| m.objects.lock().unwrap().contains_key(k))
+    );
+    m.objects.lock().unwrap().insert(tail.clone(), saved);
+    assert_eq!(ns.gc_resume_batch(1000, 1).await.unwrap(), (1, true));
+    let peer = ns.with_empty_caches();
+    // The validated suffix still counts towards a new caller's hard limit.
+    assert!(peer.gc_resume_batch(257, 1).await.is_err());
+    // A cold one-key resume must not fetch the already verified tail.
+    let saved = m.objects.lock().unwrap().remove(&tail).unwrap();
+    assert_eq!(peer.gc_resume_batch(1000, 1).await.unwrap(), (1, true));
+    let pending = peer.gc_register().await.unwrap().0.pending;
+    assert!(peer.gc_resume_batch(1000, 257).await.is_err());
+    assert_eq!(peer.gc_register().await.unwrap().0.pending, pending);
+    m.objects.lock().unwrap().insert(tail, saved);
+    for (count, more) in [(254, true), (3, false)] {
+        let peer = ns.with_empty_caches();
+        assert_eq!(
+            peer.gc_resume_batch(1000, count).await.unwrap(),
+            (count, more)
+        );
+        let after = peer.gc_register().await.unwrap().0;
+        assert_eq!(after.pending.is_some(), more);
+        assert_eq!(
+            after.cleaned,
+            if more { before.cleaned } else { before.applied }
+        );
+    }
+    assert!(
+        keys.iter()
+            .all(|k| !m.objects.lock().unwrap().contains_key(k))
+    );
+}
+
+#[tokio::test]
 async fn online_gc_backoff_refresh_rechecks_the_publication_floor() {
     let (memory, ns) = setup().await;
     let tx = ns.begin().await.unwrap();
@@ -2592,7 +2649,10 @@ async fn delta_index_retires_all_pages_with_only_branch_reads() {
         ns.put(&format!("unit/k{i}"), vec![1], None).await.unwrap();
     }
     let capture = ns.gc_begin().await.unwrap();
-    let window = ns.gc_window(&capture, 1000, 0, 1).await.unwrap();
+    let window = ns
+        .gc_window(&capture, 1000, 0, 1, usize::MAX, u64::MAX)
+        .await
+        .unwrap();
     ns.gc_finish_indexed(&capture, &window.additions, 1000)
         .await
         .unwrap();
@@ -2608,7 +2668,10 @@ async fn delta_index_retires_all_pages_with_only_branch_reads() {
 
     ns.close_uploads().await;
     let capture = ns.gc_begin().await.unwrap();
-    let all = ns.gc_window(&capture, 1000, u64::MAX, 0).await.unwrap();
+    let all = ns
+        .gc_window(&capture, 1000, u64::MAX, 0, usize::MAX, u64::MAX)
+        .await
+        .unwrap();
     let index = ns.gc_fold(&capture, &all.prefix, 1000).await.unwrap();
     let before = memory.history_gets.load(Ordering::Relaxed);
     assert!(
@@ -2631,7 +2694,10 @@ async fn delta_index_skips_retained_history_and_joins_a_new_winning_tail() {
         ns.put(&format!("unit/k{i}"), vec![1], None).await.unwrap();
     }
     let capture = ns.gc_begin().await.unwrap();
-    let window = ns.gc_window(&capture, 1000, 0, 1).await.unwrap();
+    let window = ns
+        .gc_window(&capture, 1000, 0, 1, usize::MAX, u64::MAX)
+        .await
+        .unwrap();
     assert_eq!(window.additions.len(), 140);
     assert!(window.prefix.is_empty());
     ns.gc_finish_indexed(&capture, &window.additions, 1000)
@@ -2642,11 +2708,18 @@ async fn delta_index_skips_retained_history_and_joins_a_new_winning_tail() {
     ns.put("unit/tail", vec![2], None).await.unwrap();
     let capture = ns.gc_begin().await.unwrap();
     let before = memory.gets.load(Ordering::Relaxed);
-    let window = ns.gc_window(&capture, 1000, 0, 1).await.unwrap();
+    let window = ns
+        .gc_window(&capture, 1000, 0, 1, usize::MAX, u64::MAX)
+        .await
+        .unwrap();
     assert_eq!(window.total, 141);
     assert_eq!(window.additions.len(), 1);
     assert!(memory.gets.load(Ordering::Relaxed) - before <= 4);
-    assert!(ns.gc_window(&capture, 140, 0, 1).await.is_err());
+    assert!(
+        ns.gc_window(&capture, 140, 0, 1, usize::MAX, u64::MAX)
+            .await
+            .is_err()
+    );
     let history = ns.gc_history(&capture, 1000).await.unwrap();
     let mut partial = ns
         .gc_fold_prefix(&capture, &history, 75, 1000, false)
@@ -2662,7 +2735,10 @@ async fn delta_index_skips_retained_history_and_joins_a_new_winning_tail() {
     let remaining = ns.gc_register().await.unwrap().0.delta.unwrap();
     assert_eq!((remaining.first, remaining.last), (75, 140));
     let capture = ns.gc_begin().await.unwrap();
-    let all = ns.gc_window(&capture, 1000, u64::MAX, 0).await.unwrap();
+    let all = ns
+        .gc_window(&capture, 1000, u64::MAX, 0, usize::MAX, u64::MAX)
+        .await
+        .unwrap();
     let linked = ns.gc_history(&capture, 1000).await.unwrap();
     assert!(
         all.prefix
@@ -2745,4 +2821,52 @@ async fn oversized_epoch_is_preserved_and_retried_after_budget_increase() {
     assert_eq!(retry.cleaned_epoch, 2);
     assert!(retry.deferred_epochs.is_empty());
     assert!(reservation_keys(&m).is_empty());
+}
+
+#[tokio::test]
+async fn cold_batch_reads_only_the_index_path_and_selected_history() {
+    let (memory, ns) = setup().await;
+    for i in 0..150 {
+        ns.put(&format!("unit/entry{i}"), vec![1], None)
+            .await
+            .unwrap();
+    }
+    let root = ns.gc_begin().await.unwrap();
+    let first = ns.gc_window(&root, 1000, u64::MAX, 0, 5, 1).await.unwrap();
+    assert!(first.more);
+    assert_eq!(first.prefix.len(), 1);
+    assert_eq!(first.boundary.generation, 1);
+    let mut index = ns
+        .gc_fold_prefix(&first.boundary, &first.prefix, 1, 1000, false)
+        .await
+        .unwrap();
+    index.delta_additions = first.additions.into_iter().skip(1).collect();
+    assert!(
+        ns.gc_install(&root, &index, &Default::default())
+            .await
+            .unwrap()
+    );
+    ns.gc_resume(1000).await.unwrap();
+    let peer = ns.with_empty_caches();
+    let root = peer.gc_begin().await.unwrap();
+    let before = memory.history_gets.load(Ordering::Relaxed);
+    let second = peer
+        .gc_window(&root, 1000, u64::MAX, 0, 2, u64::MAX)
+        .await
+        .unwrap();
+    let reads = memory.history_gets.load(Ordering::Relaxed) - before;
+    assert!(reads <= 4, "two histories and a two-page path, got {reads}");
+    assert_eq!(second.total, 149);
+    assert!(second.more && second.additions.is_empty());
+    assert_eq!(second.boundary.generation, 3);
+    assert_eq!(
+        second
+            .prefix
+            .iter()
+            .map(|(_, h)| h.generation)
+            .collect::<Vec<_>>(),
+        [2, 1]
+    );
+    let full = peer.gc_history(&root, 1000).await.unwrap();
+    assert_eq!(second.boundary.tree, full[full.len() - 3].1.tree);
 }

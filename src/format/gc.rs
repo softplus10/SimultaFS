@@ -379,6 +379,22 @@ pub(crate) enum DeltaPage {
 record!(History, b"SMTFSGCH");
 record!(SharedPack, b"SMTFSGCS");
 record!(Deletions, b"SMTFSGCD");
+
+impl Deletions {
+    // Only a partially acknowledged, previously verified queue has a v2 head.
+    // The authenticated count covers this page and its immutable v1 suffix.
+    pub(crate) fn encode_resume(&self, remaining: u64) -> Result<Vec<u8>, FormatError> {
+        codec::frame(b"SMTFSGCD", 2, MAX_RECORD, &(remaining, self))
+    }
+
+    pub(crate) fn decode_resume(bytes: &[u8]) -> Result<(Option<u64>, Self), FormatError> {
+        if bytes.get(8..10) == Some(&2u16.to_le_bytes()) {
+            let (remaining, page) = codec::unframe(b"SMTFSGCD", 2, MAX_RECORD, bytes)?;
+            return Ok((Some(remaining), page));
+        }
+        Ok((None, Self::decode(bytes)?))
+    }
+}
 record!(ReleaseJob, b"SMTFSGCJ");
 #[derive(Serialize, Deserialize)]
 struct LegacyReservation {

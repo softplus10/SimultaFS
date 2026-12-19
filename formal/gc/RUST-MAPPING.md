@@ -27,7 +27,7 @@ can stop between any two durable transitions. Recovery uses those same steps.
 | PackRetry Reserve, Upload | `FileSession` handles definitive expiry within its bounded commit loop. `UploadPipeline::discard_expired` drops staged records through the closed epoch. `seal_gaps` reads their remaining ranges from the spool and the pack writer reserves new addresses before PUT. Committed extents, open grants and local WAL IDs stay intact. |
 | WalReservation Prepare, Put, Crash | Keep encrypted local bytes through publication. A retry can bind them to a new epoch without changing the logical identity. |
 | WalReservation Commit, Ack, Sweep | Read the remote ledger before replay. The remote CAS covers the new physical binding and ledger together. Only then may the cache discard the local record. |
-| WalRetirement ReadR, CheckG, DeleteCAS | gc_resume captures an R transaction, verifies the exact manifest is still pending in G and requires an unchanged root before dropping a journal binding. gc_forget_seals runs only after G acknowledges the manifest. |
+| WalRetirement ReadR, CheckG, DeleteCAS | gc_resume_batch captures an R transaction, verifies the exact manifest is still pending in G and requires an unchanged root before dropping a journal binding. gc_forget_seals runs only after G acknowledges the processed keys. Rust can publish the remaining suffix in the same CAS. Only the last acknowledgement advances cleaned. |
 | Reservation ConfirmAbsent, DropLog | Keep the log through uncertain deletion. Zero rows are owned until the durable deletion queue takes over. |
 
 The first two models check single-object lifetime and upload safety independently.

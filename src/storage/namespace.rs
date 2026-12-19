@@ -99,7 +99,7 @@ mod rc;
 mod rc_rebuild;
 #[path = "rc_tree.rs"]
 mod rc_tree;
-pub(crate) use online_gc::Census;
+pub(crate) use online_gc::{Census, GcContention};
 pub(crate) use rc_rebuild::Rebuild;
 #[path = "reservation.rs"]
 mod reservation;
